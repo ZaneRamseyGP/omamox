@@ -1,0 +1,44 @@
+# Maintainer: Omacom <omarchy@omacom.io>
+pkgname=omamox
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Focused QEMU hypervisor and embedded Web UI for Omarchy Tiny and Full Omarchy"
+arch=('x86_64' 'aarch64')
+url="https://github.com/omacom/omamox"
+license=('MIT')
+depends=(
+  'qemu-base'
+  'qemu-hw-display-virtio-vga'
+  'edk2-ovmf'
+  'openssh'
+)
+makedepends=('go')
+optdepends=(
+  'gliff: one-click native Hyprland remote desktop over SSH'
+  'tailscale: automatic Tailnet enrollment for VMs and remote UI access'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export CGO_ENABLED=0
+  go build \
+    -trimpath \
+    -ldflags="-s -w -X omamox/internal/cli.Version=${pkgver}" \
+    -o bin/omamox \
+    ./cmd/omamox
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  go test -count=1 ./...
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 bin/omamox "${pkgdir}/usr/bin/omamox"
+  install -Dm644 packaging/arch/omamox.service "${pkgdir}/usr/lib/systemd/user/omamox.service"
+  install -Dm644 packaging/arch/Omamox.desktop "${pkgdir}/usr/share/applications/Omamox.desktop"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

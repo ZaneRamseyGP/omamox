@@ -1,0 +1,191 @@
+package qemu
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+)
+
+// QMPClient talks QEMU Machine Protocol over a Unix domain socket.
+type QMPClient struct {
+	conn net.Conn
+	rd   *bufio.Reader
+}
+
+type qmpCommand struct {
+	Execute   string `json:"execute"`
+	Arguments any    `json:"arguments,omitempty"`
+}
+
+type qmpResponse struct {
+	QMP    json.RawMessage `json:"QMP,omitempty"`
+	Return json.RawMessage `json:"return,omitempty"`
+	Error  *struct {
+		Class string `json:"class"`
+		Desc  string `json:"desc"`
+	} `json:"error,omitempty"`
+	Event string `json:"event,omitempty"`
+}
+
+// DialQMP connects to a QEMU QMP Unix socket and completes capability negotiation.
+func DialQMP(sockPath string, timeout time.Duration) (*QMPClient, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	conn, err := net.DialTimeout("unix", sockPath, timeout)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	c := &QMPClient{
+		conn: conn,
+		rd:   bufio.NewReader(conn),
+	}
+
+	// Read QMP greeting banner
+	if _, err := c.readMessage(); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("qmp greeting: %w", err)
+	}
+
+	// Complete capability negotiation
+	if _, err := c.Execute("qmp_capabilities", nil); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("qmp_capabilities: %w", err)
+	}
+	return c, nil
+}
+
+func (c *QMPClient) Close() error {
+	return c.conn.Close()
+}
+
+func (c *QMPClient) readMessage() (*qmpResponse, error) {
+	line, err := c.rd.ReadBytes('\n')
+	if err != nil {
+		return nil, err
+	}
+	var msg qmpResponse
+	if err := json.Unmarshal(line, &msg); err != nil {
+		return nil, err
+	}
+	return &msg, nil
+}
+
+// Execute runs a QMP command and skips any asynchronous events until a reply arrives.
+func (c *QMPClient) Execute(cmd string, args any) (json.RawMessage, error) {
+	payload, err := json.Marshal(qmpCommand{Execute: cmd, Arguments: args})
+	if err != nil {
+		return nil, err
+	}
+	payload = append(payload, '\n')
+	if _, err := c.conn.Write(payload); err != nil {
+		return nil, err
+	}
+	for {
+		msg, err := c.readMessage()
+		if err != nil {
+			return nil, err
+		}
+		if msg.Event != "" {
+			continue
+		}
+		if msg.Error != nil {
+			return nil, fmt.Errorf("qmp %s (%s): %s", cmd, msg.Error.Class, msg.Error.Desc)
+		}
+		return msg.Return, nil
+	}
+}
+
+// Status returns the QEMU runstate string (e.g. "running", "paused", "shutdown").
+func (c *QMPClient) Status() (string, error) {
+	raw, err := c.Execute("query-status", nil)
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		Running bool   `json:"running"`
+		Status  string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", err
+	}
+	return res.Status, nil
+}
+
+// SystemPowerdown sends an ACPI power button event for graceful shutdown.
+func (c *QMPClient) SystemPowerdown() error {
+	_, err := c.Execute("system_powerdown", nil)
+	return err
+}
+
+// SystemReset performs a hard reset inside QEMU.
+func (c *QMPClient) SystemReset() error {
+	_, err := c.Execute("system_reset", nil)
+	return err
+}
+
+// Quit immediately exits the QEMU process cleanly.
+func (c *QMPClient) Quit() error {
+	_, err := c.Execute("quit", nil)
+	return err
+}
+
+// Pause pauses vCPU execution.
+func (c *QMPClient) Pause() error {
+	_, err := c.Execute("stop", nil)
+	return err
+}
+
+// Resume resumes a paused VM.
+func (c *QMPClient) Resume() error {
+	_, err := c.Execute("cont", nil)
+	return err
+}
+
+// HMP executes a Human Monitor Protocol command through QMP (useful for live savevm/loadvm/delvm).
+func (c *QMPClient) HMP(commandLine string) (string, error) {
+	// Live snapshots can take longer than 3s while flushing RAM to qcow2.
+	_ = c.conn.SetDeadline(time.Now().Add(60 * time.Second))
+	raw, err := c.Execute("human-monitor-command", map[string]string{
+		"command-line": commandLine,
+	})
+	if err != nil {
+		return "", err
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimSpace(out)
+	if strings.HasPrefix(strings.ToLower(trimmed), "error") {
+		return out, errors.New(trimmed)
+	}
+	return trimmed, nil
+}
+
+// hmpExpectEmpty runs an HMP command that returns empty output on success.
+func (c *QMPClient) hmpExpectEmpty(commandLine string) error {
+	out, err := c.HMP(commandLine)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(out) != "" {
+		return errors.New(strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// SaveVM creates a live RAM + disk snapshot on a running VM's qcow2 disk.
+func (c *QMPClient) SaveVM(name string) error { return c.hmpExpectEmpty("savevm " + name) }
+
+// LoadVM restores a snapshot into a running VM.
+func (c *QMPClient) LoadVM(name string) error { return c.hmpExpectEmpty("loadvm " + name) }
+
+// DelVM deletes a snapshot from a running VM's qcow2 disk.
+func (c *QMPClient) DelVM(name string) error { return c.hmpExpectEmpty("delvm " + name) }

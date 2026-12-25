@@ -1,0 +1,22 @@
+GO ?= go
+PREFIX ?= /usr/local
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -X omamox/internal/cli.Version=$(VERSION)
+
+.PHONY: build test vet install clean
+
+build:
+	@mkdir -p bin
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o bin/omamox ./cmd/omamox
+
+test:
+	$(GO) test -count=1 -race ./...
+
+vet:
+	$(GO) vet ./...
+
+install: build
+	install -Dm755 bin/omamox $(DESTDIR)$(PREFIX)/bin/omamox
+
+clean:
+	rm -rf bin omamox coverage.out

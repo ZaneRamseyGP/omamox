@@ -1,0 +1,1699 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"omamox/internal/api"
+	"omamox/internal/config"
+	"omamox/internal/manager"
+	"omamox/internal/model"
+	"omamox/internal/pty"
+	"omamox/internal/qemu"
+	"omamox/internal/sshkeys"
+	"omamox/internal/web"
+)
+
+// Version is overridden at build time via -ldflags "-X omamox/internal/cli.Version=...".
+var Version = "dev"
+
+// Run executes the Omamox CLI with args (excluding argv[0]) and returns an exit code.
+func Run(args []string) int {
+	if err := run(args); err != nil {
+		fmt.Fprintf(os.Stderr, "omamox: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func run(args []string) error {
+	cfg := config.Default()
+	var addrOverride, tokenOverride string
+
+	// Parse leading global flags before the subcommand.
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		switch {
+		case args[0] == "-h" || args[0] == "--help":
+			printRootUsage(os.Stdout)
+			return nil
+		case args[0] == "-v" || args[0] == "--version":
+			fmt.Fprintf(os.Stdout, "omamox %s\n", Version)
+			return nil
+		case args[0] == "--addr" && len(args) >= 2:
+			addrOverride, args = args[1], args[2:]
+		case strings.HasPrefix(args[0], "--addr="):
+			addrOverride, args = strings.TrimPrefix(args[0], "--addr="), args[1:]
+		case args[0] == "--token" && len(args) >= 2:
+			tokenOverride, args = args[1], args[2:]
+		case strings.HasPrefix(args[0], "--token="):
+			tokenOverride, args = strings.TrimPrefix(args[0], "--token="), args[1:]
+		default:
+			return fmt.Errorf("unknown global flag %q (run 'omamox --help')", args[0])
+		}
+	}
+
+	if len(args) == 0 {
+		printRootUsage(os.Stdout)
+		return nil
+	}
+
+	newClient := func() *api.Client {
+		c := api.NewClient(cfg, addrOverride)
+		if tokenOverride != "" {
+			c.SetToken(tokenOverride)
+		}
+		return c
+	}
+
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "help", "-h", "--help":
+		printRootUsage(os.Stdout)
+		return nil
+	case "version", "-v", "--version":
+		fmt.Fprintf(os.Stdout, "omamox %s\n", Version)
+		return nil
+	case "daemon", "serve":
+		return cmdDaemon(cfg, tokenOverride, rest)
+	case "new", "create":
+		return cmdNew(newClient(), rest)
+	case "ls", "list":
+		return cmdList(newClient(), rest)
+	case "inspect", "show", "info":
+		return cmdInspect(newClient(), rest)
+	case "start":
+		return cmdStart(newClient(), rest)
+	case "kill", "restart", "reboot", "pause", "resume":
+		if cmd == "reboot" {
+			cmd = "restart"
+		}
+		return cmdLifecycle(newClient(), cmd, rest)
+	case "stop":
+		return cmdStop(newClient(), rest)
+	case "rm", "delete":
+		return cmdRemove(newClient(), rest)
+	case "ssh":
+		return cmdSSH(newClient(), rest)
+	case "gliff":
+		return cmdGliff(newClient(), rest)
+	case "console":
+		return cmdConsole(cfg, addrOverride, newClient(), rest)
+	case "screen", "vnc", "desktop":
+		return cmdScreen(newClient(), rest)
+	case "snap", "snapshot":
+		return cmdSnap(newClient(), rest)
+	case "clone":
+		return cmdClone(newClient(), rest)
+	case "image", "images":
+		return cmdImage(cfg, addrOverride, newClient(), rest)
+	case "key", "ssh-key":
+		return cmdKey(cfg, addrOverride, newClient(), rest)
+	case "tailscale", "tailnet":
+		return cmdTailscale(newClient(), rest)
+	case "pool":
+		return cmdPool(newClient(), rest)
+	case "logs":
+		return cmdLogs(newClient(), rest)
+	case "doctor":
+		return cmdDoctor(cfg, addrOverride, newClient(), rest)
+	case "systemd":
+		return cmdSystemd(cfg, rest)
+	default:
+		return fmt.Errorf("unknown command %q (run 'omamox --help')", cmd)
+	}
+}
+
+func printRootUsage(w io.Writer) {
+	fmt.Fprint(w, `omamox — Focused QEMU hypervisor & Web UI for Omarchy Tiny and Full Omarchy
+
+Usage:
+  omamox [--addr host:port] [--token secret] <command> [arguments]
+
+Daemon & Setup:
+  daemon [--listen 127.0.0.1:8090] [--token secret]
+                                       Start the Omamox daemon & embedded Web UI (alias: serve)
+  doctor [--json]                      Check KVM, QEMU, OVMF, Gliff, and host readiness
+  key [--json]                         Show Omamox's managed Ed25519 SSH public key & config
+  tailscale [status|set-key|clear-key] Configure automatic Tailnet enrollment for new VMs
+  pool [status|set <0-5>|drain]        Manage the pre-warmed standby VM pool for sub-second launches
+  systemd print|install                Generate or install ~/.config/systemd/user/omamox.service
+  version                              Print the Omamox version
+
+Instances:
+  new <name> [flags]                   Create a new Omarchy Tiny (default) or Full Omarchy VM (--wait)
+  ls [--json]                          List all instances
+  inspect <name> [--json]              Inspect VM configuration, IPs, SSH & Gliff details
+  start <name> [--wait]                Start an instance (optionally wait until SSH is ready)
+  stop|restart|pause|resume <vm>       Control instance power state
+  kill <name>                          Force power-off a VM immediately
+  rm <name> [--force]                  Delete a VM and its disk (--force stops if running)
+  clone <src> <dst> [--start]          Clone an instance into a new VM
+  logs <name> [--lines 80]             Show QEMU/boot logs for an instance
+
+Access & Desktop:
+  ssh <name> [-- <cmd...>]             SSH into a VM using Omamox's managed Ed25519 key
+  gliff <name> [--headless]            One-click native Hyprland remote desktop via Gliff
+  console <name>                       Attach directly to the VM serial console (Ctrl-] to detach)
+  screen <name> [--print]              Open the VM's Web UI desktop/terminal view
+
+Snapshots & Images:
+  snap ls|create|restore|rm <vm> [s]   Manage live (RAM+disk) and offline (disk) snapshots
+  image ls                             List base templates and installer ISOs
+  image import <name> <path> [flags]   Import a local .qcow2 or .iso image
+  image seal <vm> <image> [flags]      Seal a stopped VM into a reusable golden base image
+  image rm <name>                      Delete a managed image
+  image prep-script                    Print the first-boot golden image prep script
+
+Environment:
+  OMAMOX_LISTEN        Daemon HTTP address (default 127.0.0.1:8090)
+  OMAMOX_TOKEN         Optional bearer token for TCP API auth (recommended for non-loopback bind)
+  OMAMOX_ADDR          Override daemon URL for CLI requests
+  OMAMOX_DATA_DIR           Data directory (default ~/.local/share/omamox)
+  OMAMOX_RUNTIME_DIR        Runtime sockets directory (default $XDG_RUNTIME_DIR/omamox)
+  OMAMOX_TAILSCALE_AUTHKEY  Optional Tailscale auth key override for automatic VM Tailnet enrollment
+`)
+}
+
+// --- Daemon ---
+
+func cmdDaemon(cfg config.Config, globalToken string, args []string) error {
+	defaultTok := globalToken
+	if defaultTok == "" {
+		defaultTok = strings.TrimSpace(os.Getenv("OMAMOX_TOKEN"))
+	}
+
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
+	fs.StringVar(&cfg.SocketPath, "socket", cfg.SocketPath, "Unix domain socket path")
+	token := fs.String("token", defaultTok, "Optional bearer token for TCP API authentication")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	mgr, err := manager.New(cfg)
+	if err != nil {
+		return fmt.Errorf("init manager: %w", err)
+	}
+	defer mgr.Close()
+
+	mgr.StartAutoStartVMs()
+	mgr.StartPoolManager()
+
+	srv := api.NewServer(mgr, web.Handler())
+	tok := strings.TrimSpace(*token)
+	if tok != "" {
+		srv.SetToken(tok)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	host := mgr.HostInfo()
+	key := mgr.SSHKeyInfo()
+	uiURL := "http://" + cfg.ListenAddr
+	if strings.HasPrefix(cfg.ListenAddr, "0.0.0.0:") {
+		uiURL = "http://127.0.0.1:" + strings.TrimPrefix(cfg.ListenAddr, "0.0.0.0:")
+	}
+
+	if !isLoopbackListenAddr(cfg.ListenAddr) && tok == "" {
+		fmt.Fprintf(os.Stderr, "\nWARNING: Listening on non-loopback address %s WITHOUT authentication!\n", cfg.ListenAddr)
+		fmt.Fprintf(os.Stderr, "         Anyone on the network can create host shares, open VM terminals, and control VNC.\n")
+		fmt.Fprintf(os.Stderr, "         Pass --token <secret> or set OMAMOX_TOKEN, or tunnel over SSH/Tailscale.\n\n")
+	}
+
+	fmt.Printf("Omamox daemon ready\n")
+	fmt.Printf("  Web UI:      %s\n", uiURL)
+	fmt.Printf("  API Listen:  %s", cfg.ListenAddr)
+	if tok != "" {
+		fmt.Printf(" (bearer token auth enabled)")
+	}
+	fmt.Println()
+	fmt.Printf("  Unix Socket: %s\n", cfg.SocketPath)
+	fmt.Printf("  Data Dir:    %s\n", cfg.DataDir)
+	fmt.Printf("  KVM:         %v (%d cores)\n", host.KVM, host.CPUCores)
+	if key.Fingerprint != "" {
+		fmt.Printf("  SSH Key:     %s\n", key.Fingerprint)
+	}
+	fmt.Printf("  Press Ctrl+C to stop (running VMs continue uninterrupted).\n")
+
+	return srv.ListenAndServe(ctx)
+}
+
+// --- Instance Commands ---
+
+func cmdNew(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("new", flag.ContinueOnError)
+	mode := fs.String("mode", "tiny", "Omarchy mode: tiny or full")
+	preset := fs.String("preset", "small", "Hardware preset: nano, small, medium, large")
+	image := fs.String("image", "", "Base image name")
+	iso := fs.String("iso", "", "Installer ISO image name or local path")
+	username := fs.String("user", config.DefaultUsername, "Default guest username")
+	password := fs.String("password", "", "Guest user password")
+	noPwless := fs.Bool("no-passwordless-login", false, "Disable passwordless auto-login")
+	diskGB := fs.Int("disk", 0, "Disk size in GB (overrides preset)")
+	vcpus := fs.Int("vcpus", 0, "vCPU count (overrides preset)")
+	memMB := fs.Int("mem", 0, "Memory in MB (overrides preset)")
+	netMode := fs.String("net", "user", "Network mode: user or bridge")
+	bridge := fs.String("bridge", "", "Bridge interface name (when --net bridge)")
+	sshKey := fs.String("ssh-key", "", "Extra SSH public key to authorize")
+	autoStart := fs.Bool("auto-start", false, "Start VM automatically when daemon boots")
+	noStart := fs.Bool("no-start", false, "Create VM without starting it")
+	noUEFI := fs.Bool("no-uefi", false, "Disable OVMF UEFI firmware")
+	bootSnap := fs.String("boot-snapshot", "", "Warm snapshot name to resume immediately on start")
+	tsEnable := fs.Bool("tailscale", false, "Auto-join Tailnet on first boot (default ON when auth key is configured)")
+	noTailscale := fs.Bool("no-tailscale", false, "Disable automatic Tailnet enrollment for this VM")
+	tsKey := fs.String("tailscale-key", "", "Per-VM Tailscale auth key override (never persisted in state.json)")
+	tsTags := fs.String("tailscale-tags", "", "Comma-separated Tailscale ACL tags (e.g. tag:omarchy,tag:dev)")
+	noTSSSH := fs.Bool("no-tailscale-ssh", false, "Disable Tailscale SSH (--ssh) for this VM")
+	wait := fs.Bool("wait", false, "Wait until the VM's SSH server is accepting connections")
+	waitTimeout := fs.Duration("wait-timeout", 30*time.Second, "Maximum time to wait for SSH readiness")
+	notes := fs.String("notes", "", "Optional notes")
+	asJSON := fs.Bool("json", false, "Print JSON output")
+
+	var sharesRaw, portsRaw stringSliceFlag
+	fs.Var(&sharesRaw, "share", "Host share mount tag:/host/path[:ro] (repeatable)")
+	fs.Var(&portsRaw, "port", "Port forward [proto:]hostPort:guestPort (repeatable)")
+
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox new <name> [--mode tiny|full] [--preset small] [--image base] [--iso path] [--user omarchy] [--password secret]")
+	}
+
+	m := strings.ToLower(strings.TrimSpace(*mode))
+	if m != "tiny" && m != "full" {
+		return fmt.Errorf("invalid --mode %q (must be 'tiny' or 'full')", *mode)
+	}
+	if *tsEnable && *noTailscale {
+		return errors.New("cannot specify both --tailscale and --no-tailscale")
+	}
+
+	shares, err := parseShares(sharesRaw)
+	if err != nil {
+		return err
+	}
+	ports, err := parsePorts(portsRaw)
+	if err != nil {
+		return err
+	}
+
+	isoVal := strings.TrimSpace(*iso)
+	if isoVal != "" {
+		isoVal = expandHome(isoVal)
+		if _, statErr := os.Stat(isoVal); statErr == nil {
+			if abs, absErr := filepath.Abs(isoVal); absErr == nil {
+				isoVal = abs
+			}
+		}
+	}
+
+	pwless := !*noPwless
+	req := model.CreateVMRequest{
+		Name:              fs.Arg(0),
+		Mode:              m,
+		Preset:            *preset,
+		Image:             *image,
+		ISO:               isoVal,
+		VCPUs:             *vcpus,
+		MemoryMB:          *memMB,
+		DiskGB:            *diskGB,
+		NetworkMode:       *netMode,
+		BridgeName:        *bridge,
+		PortForwards:      ports,
+		Shares:            shares,
+		SSHPublicKey:      *sshKey,
+		Username:          *username,
+		Password:          *password,
+		PasswordlessLogin: &pwless,
+		BootSnapshot:      strings.TrimSpace(*bootSnap),
+		TailscaleTags:     strings.TrimSpace(*tsTags),
+		TailscaleAuthKey:  strings.TrimSpace(*tsKey),
+		AutoStart:         *autoStart,
+		StartNow:          !*noStart,
+		Notes:             *notes,
+	}
+	if *tsEnable {
+		t := true
+		req.Tailscale = &t
+	} else if *noTailscale {
+		f := false
+		req.Tailscale = &f
+	}
+	if *noTSSSH {
+		f := false
+		req.TailscaleSSH = &f
+	}
+	if *noUEFI {
+		f := false
+		req.UEFI = &f
+	}
+
+	startedAt := time.Now()
+	vm, err := client.CreateVM(req)
+	if err != nil {
+		return err
+	}
+	elapsed := time.Since(startedAt)
+	if *asJSON {
+		return printJSON(vm)
+	}
+
+	if vm.ClaimedFromPool {
+		fmt.Printf("Claimed warm %s (%s, %s, %d vCPU / %d MB / %d GB) from standby pool in %s\n",
+			vm.Name, vmMode(vm), vm.Preset, vm.VCPUs, vm.MemoryMB, vm.DiskGB, formatDuration(elapsed))
+	} else if vm.State == model.StateRunning {
+		fmt.Printf("Created and started %s (%s, %s, %d vCPU / %d MB / %d GB) in %s\n",
+			vm.Name, vmMode(vm), vm.Preset, vm.VCPUs, vm.MemoryMB, vm.DiskGB, formatDuration(elapsed))
+	} else {
+		fmt.Printf("Created %s (%s, %s, %d vCPU / %d MB / %d GB) in %s — state: %s\n",
+			vm.Name, vmMode(vm), vm.Preset, vm.VCPUs, vm.MemoryMB, vm.DiskGB, formatDuration(elapsed), vm.State)
+	}
+	fmt.Printf("  SSH:    omamox ssh %s  (ssh omamox-%s)\n", vm.Name, vm.Name)
+	fmt.Printf("  Gliff:  omamox gliff %s\n", vm.Name)
+	if vm.Tailscale {
+		details := "ssh: on"
+		if !vm.TailscaleSSH {
+			details = "ssh: off"
+		}
+		if vm.TailscaleTags != "" {
+			details += ", tags: " + vm.TailscaleTags
+		}
+		fmt.Printf("  Tailnet: auto-enrolling on first boot (%s)\n", details)
+	}
+	fmt.Printf("  Web UI: %s/#vm/%s/terminal\n", client.WebURL(), url.PathEscape(vm.Name))
+
+	if *wait && !*noStart {
+		return waitForVMSSH(client, vm, *waitTimeout)
+	}
+	return nil
+}
+
+func cmdList(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Print JSON output")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	vms, err := client.ListVMs()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(vms)
+	}
+	if len(vms) == 0 {
+		fmt.Println("No instances yet. Create one with: omamox new dev1 --mode tiny --image base")
+		return nil
+	}
+
+	tw := newTabWriter()
+	fmt.Fprintln(tw, "NAME\tMODE\tSTATE\tPRESET\tIP/SSH\tTAILNET\tUPTIME")
+	for _, vm := range vms {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			vm.Name, vmMode(vm), vm.State,
+			fmt.Sprintf("%s (%dc/%dM)", vm.Preset, vm.VCPUs, vm.MemoryMB),
+			vmEndpoint(vm), vmTailnetCol(vm), vmUptime(vm),
+		)
+	}
+	return tw.Flush()
+}
+
+func cmdInspect(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Print JSON output")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox inspect <name>")
+	}
+
+	vm, err := client.GetVM(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(vm)
+	}
+
+	fmt.Printf("Name:               %s\n", vm.Name)
+	fmt.Printf("Mode:               %s\n", vmMode(vm))
+	fmt.Printf("State:              %s", vm.State)
+	if vm.PID > 0 {
+		fmt.Printf(" (PID %d)", vm.PID)
+	}
+	fmt.Println()
+	fmt.Printf("Preset:             %s (%d vCPU, %d MB RAM, %d GB disk)\n", vm.Preset, vm.VCPUs, vm.MemoryMB, vm.DiskGB)
+	if vm.Image != "" {
+		fmt.Printf("Base Image:         %s\n", vm.Image)
+	}
+	if vm.ISO != "" {
+		fmt.Printf("ISO:                %s\n", vm.ISO)
+	}
+	fmt.Printf("User:               %s (passwordless login: %v, password set: %v)\n", vm.Username, vm.PasswordlessLogin, vm.PasswordSet)
+	fmt.Printf("Network:            %s (%s)\n", vm.NetworkMode, vmEndpoint(vm))
+	if vm.Tailscale || vm.TailscaleIP != "" || vm.TailscaleDNS != "" {
+		tsTarget := vm.TailscaleDNS
+		if tsTarget == "" {
+			tsTarget = vm.TailscaleIP
+		}
+		switch {
+		case vm.TailscaleIP != "" && vm.TailscaleDNS != "":
+			fmt.Printf("Tailnet:            %s (%s)\n", vm.TailscaleIP, vm.TailscaleDNS)
+		case vm.TailscaleIP != "":
+			fmt.Printf("Tailnet:            %s\n", vm.TailscaleIP)
+		case vm.Tailscale:
+			fmt.Printf("Tailnet:            enabled (waiting for guest Tailscale IP)\n")
+		}
+		if vm.Tailscale {
+			extra := fmt.Sprintf("ssh=%v", vm.TailscaleSSH)
+			if vm.TailscaleTags != "" {
+				extra += ", tags=" + vm.TailscaleTags
+			}
+			fmt.Printf("Tailnet Config:     %s\n", extra)
+		}
+		if tsTarget != "" {
+			user := vm.Username
+			if user == "" {
+				user = config.DefaultUsername
+			}
+			fmt.Printf("Tailnet Gliff:      gliff %s@%s\n", user, tsTarget)
+		}
+	}
+	fmt.Printf("SSH Alias:          omamox-%s\n", vm.Name)
+	fmt.Printf("Gliff:              omamox gliff %s\n", vm.Name)
+	if vm.DiskActual > 0 {
+		fmt.Printf("Disk Usage:         %s actual / %s virtual\n", formatBytes(uint64(vm.DiskActual)), formatBytes(uint64(vm.DiskVirtual)))
+	}
+	if len(vm.Shares) > 0 {
+		parts := make([]string, 0, len(vm.Shares))
+		for _, s := range vm.Shares {
+			ro := ""
+			if s.ReadOnly {
+				ro = ":ro"
+			}
+			parts = append(parts, fmt.Sprintf("%s=%s%s", s.Tag, s.HostPath, ro))
+		}
+		fmt.Printf("Shares (9p):        %s\n", strings.Join(parts, ", "))
+	}
+	if len(vm.PortForwards) > 0 {
+		parts := make([]string, 0, len(vm.PortForwards))
+		for _, pf := range vm.PortForwards {
+			parts = append(parts, fmt.Sprintf("%s:%d->%d", pf.Protocol, pf.HostPort, pf.GuestPort))
+		}
+		fmt.Printf("Port Forwards:      %s\n", strings.Join(parts, ", "))
+	}
+	if vm.Notes != "" {
+		fmt.Printf("Notes:              %s\n", vm.Notes)
+	}
+	if vm.LastError != "" {
+		fmt.Printf("Last Error:         %s\n", vm.LastError)
+	}
+	fmt.Printf("Uptime:             %s\n", vmUptime(vm))
+	return nil
+}
+
+func cmdStart(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	wait := fs.Bool("wait", false, "Wait until the VM's SSH server is accepting connections")
+	waitTimeout := fs.Duration("wait-timeout", 30*time.Second, "Maximum time to wait for SSH readiness")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox start <name> [--wait] [--wait-timeout 30s]")
+	}
+	startedAt := time.Now()
+	vm, err := client.StartVM(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Started %s in %s (%s)\n", vm.Name, formatDuration(time.Since(startedAt)), vm.State)
+	if *wait {
+		return waitForVMSSH(client, vm, *waitTimeout)
+	}
+	return nil
+}
+
+func cmdLifecycle(client *api.Client, action string, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: omamox %s <name>", action)
+	}
+	name := args[0]
+	actions := map[string]func(string) (*model.VM, error){
+		"kill":    func(n string) (*model.VM, error) { return client.StopVM(n, true) },
+		"restart": client.RestartVM,
+		"pause":   client.PauseVM,
+		"resume":  client.ResumeVM,
+	}
+	vm, err := actions[action](name)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s: %s\n", vm.Name, vm.State)
+	return nil
+}
+
+func cmdStop(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	force := fs.Bool("force", false, "Force immediate power off")
+	fs.BoolVar(force, "f", false, "Force immediate power off")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox stop <name> [--force]")
+	}
+	vm, err := client.StopVM(fs.Arg(0), *force)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s: %s\n", vm.Name, vm.State)
+	return nil
+}
+
+func cmdRemove(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
+	force := fs.Bool("force", false, "Force stop if running before deleting")
+	fs.BoolVar(force, "f", false, "Force stop if running before deleting")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox rm <name> [--force]")
+	}
+	name := fs.Arg(0)
+
+	vm, err := client.GetVM(name)
+	if err != nil {
+		return err
+	}
+	if (vm.State == model.StateRunning || vm.State == model.StatePaused || vm.State == model.StateStarting) && !*force {
+		return fmt.Errorf("instance %q is %s (stop it first with 'omamox stop %s' or pass --force)", name, vm.State, name)
+	}
+	if *force {
+		_, _ = client.StopVM(name, true)
+	}
+	if err := client.DeleteVM(name); err != nil {
+		return err
+	}
+	fmt.Printf("Removed %s\n", name)
+	return nil
+}
+
+// --- Access & Desktop Commands ---
+
+func cmdSSH(client *api.Client, args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: omamox ssh <name> [-- <command...>]")
+	}
+	name, extra := args[0], args[1:]
+	if len(extra) > 0 && extra[0] == "--" {
+		extra = extra[1:]
+	}
+
+	vm, err := client.GetVM(name)
+	if err != nil {
+		return err
+	}
+	if vm.State != model.StateRunning {
+		return fmt.Errorf("instance %q is %s (start it first with: omamox start %s)", vm.Name, vm.State, vm.Name)
+	}
+	if vm.NetworkMode == "bridge" && len(vm.GuestIPs) == 0 {
+		return fmt.Errorf("guest IP for bridge-mode instance %q not yet reported by qemu-guest-agent (wait a few seconds or run 'omamox console %s')", vm.Name, vm.Name)
+	}
+
+	keyInfo, err := client.SSHKeyInfo()
+	if err != nil {
+		return err
+	}
+	sshBin, err := exec.LookPath("ssh")
+	if err != nil {
+		return errors.New("ssh binary not found (install with: sudo pacman -S openssh)")
+	}
+
+	var sshArgs []string
+	if keyInfo.SSHConfigPath != "" {
+		sshArgs = append(sshArgs, "-F", keyInfo.SSHConfigPath)
+	}
+	sshArgs = append(sshArgs, "omamox-"+vm.Name)
+	sshArgs = append(sshArgs, extra...)
+
+	cmd := exec.Command(sshBin, sshArgs...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+func cmdGliff(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("gliff", flag.ContinueOnError)
+	headless := fs.Bool("headless", false, "Launch Gliff in headless private virtual display mode")
+	printOnly := fs.Bool("print", false, "Print the Gliff command instead of launching")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox gliff <name> [--headless] [--print]")
+	}
+	name := fs.Arg(0)
+
+	chooseCmd := func(info *model.GliffInfo) string {
+		if *headless && info.HeadlessCommand != "" {
+			return info.HeadlessCommand
+		}
+		return info.Command
+	}
+
+	if *printOnly {
+		info, err := client.GliffInfo(name)
+		if err != nil {
+			return err
+		}
+		fmt.Println(chooseCmd(info))
+		return nil
+	}
+
+	info, err := client.LaunchGliff(name, *headless)
+	if err != nil {
+		return err
+	}
+	if info.Launched {
+		modeStr := "desktop"
+		if *headless {
+			modeStr = "headless"
+		}
+		fmt.Printf("Launched Gliff (%s) -> %s\n", modeStr, info.SSHAlias)
+		return nil
+	}
+	if !info.GliffAvailable {
+		fmt.Printf("Gliff is not installed locally. Run from a machine with Gliff:\n  %s\n", chooseCmd(info))
+		return nil
+	}
+	fmt.Printf("Gliff command: %s\n", chooseCmd(info))
+	return nil
+}
+
+func cmdConsole(cfg config.Config, addrOverride string, client *api.Client, args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: omamox console <name>")
+	}
+	if isRemoteAddr(addrOverride) {
+		return errors.New("omamox console requires local access to QEMU's serial.sock; for remote daemons, use the Web UI Serial Console or 'omamox ssh'")
+	}
+	name := args[0]
+
+	runtimeName := name
+	if vm, err := client.GetVM(name); err == nil {
+		if vm.State != model.StateRunning {
+			return fmt.Errorf("instance %q is %s (start it first with: omamox start %s)", name, vm.State, name)
+		}
+		runtimeName = vm.EffectiveRuntimeName()
+	}
+
+	sockPath := filepath.Join(cfg.VMRunDir(runtimeName), "serial.sock")
+	conn, err := net.DialTimeout("unix", sockPath, 3*time.Second)
+	if err != nil {
+		return fmt.Errorf("connect to serial console %s: %w", sockPath, err)
+	}
+	defer conn.Close()
+
+	fmt.Fprintf(os.Stderr, "Connected to %s serial console. Escape character is '^]' (Ctrl+]).\r\n", name)
+
+	if pty.IsTerminal(os.Stdin.Fd()) {
+		origState, err := pty.MakeRaw(os.Stdin.Fd())
+		if err != nil {
+			return fmt.Errorf("enable raw tty: %w", err)
+		}
+		defer func() {
+			_ = pty.Restore(os.Stdin.Fd(), origState)
+			fmt.Fprint(os.Stderr, "\r\nDisconnected.\n")
+		}()
+	}
+
+	remoteDone := make(chan struct{})
+	go func() {
+		defer close(remoteDone)
+		_, _ = io.Copy(os.Stdout, conn)
+	}()
+
+	stdinDone := make(chan struct{})
+	go func() {
+		defer close(stdinDone)
+		buf := make([]byte, 256)
+		for {
+			n, rerr := os.Stdin.Read(buf)
+			if n > 0 {
+				for i := range n {
+					if buf[i] == 0x1d { // Ctrl-]
+						return
+					}
+				}
+				if _, werr := conn.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-remoteDone:
+	case <-stdinDone:
+	}
+	return nil
+}
+
+func cmdScreen(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("screen", flag.ContinueOnError)
+	printOnly := fs.Bool("print", false, "Print URL only without opening browser")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox screen <name> [--print]")
+	}
+	name := fs.Arg(0)
+
+	if _, err := client.GetVM(name); err != nil {
+		return err
+	}
+	screenURL := fmt.Sprintf("%s/#vm/%s/desktop", client.WebURL(), url.PathEscape(name))
+	fmt.Println(screenURL)
+
+	if !*printOnly && (os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("DISPLAY") != "") {
+		if opener, err := exec.LookPath("xdg-open"); err == nil {
+			_ = exec.Command(opener, screenURL).Start()
+		}
+	}
+	return nil
+}
+
+// --- Snapshots & Clone ---
+
+func cmdSnap(client *api.Client, args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: omamox snap ls|create|restore|rm <vm> [snapshot]")
+	}
+	sub, rest := args[0], args[1:]
+
+	switch sub {
+	case "ls", "list":
+		fs := flag.NewFlagSet("snap ls", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox snap ls <vm>")
+		}
+		snaps, err := client.ListSnapshots(fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(snaps)
+		}
+		if len(snaps) == 0 {
+			fmt.Printf("No snapshots for %s.\n", fs.Arg(0))
+			return nil
+		}
+		tw := newTabWriter()
+		fmt.Fprintln(tw, "NAME\tTYPE\tSIZE\tCREATED")
+		for _, s := range snaps {
+			kind, ts, size := "disk", "-", s.VMSize
+			if s.HasRAM {
+				kind = "ram+disk"
+			}
+			if !s.CreatedAt.IsZero() {
+				ts = s.CreatedAt.Local().Format("2006-01-02 15:04:05")
+			}
+			if size == "" {
+				size = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", s.Name, kind, size, ts)
+		}
+		return tw.Flush()
+
+	case "create", "new":
+		if len(rest) < 1 {
+			return errors.New("usage: omamox snap create <vm> [snapshot-name]")
+		}
+		snapName := "snap-" + time.Now().Format("20060102-150405")
+		if len(rest) >= 2 {
+			snapName = rest[1]
+		}
+		snap, err := client.CreateSnapshot(rest[0], snapName)
+		if err != nil {
+			return err
+		}
+		kind := "disk"
+		if snap.HasRAM {
+			kind = "RAM+disk"
+		}
+		fmt.Printf("Created %s snapshot %q for %s\n", kind, snap.Name, rest[0])
+		return nil
+
+	case "restore":
+		if len(rest) < 2 {
+			return errors.New("usage: omamox snap restore <vm> <snapshot-name>")
+		}
+		if err := client.RestoreSnapshot(rest[0], rest[1]); err != nil {
+			return err
+		}
+		fmt.Printf("Restored %s to snapshot %q\n", rest[0], rest[1])
+		return nil
+
+	case "rm", "delete":
+		if len(rest) < 2 {
+			return errors.New("usage: omamox snap rm <vm> <snapshot-name>")
+		}
+		if err := client.DeleteSnapshot(rest[0], rest[1]); err != nil {
+			return err
+		}
+		fmt.Printf("Deleted snapshot %q from %s\n", rest[1], rest[0])
+		return nil
+
+	default:
+		return fmt.Errorf("unknown snap subcommand %q (expected ls, create, restore, rm)", sub)
+	}
+}
+
+func cmdClone(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("clone", flag.ContinueOnError)
+	startNow := fs.Bool("start", false, "Start the cloned VM immediately")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return errors.New("usage: omamox clone <src> <dst> [--start]")
+	}
+	vm, err := client.CloneVM(fs.Arg(0), model.CloneVMRequest{
+		TargetName: fs.Arg(1),
+		StartNow:   *startNow,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Cloned %s -> %s (%s)\n", fs.Arg(0), vm.Name, vm.State)
+	return nil
+}
+
+// --- Images ---
+
+func cmdImage(cfg config.Config, addrOverride string, client *api.Client, args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: omamox image ls|import|seal|rm|prep-script ...")
+	}
+	sub, rest := args[0], args[1:]
+
+	switch sub {
+	case "ls", "list":
+		fs := flag.NewFlagSet("image ls", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		imgs, err := client.ListImages()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(imgs)
+		}
+		if len(imgs) == 0 {
+			fmt.Println("No images yet. Import one with: omamox image import base /path/to/omarchy.qcow2")
+			return nil
+		}
+		tw := newTabWriter()
+		fmt.Fprintln(tw, "NAME\tKIND\tFORMAT\tSIZE\tTINY-READY\tDESCRIPTION")
+		for _, img := range imgs {
+			tiny := "no"
+			if img.TinyReady {
+				tiny = "yes"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				img.Name, img.Kind, img.Format, formatBytes(uint64(img.SizeBytes)), tiny, img.Description)
+		}
+		return tw.Flush()
+
+	case "import":
+		fs := flag.NewFlagSet("image import", flag.ContinueOnError)
+		kind := fs.String("kind", "", "Image kind: base or iso (auto-detected if omitted)")
+		desc := fs.String("desc", "", "Image description")
+		tinyReady := fs.Bool("tiny-ready", false, "Mark image as Omarchy Tiny provisioned")
+		noCopy := fs.Bool("no-copy", false, "Reference file in-place instead of copying into data dir")
+		kernelPath := fs.String("kernel", "", "Optional host kernel path for direct-kernel fast boot")
+		initrdPath := fs.String("initrd", "", "Optional host initrd path for direct-kernel fast boot")
+		kernelArgs := fs.String("kernel-args", "", "Optional kernel command line for direct-kernel boot")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return errors.New("usage: omamox image import <name> <path> [--kind base|iso] [--desc ...] [--tiny-ready] [--no-copy] [--kernel path] [--initrd path] [--kernel-args ...]")
+		}
+		resolvePath := func(raw string) string {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				return ""
+			}
+			p = expandHome(p)
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
+			}
+			return p
+		}
+		img, err := client.ImportImage(model.ImportImageRequest{
+			Name:        fs.Arg(0),
+			SourcePath:  resolvePath(fs.Arg(1)),
+			Kind:        model.ImageKind(*kind),
+			Description: *desc,
+			TinyReady:   *tinyReady,
+			Copy:        !*noCopy,
+			KernelPath:  resolvePath(*kernelPath),
+			InitrdPath:  resolvePath(*initrdPath),
+			KernelArgs:  strings.TrimSpace(*kernelArgs),
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Imported image %q (%s, %s, %s)\n", img.Name, img.Kind, img.Format, formatBytes(uint64(img.SizeBytes)))
+		return nil
+
+	case "seal":
+		fs := flag.NewFlagSet("image seal", flag.ContinueOnError)
+		desc := fs.String("desc", "", "Template description")
+		tinyReady := fs.Bool("tiny-ready", true, "Mark sealed template as Omarchy Tiny ready")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 2 {
+			return errors.New("usage: omamox image seal <vm> <image-name> [--desc ...]")
+		}
+		img, err := client.SealVM(fs.Arg(0), model.SealVMRequest{
+			ImageName:   fs.Arg(1),
+			Description: *desc,
+			TinyReady:   *tinyReady,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Sealed VM %q into base image %q (%s)\n", fs.Arg(0), img.Name, formatBytes(uint64(img.SizeBytes)))
+		return nil
+
+	case "rm", "delete":
+		if len(rest) < 1 {
+			return errors.New("usage: omamox image rm <name>")
+		}
+		if err := client.DeleteImage(rest[0]); err != nil {
+			return err
+		}
+		fmt.Printf("Removed image %q\n", rest[0])
+		return nil
+
+	case "prep-script":
+		script, err := client.PrepScript()
+		if err != nil {
+			if isRemoteAddr(addrOverride) {
+				return err
+			}
+			script = qemu.GoldenImagePrepScript()
+		}
+		fmt.Print(script)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown image subcommand %q (expected ls, import, seal, rm, prep-script)", sub)
+	}
+}
+
+// --- Key, Logs, Doctor, Systemd ---
+
+func cmdKey(cfg config.Config, addrOverride string, client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("key", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Print JSON output")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	info, err := client.SSHKeyInfo()
+	if err != nil {
+		if isRemoteAddr(addrOverride) {
+			return err
+		}
+		kp, kerr := sshkeys.Ensure(cfg.PrivateKeyPath(), cfg.PublicKeyPath())
+		if kerr != nil {
+			return err
+		}
+		info = model.SSHKeyInfo{
+			PublicKey:      kp.PublicKey,
+			Fingerprint:    kp.Fingerprint,
+			PrivateKeyPath: kp.PrivateKeyPath,
+			SSHConfigPath:  cfg.SSHConfigPath(),
+		}
+	}
+	if *asJSON {
+		return printJSON(info)
+	}
+
+	fmt.Printf("Fingerprint:  %s\n", info.Fingerprint)
+	fmt.Printf("Private Key:  %s\n", info.PrivateKeyPath)
+	fmt.Printf("SSH Config:   %s\n", info.SSHConfigPath)
+	fmt.Printf("Public Key:\n%s\n", strings.TrimSpace(info.PublicKey))
+	return nil
+}
+
+func cmdTailscale(client *api.Client, args []string) error {
+	sub := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub, rest = args[0], args[1:]
+	}
+
+	switch sub {
+	case "status":
+		fs := flag.NewFlagSet("tailscale status", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		st, err := client.TailscaleStatus()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		printTailscaleStatus(st)
+		return nil
+
+	case "set-key":
+		fs := flag.NewFlagSet("tailscale set-key", flag.ContinueOnError)
+		tags := fs.String("tags", "", "Default comma-separated Tailscale ACL tags (e.g. tag:omarchy)")
+		noSSH := fs.Bool("no-ssh", false, "Disable Tailscale SSH (--ssh) by default")
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox tailscale set-key <auth-key> [--tags tag:omarchy] [--no-ssh]")
+		}
+
+		setFlags := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+		req := model.UpdateTailscaleRequest{
+			AuthKey:     strings.TrimSpace(fs.Arg(0)),
+			DefaultTags: strings.TrimSpace(*tags),
+		}
+		if !setFlags["tags"] {
+			if cur, err := client.TailscaleStatus(); err == nil {
+				req.DefaultTags = cur.DefaultTags
+			}
+		}
+		if setFlags["no-ssh"] {
+			v := !*noSSH
+			req.TailscaleSSH = &v
+		}
+
+		st, err := client.SetTailscaleConfig(req)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("Saved Tailscale auth key (%s)\n", st.KeyHint)
+		printTailscaleStatus(st)
+		return nil
+
+	case "clear-key":
+		fs := flag.NewFlagSet("tailscale clear-key", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		st, err := client.ClearTailscaleKey()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Println("Cleared saved Tailscale auth key.")
+		if st.EnvOverride {
+			fmt.Println("Note: OMAMOX_TAILSCALE_AUTHKEY environment variable is still set on the daemon.")
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown tailscale subcommand %q (expected status, set-key, clear-key)", sub)
+	}
+}
+
+func printTailscaleStatus(st model.TailscaleConfig) {
+	hostState := "not connected"
+	if st.HostConnected {
+		hostState = "connected"
+	}
+	fmt.Printf("Host Tailscale: %s", hostState)
+	if st.HostTailnet != "" {
+		fmt.Printf(" (%s)", st.HostTailnet)
+	}
+	if st.HostTailscaleIP != "" {
+		fmt.Printf(" — %s", st.HostTailscaleIP)
+	}
+	fmt.Println()
+
+	if st.Configured {
+		src := "saved key"
+		if st.EnvOverride {
+			src = "env OMAMOX_TAILSCALE_AUTHKEY"
+		}
+		fmt.Printf("Auth Key:       %s (%s)\n", st.KeyHint, src)
+	} else {
+		fmt.Printf("Auth Key:       not configured (set with: omamox tailscale set-key tskey-auth-...)\n")
+	}
+	if st.DefaultTags != "" {
+		fmt.Printf("Default Tags:   %s\n", st.DefaultTags)
+	} else {
+		fmt.Printf("Default Tags:   (none)\n")
+	}
+	fmt.Printf("Tailscale SSH:  %v\n", st.TailscaleSSH)
+}
+
+func cmdPool(client *api.Client, args []string) error {
+	sub := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub, rest = args[0], args[1:]
+	}
+
+	switch sub {
+	case "status":
+		fs := flag.NewFlagSet("pool status", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		st, err := client.PoolStatus()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		printPoolStatus(st)
+		return nil
+
+	case "set":
+		fs := flag.NewFlagSet("pool set", flag.ContinueOnError)
+		image := fs.String("image", "", "Base image name for standby VMs")
+		mode := fs.String("mode", "", "Omarchy mode: tiny or full")
+		preset := fs.String("preset", "", "Hardware preset: nano, small, medium, large")
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox pool set <0-5> [--image base] [--preset small] [--mode tiny|full]")
+		}
+		target, err := strconv.Atoi(strings.TrimSpace(fs.Arg(0)))
+		if err != nil || target < 0 || target > 5 {
+			return fmt.Errorf("invalid pool target %q (must be an integer between 0 and 5)", fs.Arg(0))
+		}
+
+		setFlags := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+		req := model.UpdatePoolRequest{Target: &target}
+		if setFlags["image"] {
+			v := strings.TrimSpace(*image)
+			req.Image = &v
+		}
+		if setFlags["mode"] {
+			v := strings.ToLower(strings.TrimSpace(*mode))
+			req.Mode = &v
+		}
+		if setFlags["preset"] {
+			v := strings.TrimSpace(*preset)
+			req.Preset = &v
+		}
+
+		st, err := client.SetPoolConfig(req)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("Updated standby pool target to %d (%s, %s, image=%s)\n", st.Target, st.Mode, st.Preset, st.Image)
+		printPoolStatus(st)
+		return nil
+
+	case "drain":
+		fs := flag.NewFlagSet("pool drain", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		st, err := client.DrainPool()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Println("Drained standby pool (target set to 0).")
+		printPoolStatus(st)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown pool subcommand %q (expected status, set, drain)", sub)
+	}
+}
+
+func printPoolStatus(st model.PoolStatus) {
+	fmt.Printf("Standby Pool:   target=%d  ready=%d  warming=%d\n", st.Target, st.Ready, st.Warming)
+	img := st.Image
+	if img == "" {
+		img = "(none)"
+	}
+	fmt.Printf("Profile:        image=%s  mode=%s  preset=%s\n", img, st.Mode, st.Preset)
+	if st.LastError != "" {
+		fmt.Printf("Last Error:     %s\n", st.LastError)
+	}
+	if len(st.Standbys) > 0 {
+		fmt.Println()
+		tw := newTabWriter()
+		fmt.Fprintln(tw, "STANDBY\tSTATUS\tSTATE\tIMAGE\tMODE\tPRESET")
+		for _, sb := range st.Standbys {
+			status := "warming"
+			if sb.Ready {
+				status = "ready"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", sb.Name, status, sb.State, sb.Image, sb.Mode, sb.Preset)
+		}
+		_ = tw.Flush()
+	}
+}
+
+func cmdLogs(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	lines := fs.Int("lines", 80, "Number of trailing log lines")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: omamox logs <name> [--lines 80]")
+	}
+	out, err := client.VMLogs(fs.Arg(0), *lines)
+	if err != nil {
+		return err
+	}
+	if out == "" {
+		fmt.Println("(no logs yet)")
+		return nil
+	}
+	fmt.Println(out)
+	return nil
+}
+
+func cmdDoctor(cfg config.Config, addrOverride string, client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Print JSON output")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	checks, err := client.Doctor()
+	if err != nil {
+		if isRemoteAddr(addrOverride) {
+			return err
+		}
+		checks = qemu.Doctor(cfg.DataDir)
+	}
+	if *asJSON {
+		return printJSON(checks)
+	}
+
+	allOK := true
+	for _, c := range checks {
+		icon := "✔"
+		if !c.OK {
+			icon, allOK = "✖", false
+		}
+		fmt.Printf("  %s  %-16s %s\n", icon, c.Name, c.Detail)
+		if !c.OK && c.FixHint != "" {
+			fmt.Printf("     %-16s Fix: %s\n", "", c.FixHint)
+		}
+	}
+	if allOK {
+		fmt.Println("\nHost is ready to run Omarchy Tiny and Full Omarchy instances.")
+	}
+	return nil
+}
+
+func cmdSystemd(cfg config.Config, args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: omamox systemd print|install")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		exe = "omamox"
+	} else if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = resolved
+	}
+
+	unit := renderSystemdUnit(exe, cfg.ListenAddr)
+
+	switch args[0] {
+	case "print":
+		fmt.Print(unit)
+		return nil
+	case "install":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		unitDir := filepath.Join(home, ".config", "systemd", "user")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			return err
+		}
+		unitPath := filepath.Join(unitDir, "omamox.service")
+		if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("Wrote %s\n", unitPath)
+
+		if sc, err := exec.LookPath("systemctl"); err == nil {
+			if out, err := exec.Command(sc, "--user", "daemon-reload").CombinedOutput(); err != nil {
+				fmt.Fprintf(os.Stderr, "Note: systemctl --user daemon-reload failed: %s\n", strings.TrimSpace(string(out)))
+				fmt.Println("Enable manually with: systemctl --user enable --now omamox.service")
+				return nil
+			}
+			if out, err := exec.Command(sc, "--user", "enable", "--now", "omamox.service").CombinedOutput(); err != nil {
+				fmt.Fprintf(os.Stderr, "Note: systemctl --user enable --now failed: %s\n", strings.TrimSpace(string(out)))
+				return nil
+			}
+			fmt.Println("Enabled and started omamox.service (systemd user unit).")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown systemd subcommand %q (expected print or install)", args[0])
+	}
+}
+
+func renderSystemdUnit(exe, listenAddr string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Omamox QEMU Hypervisor & Web UI for Omarchy
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%s daemon --listen %s
+KillMode=process
+Restart=on-failure
+RestartSec=2
+PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS
+
+[Install]
+WantedBy=default.target
+`, exe, listenAddr)
+}
+
+// --- Helpers ---
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+func newTabWriter() *tabwriter.Writer {
+	return tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+}
+
+// parseFlags discovers boolean flags from fs automatically, reorders flags before positional
+// arguments, and parses args.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	boolFlags := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
+		}
+	})
+	return fs.Parse(reorderFlags(args, boolFlags))
+}
+
+// reorderFlags moves flags before positional arguments so Go's flag.FlagSet accepts
+// both `omamox new dev1 --mode full` and `omamox new --mode full dev1`.
+func reorderFlags(args []string, boolFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") {
+				name := strings.TrimLeft(a, "-")
+				if name != "h" && name != "help" && !boolFlags[name] && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
+}
+
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func isRemoteAddr(addrOverride string) bool {
+	return strings.TrimSpace(addrOverride) != "" || strings.TrimSpace(os.Getenv("OMAMOX_ADDR")) != ""
+}
+
+func isLoopbackListenAddr(listenAddr string) bool {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		host = listenAddr
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func parseShares(raw []string) ([]model.ShareMount, error) {
+	out := make([]model.ShareMount, 0, len(raw))
+	for _, spec := range raw {
+		parts := strings.Split(spec, ":")
+		if len(parts) < 2 || len(parts) > 3 {
+			return nil, fmt.Errorf("invalid --share %q (expected tag:/host/path[:ro])", spec)
+		}
+		hostPath := expandHome(parts[1])
+		if abs, err := filepath.Abs(hostPath); err == nil {
+			hostPath = abs
+		}
+		out = append(out, model.ShareMount{
+			Tag:      parts[0],
+			HostPath: hostPath,
+			ReadOnly: len(parts) == 3 && strings.EqualFold(parts[2], "ro"),
+		})
+	}
+	return out, nil
+}
+
+func parsePorts(raw []string) ([]model.PortForward, error) {
+	out := make([]model.PortForward, 0, len(raw))
+	for _, spec := range raw {
+		proto := "tcp"
+		parts := strings.Split(spec, ":")
+		if len(parts) == 3 {
+			proto, parts = strings.ToLower(parts[0]), parts[1:]
+		}
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid --port %q (expected [tcp|udp:]hostPort:guestPort)", spec)
+		}
+		if proto != "tcp" && proto != "udp" {
+			return nil, fmt.Errorf("invalid --port %q (protocol must be tcp or udp)", spec)
+		}
+		hp, err1 := strconv.Atoi(parts[0])
+		gp, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || hp < 1 || hp > 65535 || gp < 1 || gp > 65535 {
+			return nil, fmt.Errorf("invalid --port %q (ports must be between 1 and 65535)", spec)
+		}
+		out = append(out, model.PortForward{
+			Protocol:  proto,
+			HostIP:    "127.0.0.1",
+			HostPort:  hp,
+			GuestPort: gp,
+		})
+	}
+	return out, nil
+}
+
+func vmMode(vm *model.VM) string {
+	if vm.Mode != "" {
+		return vm.Mode
+	}
+	if vm.TinyMode {
+		return "tiny"
+	}
+	return "full"
+}
+
+func vmEndpoint(vm *model.VM) string {
+	if len(vm.GuestIPs) > 0 {
+		if vm.NetworkMode == "bridge" {
+			return fmt.Sprintf("%s:22", vm.GuestIPs[0])
+		}
+		if vm.SSHPort > 0 {
+			return fmt.Sprintf("%s (127.0.0.1:%d)", vm.GuestIPs[0], vm.SSHPort)
+		}
+		return vm.GuestIPs[0]
+	}
+	if vm.SSHPort > 0 {
+		return fmt.Sprintf("127.0.0.1:%d", vm.SSHPort)
+	}
+	return "-"
+}
+
+func vmTailnetCol(vm *model.VM) string {
+	if vm.TailscaleIP != "" {
+		return vm.TailscaleIP
+	}
+	if vm.Tailscale {
+		if vm.State == model.StateRunning || vm.State == model.StateStarting {
+			return "enrolling"
+		}
+		return "enabled"
+	}
+	return "-"
+}
+
+func vmUptime(vm *model.VM) string {
+	if vm.State != model.StateRunning || vm.StartedAt == nil || vm.StartedAt.IsZero() {
+		return "-"
+	}
+	d := time.Since(*vm.StartedAt).Round(time.Second)
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm%ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	h, m := int(d.Hours()), int(d.Minutes())%60
+	if h >= 24 {
+		return fmt.Sprintf("%dd%dh", h/24, h%24)
+	}
+	return fmt.Sprintf("%dh%dm", h, m)
+}
+
+func formatBytes(b uint64) string {
+	const (
+		kiB = 1024
+		miB = 1024 * kiB
+		giB = 1024 * miB
+	)
+	switch {
+	case b >= giB:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(giB))
+	case b >= miB:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(miB))
+	case b >= kiB:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kiB))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func waitForVMSSH(client *api.Client, vm *model.VM, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	start := time.Now()
+	deadline := start.Add(timeout)
+	cur := vm
+
+	for {
+		if latest, err := client.GetVM(cur.Name); err == nil {
+			cur = latest
+		}
+		if cur.State != model.StateRunning && cur.State != model.StateStarting {
+			return fmt.Errorf("instance %q entered state %s while waiting for SSH", cur.Name, cur.State)
+		}
+		var addr string
+		if cur.NetworkMode == "bridge" {
+			if len(cur.GuestIPs) > 0 {
+				addr = net.JoinHostPort(cur.GuestIPs[0], "22")
+			}
+		} else if cur.SSHPort > 0 {
+			addr = fmt.Sprintf("127.0.0.1:%d", cur.SSHPort)
+		}
+		if addr != "" && api.ProbeSSHReady(addr, 350*time.Millisecond) {
+			fmt.Printf("SSH ready in %s — run: omamox ssh %s\n", formatDuration(time.Since(start)), cur.Name)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s waiting for %s SSH (try 'omamox console %s' or 'omamox logs %s')",
+				formatDuration(timeout), cur.Name, cur.Name, cur.Name)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func formatDuration(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", max(d.Milliseconds(), 1))
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	return d.Round(time.Second).String()
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}

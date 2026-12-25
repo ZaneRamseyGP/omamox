@@ -1,0 +1,308 @@
+package cli
+
+import (
+	"flag"
+	"io"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"omamox/internal/api"
+	"omamox/internal/config"
+	"omamox/internal/manager"
+	"omamox/internal/model"
+)
+
+func TestReorderFlags(t *testing.T) {
+	bools := map[string]bool{"no-start": true, "no-passwordless-login": true}
+	in := []string{"dev1", "--mode", "full", "--no-start", "--user=alice", "--preset", "medium"}
+	got := reorderFlags(in, bools)
+	want := []string{"--mode", "full", "--no-start", "--user=alice", "--preset", "medium", "dev1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reorderFlags:\n got  %v\n want %v", got, want)
+	}
+
+	// --help / -h must always be treated as boolean flags
+	gotHelp := reorderFlags([]string{"dev1", "--help", "extra"}, nil)
+	wantHelp := []string{"--help", "dev1", "extra"}
+	if !reflect.DeepEqual(gotHelp, wantHelp) {
+		t.Fatalf("reorderFlags --help:\n got  %v\n want %v", gotHelp, wantHelp)
+	}
+
+	// parseFlags auto-discovers bool flags from FlagSet
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	mode := fs.String("mode", "tiny", "")
+	noStart := fs.Bool("no-start", false, "")
+	if err := parseFlags(fs, []string{"vm1", "--no-start", "--mode", "full"}); err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if !*noStart || *mode != "full" || fs.Arg(0) != "vm1" {
+		t.Fatalf("parseFlags mismatch: noStart=%v mode=%q arg=%q", *noStart, *mode, fs.Arg(0))
+	}
+}
+
+func TestParseSharesAndPorts(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	shares, err := parseShares([]string{"code:~/Work", "docs:/tmp/docs:ro"})
+	if err != nil {
+		t.Fatalf("parseShares: %v", err)
+	}
+	wantWork := filepath.Join(home, "Work")
+	if len(shares) != 2 || shares[0].Tag != "code" || shares[0].HostPath != wantWork || shares[0].ReadOnly || !shares[1].ReadOnly {
+		t.Fatalf("unexpected shares: %+v (want %s)", shares, wantWork)
+	}
+
+	ports, err := parsePorts([]string{"8080:80", "udp:5353:53"})
+	if err != nil {
+		t.Fatalf("parsePorts: %v", err)
+	}
+	if len(ports) != 2 || ports[0].Protocol != "tcp" || ports[0].HostPort != 8080 || ports[1].Protocol != "udp" || ports[1].GuestPort != 53 {
+		t.Fatalf("unexpected ports: %+v", ports)
+	}
+
+	if _, err := parsePorts([]string{"sctp:8080:80"}); err == nil {
+		t.Fatal("expected error for invalid protocol")
+	}
+	if _, err := parsePorts([]string{"70000:80"}); err == nil {
+		t.Fatal("expected error for port > 65535")
+	}
+}
+
+func TestIsLoopbackListenAddr(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:8090", "localhost:8090", "[::1]:8090"} {
+		if !isLoopbackListenAddr(addr) {
+			t.Errorf("expected %q to be loopback", addr)
+		}
+	}
+	for _, addr := range []string{"0.0.0.0:8090", ":8090", "192.168.1.10:8090", "[::]:8090"} {
+		if isLoopbackListenAddr(addr) {
+			t.Errorf("expected %q to be non-loopback", addr)
+		}
+	}
+}
+
+func TestFormatDuration(t *testing.T) {
+	if got := formatDuration(38 * time.Millisecond); got != "38ms" {
+		t.Errorf("got %q, want 38ms", got)
+	}
+	if got := formatDuration(2150 * time.Millisecond); got != "2.1s" && got != "2.2s" {
+		t.Errorf("got %q, want ~2.1s", got)
+	}
+}
+
+func TestTailscaleCLICommandsAndNewFlags(t *testing.T) {
+	t.Setenv("OMAMOX_TAILSCALE_AUTHKEY", "")
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:    filepath.Join(tmp, "data"),
+		RuntimeDir: filepath.Join(tmp, "run"),
+		ListenAddr: "127.0.0.1:0",
+		SocketPath: filepath.Join(tmp, "run", "omamoxd.sock"),
+	}
+	mgr, err := manager.New(cfg)
+	if err != nil {
+		t.Fatalf("manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	srv := api.NewServer(mgr, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := api.NewClient(cfg, ts.URL)
+
+	// 1. tailscale set-key
+	if err := cmdTailscale(client, []string{"set-key", "tskey-auth-k999999CNTRL-abcd4321", "--tags", "tag:omarchy", "--no-ssh"}); err != nil {
+		t.Fatalf("cmdTailscale set-key: %v", err)
+	}
+	st, err := client.TailscaleStatus()
+	if err != nil || !st.Configured || st.KeyHint != "tskey-auth-...4321" || st.DefaultTags != "tag:omarchy" || st.TailscaleSSH {
+		t.Fatalf("unexpected status after set-key: %+v err=%v", st, err)
+	}
+
+	// Rotating key without --tags preserves existing default tags
+	if err := cmdTailscale(client, []string{"set-key", "tskey-auth-k999999CNTRL-efgh8765"}); err != nil {
+		t.Fatalf("cmdTailscale rotate key: %v", err)
+	}
+	st, err = client.TailscaleStatus()
+	if err != nil || st.KeyHint != "tskey-auth-...8765" || st.DefaultTags != "tag:omarchy" {
+		t.Fatalf("expected tags preserved on key rotation: %+v err=%v", st, err)
+	}
+
+	// 2. tailscale status
+	if err := cmdTailscale(client, []string{"status"}); err != nil {
+		t.Fatalf("cmdTailscale status: %v", err)
+	}
+
+	// 3. Mutual exclusion of --tailscale and --no-tailscale
+	if err := cmdNew(client, []string{"conflict-vm", "--no-start", "--tailscale", "--no-tailscale"}); err == nil {
+		t.Fatal("expected error when both --tailscale and --no-tailscale are specified")
+	}
+
+	// 4. tailscale clear-key
+	if err := cmdTailscale(client, []string{"clear-key"}); err != nil {
+		t.Fatalf("cmdTailscale clear-key: %v", err)
+	}
+	st, err = client.TailscaleStatus()
+	if err != nil || st.Configured {
+		t.Fatalf("expected cleared key: %+v err=%v", st, err)
+	}
+
+	// 5. vmTailnetCol helper formatting
+	if got := vmTailnetCol(&model.VM{}); got != "-" {
+		t.Errorf("got %q, want -", got)
+	}
+	if got := vmTailnetCol(&model.VM{Tailscale: true, State: model.StateRunning}); got != "enrolling" {
+		t.Errorf("got %q, want enrolling", got)
+	}
+	if got := vmTailnetCol(&model.VM{Tailscale: true, TailscaleIP: "100.77.1.2"}); got != "100.77.1.2" {
+		t.Errorf("got %q, want 100.77.1.2", got)
+	}
+
+	// Verify cmdNew --no-tailscale / --tailscale-key flag parsing via parseFlags
+	fs := flag.NewFlagSet("new-ts-test", flag.ContinueOnError)
+	tsEnable := fs.Bool("tailscale", false, "")
+	noTS := fs.Bool("no-tailscale", false, "")
+	tsKey := fs.String("tailscale-key", "", "")
+	tsTags := fs.String("tailscale-tags", "", "")
+	noTSSSH := fs.Bool("no-tailscale-ssh", false, "")
+	if err := parseFlags(fs, []string{"box1", "--tailscale", "--tailscale-key", "tskey-auth-12345678", "--tailscale-tags", "tag:omarchy", "--no-tailscale-ssh"}); err != nil {
+		t.Fatalf("parseFlags tailscale: %v", err)
+	}
+	if !*tsEnable || *noTS || *tsKey != "tskey-auth-12345678" || *tsTags != "tag:omarchy" || !*noTSSSH || fs.Arg(0) != "box1" {
+		t.Fatalf("unexpected parsed flags: ts=%v noTS=%v key=%q tags=%q noSSH=%v arg=%q", *tsEnable, *noTS, *tsKey, *tsTags, *noTSSSH, fs.Arg(0))
+	}
+	if strings.Contains(st.KeyHint, "efgh8765") {
+		t.Fatalf("cleared key hint must not retain secret")
+	}
+}
+
+func TestPoolCLICommands(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:    filepath.Join(tmp, "data"),
+		RuntimeDir: filepath.Join(tmp, "run"),
+		ListenAddr: "127.0.0.1:0",
+		SocketPath: filepath.Join(tmp, "run", "omamoxd.sock"),
+	}
+	mgr, err := manager.New(cfg)
+	if err != nil {
+		t.Fatalf("manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	// Import a base image so --image validation passes
+	imgFile := filepath.Join(tmp, "base.qcow2")
+	if err := os.WriteFile(imgFile, []byte("mock-base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ImportImage(model.ImportImageRequest{Name: "base", SourcePath: imgFile, Copy: true}); err != nil {
+		t.Fatalf("ImportImage: %v", err)
+	}
+
+	srv := api.NewServer(mgr, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := api.NewClient(cfg, ts.URL)
+
+	// 1. Default status
+	if err := cmdPool(client, nil); err != nil {
+		t.Fatalf("cmdPool default: %v", err)
+	}
+
+	// 2. pool set
+	if err := cmdPool(client, []string{"set", "2", "--image", "base", "--preset", "medium", "--mode", "full"}); err != nil {
+		t.Fatalf("cmdPool set: %v", err)
+	}
+	st, err := client.PoolStatus()
+	if err != nil || st.Target != 2 || st.Image != "base" || st.Preset != "medium" || st.Mode != model.ModeFull {
+		t.Fatalf("unexpected pool status after set: %+v err=%v", st, err)
+	}
+
+	// 3. Reject out-of-range target
+	if err := cmdPool(client, []string{"set", "9"}); err == nil {
+		t.Fatal("expected error for pool target 9")
+	}
+
+	// 4. pool status --json
+	if err := cmdPool(client, []string{"status", "--json"}); err != nil {
+		t.Fatalf("cmdPool status --json: %v", err)
+	}
+
+	// 5. pool drain
+	if err := cmdPool(client, []string{"drain"}); err != nil {
+		t.Fatalf("cmdPool drain: %v", err)
+	}
+	st, err = client.PoolStatus()
+	if err != nil || st.Target != 0 {
+		t.Fatalf("expected target=0 after drain, got %+v err=%v", st, err)
+	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	out, readErr := io.ReadAll(r)
+	_ = r.Close()
+	if readErr != nil {
+		t.Fatalf("read pipe: %v", readErr)
+	}
+	return string(out), runErr
+}
+
+func TestSystemdUnitKillModeProcess(t *testing.T) {
+	unit := renderSystemdUnit("/usr/bin/omamox", "127.0.0.1:8090")
+	for _, want := range []string{
+		"[Service]",
+		"ExecStart=/usr/bin/omamox daemon --listen 127.0.0.1:8090",
+		"KillMode=process",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+
+	cfg := config.Config{ListenAddr: "127.0.0.1:8090"}
+	printed, err := captureStdout(t, func() error {
+		return cmdSystemd(cfg, []string{"print"})
+	})
+	if err != nil {
+		t.Fatalf("cmdSystemd print: %v", err)
+	}
+	if !strings.Contains(printed, "KillMode=process") {
+		t.Fatalf("cmdSystemd print missing KillMode=process:\n%s", printed)
+	}
+}
+
+func TestVersionCommandAndFlag(t *testing.T) {
+	orig := Version
+	Version = "0.4.2-test"
+	defer func() { Version = orig }()
+
+	for _, args := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+		out, err := captureStdout(t, func() error {
+			return run(args)
+		})
+		if err != nil {
+			t.Fatalf("run(%v): %v", args, err)
+		}
+		if got, want := strings.TrimSpace(out), "omamox 0.4.2-test"; got != want {
+			t.Fatalf("run(%v) output = %q, want %q", args, got, want)
+		}
+	}
+}

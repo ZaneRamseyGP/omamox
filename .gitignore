@@ -1,0 +1,7 @@
+/bin/
+/omamox
+*.qcow2
+*.iso
+*.img
+.DS_Store
+coverage.out

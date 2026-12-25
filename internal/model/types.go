@@ -1,0 +1,327 @@
+package model
+
+import "time"
+
+// VMState represents the lifecycle state of a VM instance.
+type VMState string
+
+const (
+	StateStopped  VMState = "stopped"
+	StateStarting VMState = "starting"
+	StateRunning  VMState = "running"
+	StatePaused   VMState = "paused"
+	StateStopping VMState = "stopping"
+	StateError    VMState = "error"
+)
+
+// Omarchy VM execution modes.
+const (
+	ModeTiny = "tiny"
+	ModeFull = "full"
+)
+
+// Preset defines an opinionated resource profile for Omarchy Tiny instances.
+type Preset struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	VCPUs       int    `json:"vcpus"`
+	MemoryMB    int    `json:"memory_mb"`
+	DiskGB      int    `json:"disk_gb"`
+}
+
+// PortForward maps a host port to a guest port in user-mode networking.
+type PortForward struct {
+	Protocol  string `json:"protocol"` // tcp or udp
+	HostIP    string `json:"host_ip"`  // default 127.0.0.1
+	HostPort  int    `json:"host_port"`
+	GuestPort int    `json:"guest_port"`
+}
+
+// ShareMount exposes a host directory into the guest via 9p virtfs.
+type ShareMount struct {
+	Tag      string `json:"tag"`
+	HostPath string `json:"host_path"`
+	ReadOnly bool   `json:"read_only"`
+}
+
+// ImageKind distinguishes golden backing templates from raw installer ISOs.
+type ImageKind string
+
+const (
+	ImageKindBase ImageKind = "base" // qcow2/raw golden Omarchy Tiny disk template
+	ImageKindISO  ImageKind = "iso"  // installer ISO
+)
+
+// Image represents a base disk template or installer ISO managed by Omamox.
+type Image struct {
+	Name        string    `json:"name"`
+	Kind        ImageKind `json:"kind"`
+	Format      string    `json:"format"` // qcow2, raw, iso
+	Path        string    `json:"path"`
+	SizeBytes   int64     `json:"size_bytes"`
+	VirtualSize int64     `json:"virtual_size"`
+	Description string    `json:"description,omitempty"`
+	TinyReady   bool      `json:"tiny_ready"`
+	KernelPath  string    `json:"kernel_path,omitempty"`
+	InitrdPath  string    `json:"initrd_path,omitempty"`
+	KernelArgs  string    `json:"kernel_args,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// Snapshot represents a qcow2 snapshot on a VM disk.
+type Snapshot struct {
+	Name      string    `json:"name"`
+	ID        string    `json:"id,omitempty"`
+	VMSize    string    `json:"vm_size,omitempty"`
+	HasRAM    bool      `json:"has_ram"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// VM represents an Omarchy Tiny or Full Omarchy virtual machine instance.
+type VM struct {
+	Name              string        `json:"name"`
+	RuntimeName       string        `json:"runtime_name,omitempty"` // actual disk/runtime dir & QEMU -name stem when claimed from pool
+	PoolStandby       bool          `json:"pool_standby,omitempty"`
+	PoolReady         bool          `json:"pool_ready,omitempty"`
+	ClaimedFromPool   bool          `json:"claimed_from_pool,omitempty"`
+	Image             string        `json:"image"`                  // base image name (empty if blank/ISO install)
+	ISO               string        `json:"iso,omitempty"`          // optional attached installer ISO
+	Mode              string        `json:"mode"`                   // "tiny" (default) or "full"
+	Preset            string        `json:"preset"`                 // nano, small, medium, large, custom
+	VCPUs             int           `json:"vcpus"`
+	MemoryMB          int           `json:"memory_mb"`
+	DiskGB            int           `json:"disk_gb"`
+	TinyMode          bool          `json:"tiny_mode"`              // synced with Mode == "tiny"
+	UEFI              bool          `json:"uefi"`                   // boot with OVMF UEFI firmware
+	NetworkMode       string        `json:"network_mode"`           // user (default) or bridge
+	BridgeName        string        `json:"bridge_name,omitempty"`  // e.g. omamox0
+	SSHPort           int           `json:"ssh_port"`               // auto-allocated host SSH port in user mode
+	PortForwards      []PortForward `json:"port_forwards,omitempty"`
+	Shares            []ShareMount  `json:"shares,omitempty"`
+	SSHPublicKey      string        `json:"ssh_public_key,omitempty"`
+	Username          string        `json:"username"`
+	PasswordSet       bool          `json:"password_set"`
+	PasswordlessLogin bool          `json:"passwordless_login"`
+	AutoStart         bool          `json:"auto_start"`
+	BootSnapshot      string        `json:"boot_snapshot,omitempty"`
+	Tailscale         bool          `json:"tailscale,omitempty"`
+	TailscaleSSH      bool          `json:"tailscale_ssh,omitempty"`
+	TailscaleTags     string        `json:"tailscale_tags,omitempty"`
+	Notes             string        `json:"notes,omitempty"`
+
+	// Runtime fields (reconciled live against QEMU/QMP)
+	State        VMState    `json:"state"`
+	PID          int        `json:"pid,omitempty"`
+	GuestIPs     []string   `json:"guest_ips,omitempty"`
+	TailscaleIP  string     `json:"tailscale_ip,omitempty"`
+	TailscaleDNS string     `json:"tailscale_dns,omitempty"`
+	DiskActual   int64      `json:"disk_actual_bytes,omitempty"`
+	DiskVirtual  int64      `json:"disk_virtual_bytes,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+}
+
+// EffectiveRuntimeName returns the backing disk/runtime directory and QEMU -name stem.
+func (v *VM) EffectiveRuntimeName() string {
+	if v == nil {
+		return ""
+	}
+	if v.RuntimeName != "" {
+		return v.RuntimeName
+	}
+	return v.Name
+}
+
+// PoolConfig persists pre-warmed standby pool configuration in pool.json.
+type PoolConfig struct {
+	Target int    `json:"target"`
+	Image  string `json:"image"`
+	Mode   string `json:"mode"`
+	Preset string `json:"preset"`
+}
+
+// PoolStandbyInfo describes one internal pre-warmed standby VM in the pool.
+type PoolStandbyInfo struct {
+	Name      string    `json:"name"`
+	State     VMState   `json:"state"`
+	Ready     bool      `json:"ready"`
+	Image     string    `json:"image"`
+	Mode      string    `json:"mode"`
+	Preset    string    `json:"preset"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// PoolStatus reports live standby pool state and configuration.
+type PoolStatus struct {
+	Target    int               `json:"target"`
+	Ready     int               `json:"ready"`
+	Warming   int               `json:"warming"`
+	Image     string            `json:"image"`
+	Mode      string            `json:"mode"`
+	Preset    string            `json:"preset"`
+	LastError string            `json:"last_error,omitempty"`
+	Standbys  []PoolStandbyInfo `json:"standbys"`
+}
+
+// UpdatePoolRequest updates pre-warmed standby pool settings.
+type UpdatePoolRequest struct {
+	Target *int    `json:"target,omitempty"`
+	Image  *string `json:"image,omitempty"`
+	Mode   *string `json:"mode,omitempty"`
+	Preset *string `json:"preset,omitempty"`
+}
+
+// HostInfo reports hypervisor host capabilities and live resource metrics.
+type HostInfo struct {
+	Hostname        string  `json:"hostname"`
+	Kernel          string  `json:"kernel"`
+	OmarchyTinyHost bool    `json:"omarchy_tiny_host"`
+	KVM             bool    `json:"kvm"`
+	KVMError        string  `json:"kvm_error,omitempty"`
+	QEMUBinary      string  `json:"qemu_binary,omitempty"`
+	QEMUVersion     string  `json:"qemu_version,omitempty"`
+	QEMUImgBinary   string  `json:"qemu_img_binary,omitempty"`
+	OVMFCodePath    string  `json:"ovmf_code_path,omitempty"`
+	OVMFVarsPath    string  `json:"ovmf_vars_path,omitempty"`
+	CPUCores        int     `json:"cpu_cores"`
+	LoadAvg1        float64 `json:"load_avg_1"`
+	MemTotalBytes   uint64  `json:"mem_total_bytes"`
+	MemUsedBytes    uint64  `json:"mem_used_bytes"`
+	MemAvailBytes   uint64  `json:"mem_avail_bytes"`
+	DiskTotalBytes  uint64  `json:"disk_total_bytes"`
+	DiskFreeBytes   uint64  `json:"disk_free_bytes"`
+	DataDir         string  `json:"data_dir"`
+	TotalVMs        int     `json:"total_vms"`
+	RunningVMs      int     `json:"running_vms"`
+	TotalImages     int     `json:"total_images"`
+}
+
+// DoctorCheck represents a single readiness check for the host.
+type DoctorCheck struct {
+	Name    string `json:"name"`
+	OK      bool   `json:"ok"`
+	Detail  string `json:"detail"`
+	FixHint string `json:"fix_hint,omitempty"`
+}
+
+// CreateVMRequest is the payload for creating a new Omarchy Tiny or Full instance.
+type CreateVMRequest struct {
+	Name              string        `json:"name"`
+	Image             string        `json:"image,omitempty"`
+	ISO               string        `json:"iso,omitempty"`
+	Mode              string        `json:"mode,omitempty"` // "tiny" (default) or "full"
+	Preset            string        `json:"preset,omitempty"`
+	VCPUs             int           `json:"vcpus,omitempty"`
+	MemoryMB          int           `json:"memory_mb,omitempty"`
+	DiskGB            int           `json:"disk_gb,omitempty"`
+	TinyMode          *bool         `json:"tiny_mode,omitempty"`
+	UEFI              *bool         `json:"uefi,omitempty"`
+	NetworkMode       string        `json:"network_mode,omitempty"`
+	BridgeName        string        `json:"bridge_name,omitempty"`
+	PortForwards      []PortForward `json:"port_forwards,omitempty"`
+	Shares            []ShareMount  `json:"shares,omitempty"`
+	SSHPublicKey      string        `json:"ssh_public_key,omitempty"`
+	Username          string        `json:"username,omitempty"`
+	Password          string        `json:"password,omitempty"`
+	PasswordlessLogin *bool         `json:"passwordless_login,omitempty"`
+	AutoStart         bool          `json:"auto_start,omitempty"`
+	StartNow          bool          `json:"start_now,omitempty"`
+	BootSnapshot      string        `json:"boot_snapshot,omitempty"`
+	Tailscale         *bool         `json:"tailscale,omitempty"`
+	TailscaleSSH      *bool         `json:"tailscale_ssh,omitempty"`
+	TailscaleTags     string        `json:"tailscale_tags,omitempty"`
+	TailscaleAuthKey  string        `json:"tailscale_auth_key,omitempty"`
+	Notes             string        `json:"notes,omitempty"`
+}
+
+// UpdateVMRequest updates stopped VM hardware/config fields.
+type UpdateVMRequest struct {
+	VCPUs             *int          `json:"vcpus,omitempty"`
+	MemoryMB          *int          `json:"memory_mb,omitempty"`
+	DiskGB            *int          `json:"disk_gb,omitempty"`
+	Mode              *string       `json:"mode,omitempty"`
+	TinyMode          *bool         `json:"tiny_mode,omitempty"`
+	PasswordlessLogin *bool         `json:"passwordless_login,omitempty"`
+	AutoStart         *bool         `json:"auto_start,omitempty"`
+	ISO               *string       `json:"iso,omitempty"`
+	Notes             *string       `json:"notes,omitempty"`
+	PortForwards      []PortForward `json:"port_forwards,omitempty"`
+	Shares            []ShareMount  `json:"shares,omitempty"`
+}
+
+// SSHKeyInfo describes Omamox's managed Ed25519 SSH identity and SSH config path.
+type SSHKeyInfo struct {
+	PublicKey      string `json:"public_key"`
+	Fingerprint    string `json:"fingerprint"`
+	PrivateKeyPath string `json:"private_key_path"`
+	SSHConfigPath  string `json:"ssh_config_path"`
+}
+
+// TailscaleConfig describes Omamox's automatic Tailnet enrollment settings and host Tailscale status.
+type TailscaleConfig struct {
+	Configured      bool   `json:"configured"`
+	KeyHint         string `json:"key_hint,omitempty"`
+	EnvOverride     bool   `json:"env_override"`
+	DefaultTags     string `json:"default_tags,omitempty"`
+	TailscaleSSH    bool   `json:"tailscale_ssh"`
+	HostTailnet     string `json:"host_tailnet,omitempty"`
+	HostTailscaleIP string `json:"host_tailscale_ip,omitempty"`
+	HostConnected   bool   `json:"host_connected"`
+}
+
+// UpdateTailscaleRequest updates Omamox's saved Tailscale auth key and default enrollment options.
+type UpdateTailscaleRequest struct {
+	AuthKey      string `json:"auth_key,omitempty"`
+	DefaultTags  string `json:"default_tags"`
+	TailscaleSSH *bool  `json:"tailscale_ssh,omitempty"`
+}
+
+// GliffInfo describes one-click Gliff and SSH connection details for a VM.
+type GliffInfo struct {
+	GliffAvailable   bool   `json:"gliff_available"`
+	Launched         bool   `json:"launched"`
+	SSHAlias         string `json:"ssh_alias"`
+	Host             string `json:"host"`
+	Port             int    `json:"port"`
+	User             string `json:"user"`
+	Command          string `json:"command"`
+	HeadlessCommand  string `json:"headless_command"`
+	TailscaleCommand string `json:"tailscale_command,omitempty"`
+	SSHCommand       string `json:"ssh_command"`
+	SSHConfig        string `json:"ssh_config"`
+}
+
+// ImportImageRequest imports a local disk image or ISO into Omamox.
+type ImportImageRequest struct {
+	Name        string    `json:"name"`
+	SourcePath  string    `json:"source_path"`
+	Kind        ImageKind `json:"kind,omitempty"`
+	Description string    `json:"description,omitempty"`
+	TinyReady   bool      `json:"tiny_ready"`
+	Copy        bool      `json:"copy"` // copy into Omamox data dir (default true)
+	KernelPath  string    `json:"kernel_path,omitempty"`
+	InitrdPath  string    `json:"initrd_path,omitempty"`
+	KernelArgs  string    `json:"kernel_args,omitempty"`
+}
+
+// CloneVMRequest clones an existing VM into a new VM.
+type CloneVMRequest struct {
+	TargetName string `json:"target_name"`
+	StartNow   bool   `json:"start_now,omitempty"`
+}
+
+// SealVMRequest turns a stopped VM's disk into a reusable base template image.
+type SealVMRequest struct {
+	ImageName   string `json:"image_name"`
+	Description string `json:"description,omitempty"`
+	TinyReady   bool   `json:"tiny_ready"`
+}
+
+// Event is broadcast over /api/v1/ws/events for live UI updates.
+type Event struct {
+	Type      string    `json:"type"` // vm.updated, vm.deleted, image.updated, host.stats, pool.updated
+	VM        string    `json:"vm,omitempty"`
+	Timestamp time.Time `json:"timestamp"`
+	Payload   any       `json:"payload,omitempty"`
+}
