@@ -11,8 +11,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -432,9 +434,80 @@ func RenderHostBlock(e HostEntry, privateKeyPath string) string {
 	return b.String()
 }
 
-// RenderSSHConfig builds the full managed ssh_config file for all VMs.
+var (
+	validSSHHostTokenRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	validSSHHostnameRe  = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+)
+
+// ValidateSSHHostName validates that host is a safe SSH HostName target: either
+// 127.0.0.1 (user-mode hostfwd), a routable unicast IPv4 address (not loopback,
+// unspecified, multicast, or link-local), or a strict DNS hostname without
+// whitespace, newlines, or OpenSSH config injection tokens.
+func ValidateSSHHostName(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" || strings.ContainsAny(h, " \t\r\n\x00#\"'%*?!") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		if !addr.Is4() {
+			return false
+		}
+		if addr == netip.MustParseAddr("127.0.0.1") {
+			return true
+		}
+		return !addr.IsLoopback() && !addr.IsUnspecified() && !addr.IsMulticast() && !addr.IsLinkLocalUnicast() && !addr.IsLinkLocalMulticast()
+	}
+	// Reject numeric-looking dotted quads that failed ParseAddr (e.g. "999.1.2.3")
+	allDigitsDots := true
+	for _, r := range h {
+		if (r < '0' || r > '9') && r != '.' {
+			allDigitsDots = false
+			break
+		}
+	}
+	if allDigitsDots {
+		return false
+	}
+	return len(h) <= 253 && validSSHHostnameRe.MatchString(h)
+}
+
+func isValidHostEntry(e HostEntry) bool {
+	alias := e.Alias
+	if alias == "" {
+		alias = Alias(e.VMName)
+	}
+	if alias == "" || !validSSHHostTokenRe.MatchString(alias) {
+		return false
+	}
+	host := e.HostName
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if !ValidateSSHHostName(host) {
+		return false
+	}
+	user := e.User
+	if user == "" {
+		user = "omarchy"
+	}
+	if !validSSHHostTokenRe.MatchString(user) {
+		return false
+	}
+	if e.Port < 0 || e.Port > 65535 {
+		return false
+	}
+	return true
+}
+
+// RenderSSHConfig builds the full managed ssh_config file for all VMs,
+// skipping any entry with an invalid or unsafe HostName, Alias, or User.
 func RenderSSHConfig(entries []HostEntry, privateKeyPath string) string {
-	sorted := append([]HostEntry(nil), entries...)
+	sorted := make([]HostEntry, 0, len(entries))
+	for _, e := range entries {
+		if isValidHostEntry(e) {
+			sorted = append(sorted, e)
+		}
+	}
 	sort.Slice(sorted, func(i, j int) bool {
 		ai := sorted[i].Alias
 		if ai == "" {

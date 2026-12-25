@@ -63,14 +63,35 @@ func NewClient(cfg config.Config, addrOverride string) *Client {
 		addr = cfg.ListenAddr
 	}
 	base := normalizeHTTPURL(addr)
+	tok := strings.TrimSpace(os.Getenv("OMAMOX_TOKEN"))
+	if tok == "" && cfg.DataDir != "" && isLoopbackURL(base) {
+		if raw, err := os.ReadFile(cfg.APITokenPath()); err == nil {
+			tok = strings.TrimSpace(string(raw))
+		}
+	}
 	return &Client{
 		httpClient: &http.Client{Timeout: shortTimeout},
 		longClient: &http.Client{Timeout: longTimeout},
 		baseURL:    base,
 		webURL:     base,
 		endpoint:   base,
-		token:      strings.TrimSpace(os.Getenv("OMAMOX_TOKEN")),
+		token:      tok,
 	}
+}
+
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // SetToken overrides the bearer token sent on HTTP API requests.
@@ -280,6 +301,10 @@ func (c *Client) LaunchGliff(name string, headless bool) (*model.GliffInfo, erro
 func (c *Client) VMLogs(name string, lines int) (string, error) {
 	out, err := doVal[struct{ Logs string `json:"logs"` }](c, false, http.MethodGet, fmt.Sprintf("%s?lines=%d", vmPath(name, "/logs"), lines), nil)
 	return out.Logs, err
+}
+
+func (c *Client) SSHReady(name string) (SSHReadyStatus, error) {
+	return doVal[SSHReadyStatus](c, false, http.MethodGet, vmPath(name, "/ssh-ready"), nil)
 }
 
 func (c *Client) ListSnapshots(name string) ([]model.Snapshot, error) {

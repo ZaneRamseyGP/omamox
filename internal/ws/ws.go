@@ -31,6 +31,7 @@ const (
 const (
 	wsGUID                = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 	defaultMaxMessageSize = 16 << 20 // 16 MiB
+	defaultWriteTimeout   = 10 * time.Second
 	closeWriteTimeout     = 2 * time.Second
 )
 
@@ -44,14 +45,14 @@ var (
 // Conn represents a server-side RFC 6455 WebSocket connection.
 // Concurrent calls to Write* and Close are safe; ReadMessage should be called by one goroutine.
 type Conn struct {
-	conn      net.Conn
-	br        *bufio.Reader
-	bw        *bufio.Writer
-	wmu       sync.Mutex
-	closed    atomic.Bool
-	closeSent atomic.Bool
+	conn   net.Conn
+	br     *bufio.Reader
+	bw     *bufio.Writer
+	wmu    sync.Mutex
+	closed atomic.Bool
 
 	maxMessageSize int64
+	writeTimeout   time.Duration
 }
 
 // Upgrade upgrades an HTTP connection to a WebSocket connection per RFC 6455.
@@ -90,8 +91,8 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 		return nil, fmt.Errorf("ws: hijack: %w", err)
 	}
 
-	// Clear any HTTP server deadlines inherited from net/http.
-	_ = conn.SetDeadline(time.Time{})
+	// Bound the handshake response write, then clear deadlines inherited from net/http.
+	_ = conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 
 	accept := computeAcceptKey(key)
 	var resp strings.Builder
@@ -121,12 +122,14 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("ws: flush handshake: %w", err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 
 	return &Conn{
 		conn:           conn,
 		br:             rw.Reader,
 		bw:             rw.Writer,
 		maxMessageSize: defaultMaxMessageSize,
+		writeTimeout:   defaultWriteTimeout,
 	}, nil
 }
 
@@ -323,8 +326,8 @@ func (c *Conn) WritePong(data []byte) error {
 	return c.writeFrame(OpPong, data)
 }
 
-// Close sends a Close control frame once (bounded by a short write deadline) and
-// closes the underlying network connection.
+// Close sends a Close control frame once (when no writer is stalled) and
+// closes the underlying network connection without deadlocking behind a blocked write.
 func (c *Conn) Close() error {
 	return c.closeWithPayload([]byte{0x03, 0xe8}) // 1000 normal closure
 }
@@ -333,24 +336,27 @@ func (c *Conn) closeWithPayload(payload []byte) error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	c.wmu.Lock()
-	if c.closeSent.CompareAndSwap(false, true) {
-		if len(payload) > 125 {
-			payload = payload[:125]
-		}
-		_ = c.conn.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
-		var hdr [2]byte
-		hdr[0] = 0x80 | OpClose
-		hdr[1] = byte(len(payload))
-		_, _ = c.bw.Write(hdr[:])
-		if len(payload) > 0 {
-			_, _ = c.bw.Write(payload)
-		}
-		_ = c.bw.Flush()
+	// If another goroutine is mid-write (potentially stalled on a slow browser),
+	// interrupt it immediately via write deadline + underlying close without blocking on wmu.
+	if !c.wmu.TryLock() {
+		_ = c.conn.SetWriteDeadline(time.Now())
+		return c.conn.Close()
 	}
-	err := c.conn.Close()
-	c.wmu.Unlock()
-	return err
+	defer c.wmu.Unlock()
+
+	if len(payload) > 125 {
+		payload = payload[:125]
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(closeWriteTimeout))
+	var hdr [2]byte
+	hdr[0] = 0x80 | OpClose
+	hdr[1] = byte(len(payload))
+	_, _ = c.bw.Write(hdr[:])
+	if len(payload) > 0 {
+		_, _ = c.bw.Write(payload)
+	}
+	_ = c.bw.Flush()
+	return c.conn.Close()
 }
 
 func (c *Conn) writeFrame(opcode byte, payload []byte) error {
@@ -364,6 +370,12 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	if c.closed.Load() {
 		return ErrClosed
 	}
+
+	wt := c.writeTimeout
+	if wt <= 0 {
+		wt = defaultWriteTimeout
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(wt))
 
 	var hdr [10]byte
 	hdr[0] = 0x80 | (opcode & 0x0F)

@@ -79,6 +79,7 @@
     }
 
     peek(n) {
+      if (n <= 0) return new Uint8Array(0);
       if (this.length < n) return null;
       if (this.chunks[0].byteLength - this.offset >= n) {
         return this.chunks[0].subarray(this.offset, this.offset + n);
@@ -99,6 +100,7 @@
     }
 
     read(n) {
+      if (n <= 0) return new Uint8Array(0);
       const data = this.peek(n);
       if (!data) return null;
       this.skip(n);
@@ -106,6 +108,7 @@
     }
 
     skip(n) {
+      if (n <= 0) return;
       let rem = n;
       this.length -= n;
       while (rem > 0 && this.chunks.length > 0) {
@@ -442,16 +445,18 @@
         }
 
         if (r.enc === 0) {
+          if (r.w === 0 || r.h === 0) {
+            this._currentRect = null;
+            continue;
+          }
           const byteLen = r.w * r.h * 4;
           if (this.queue.length < byteLen) return false;
           const pixels = this.queue.read(byteLen);
-          if (r.w > 0 && r.h > 0) {
-            const img = this.ctx.createImageData(r.w, r.h);
-            const dst = img.data;
-            dst.set(pixels);
-            for (let i = 3; i < dst.length; i += 4) dst[i] = 255;
-            this.ctx.putImageData(img, r.x, r.y);
-          }
+          const img = this.ctx.createImageData(r.w, r.h);
+          const dst = img.data;
+          dst.set(pixels);
+          for (let i = 3; i < dst.length; i += 4) dst[i] = 255;
+          this.ctx.putImageData(img, r.x, r.y);
           this._currentRect = null;
           continue;
         }
@@ -594,5 +599,6 @@
     }
   }
 
+  OmamoxRFB.ByteQueue = ByteQueue;
   global.OmamoxRFB = OmamoxRFB;
 })(window);

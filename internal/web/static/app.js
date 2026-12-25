@@ -36,16 +36,16 @@
     tailscale: null,
     pool: null,
 
-    gliffCache: {},     // vmName -> GliffInfo
-    snapshotsCache: {}, // vmName -> Snapshot[]
-    logsCache: {},      // vmName -> string
+    gliffCache: Object.create(null),     // vmName -> GliffInfo
+    snapshotsCache: Object.create(null), // vmName -> Snapshot[]
+    logsCache: Object.create(null),      // vmName -> string
 
     filterQuery: '',
     filterMode: 'all', // all | running | stopped | tiny | full
 
     // Multi-tab terminals persisted per VM:
-    // termStore[vmName] = { activeId, seq, fontSize, zenMode, tabs: [ {id, title, mode, status, statusDetail, cols, rows, ws, term, hostEl} ] }
-    termStore: {},
+    // termStore[vmName] = { initialized, activeId, seq, fontSize, zenMode, allowClipboard, tabs: [...] }
+    termStore: Object.create(null),
 
     // Active VNC session (destroyed on leaving desktop tab)
     vnc: {
@@ -54,11 +54,19 @@
       state: 'disconnected',
       detail: 'Disconnected',
       fit: true,
+      allowClipboard: false,
       width: 0,
       height: 0
     },
 
+    auth: {
+      required: false,
+      authenticated: false,
+      locked: false
+    },
+
     eventsWS: null,
+    eventsRetryTimer: null,
     eventsRetryMs: 1000,
     eventsConnectedOnce: false,
     dropdownOpen: null
@@ -138,14 +146,20 @@
     return `gliff ${(vm && vm.username) || 'omarchy'}@${target}`;
   }
 
+  function defaultSnapshotName(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `snap-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  }
+
   function wsURL(path) {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${location.host}${path}`;
   }
 
-  async function api(method, path, body) {
+  async function api(method, path, body, reqOpts = {}) {
     const opts = {
       method,
+      credentials: 'same-origin',
       headers: { Accept: 'application/json' }
     };
     if (body !== undefined) {
@@ -162,9 +176,14 @@
     } catch (_) {
       json = null;
     }
+    if (res.status === 401 && !reqOpts.skipAuthLock) {
+      enterLockedState('Session expired or authentication required.');
+    }
     if (!res.ok) {
       const msg = (json && (json.error || json.message)) || text || `HTTP ${res.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
     }
     return json;
   }
@@ -377,6 +396,7 @@
       api('GET', '/api/v1/tailscale'),
       api('GET', '/api/v1/pool')
     ]);
+    if (state.auth.locked) return;
     if (results[0].status === 'fulfilled' && results[0].value) state.host = results[0].value;
     if (results[1].status === 'fulfilled' && Array.isArray(results[1].value)) state.vms = results[1].value;
     if (results[2].status === 'fulfilled' && Array.isArray(results[2].value)) state.images = results[2].value;
@@ -490,8 +510,172 @@
     return state.vms.find((v) => v.name === name) || null;
   }
 
+  // ---- Auth / Unlock Overlay ----
+  function syncLockButton() {
+    const btn = document.getElementById('sidebar-lock-btn');
+    if (btn) {
+      btn.classList.toggle('hidden', !(state.auth.required && state.auth.authenticated));
+    }
+  }
+
+  function showAuthOverlay(errMsg = '') {
+    state.auth.locked = true;
+    const overlay = document.getElementById('auth-overlay');
+    const errEl = document.getElementById('auth-error');
+    const input = document.getElementById('auth-token-input');
+    if (errEl) {
+      errEl.textContent = errMsg;
+      errEl.classList.toggle('hidden', !errMsg);
+    }
+    if (overlay) overlay.classList.remove('hidden');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  function hideAuthOverlay() {
+    state.auth.locked = false;
+    const overlay = document.getElementById('auth-overlay');
+    const errEl = document.getElementById('auth-error');
+    const input = document.getElementById('auth-token-input');
+    if (overlay) overlay.classList.add('hidden');
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+    if (input) {
+      input.value = '';
+      input.type = 'password';
+    }
+    const eye = document.getElementById('auth-token-eye');
+    if (eye) eye.textContent = 'Show';
+  }
+
+  function closeAllTermSockets() {
+    for (const vmName of Object.keys(state.termStore)) {
+      const store = state.termStore[vmName];
+      if (!store || !Array.isArray(store.tabs)) continue;
+      for (const tab of store.tabs) {
+        if (tab.ws) {
+          const ws = tab.ws;
+          tab.ws = null;
+          tab.status = 'disconnected';
+          tab.statusDetail = 'Session locked';
+          try { ws.close(); } catch (_) {}
+        }
+      }
+    }
+  }
+
+  function enterLockedState(errMsg = '') {
+    state.auth.required = true;
+    state.auth.authenticated = false;
+    state.auth.locked = true;
+    state.eventsConnectedOnce = false;
+    disconnectEventsWS();
+    teardownVNC();
+    closeAllTermSockets();
+    closeModal();
+    closeDropdown();
+    setSidebarOpen(false);
+    syncLockButton();
+    showAuthOverlay(errMsg);
+  }
+
+  async function logoutSession() {
+    try {
+      await api('POST', '/api/v1/auth/logout', undefined, { skipAuthLock: true });
+    } catch (_) {}
+    enterLockedState();
+  }
+
+  function bindAuthUI() {
+    const form = document.getElementById('auth-unlock-form');
+    const input = document.getElementById('auth-token-input');
+    const eyeBtn = document.getElementById('auth-token-eye');
+    const errEl = document.getElementById('auth-error');
+    const unlockBtn = document.getElementById('auth-unlock-btn');
+    const lockBtn = document.getElementById('sidebar-lock-btn');
+
+    if (eyeBtn && input) {
+      eyeBtn.addEventListener('click', () => {
+        const showing = input.type === 'text';
+        input.type = showing ? 'password' : 'text';
+        eyeBtn.textContent = showing ? 'Show' : 'Hide';
+      });
+    }
+
+    if (form && input && unlockBtn) {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const token = input.value.trim();
+        if (!token) return;
+        if (errEl) {
+          errEl.textContent = '';
+          errEl.classList.add('hidden');
+        }
+        unlockBtn.disabled = true;
+        unlockBtn.textContent = 'Unlocking...';
+        try {
+          await api('POST', '/api/v1/auth/login', { token }, { skipAuthLock: true });
+          state.auth.authenticated = true;
+          state.auth.locked = false;
+          hideAuthOverlay();
+          syncLockButton();
+          startApp();
+        } catch (err) {
+          const msg = err.status === 401
+            ? 'Invalid API token. Run "omamox token" on the host and try again.'
+            : (err.message || 'Unlock failed');
+          if (errEl) {
+            errEl.textContent = msg;
+            errEl.classList.remove('hidden');
+          }
+          input.focus();
+          input.select();
+        } finally {
+          unlockBtn.disabled = false;
+          unlockBtn.textContent = 'Unlock';
+        }
+      });
+    }
+
+    if (lockBtn) {
+      lockBtn.addEventListener('click', () => logoutSession());
+    }
+  }
+
+  function startApp() {
+    loadAll().then(() => {
+      if (state.auth.locked) return;
+      loadViewData();
+      connectEventsWS();
+    });
+  }
+
   // ---- Live Event WebSocket ----
+  function disconnectEventsWS() {
+    if (state.eventsRetryTimer !== null) {
+      clearTimeout(state.eventsRetryTimer);
+      state.eventsRetryTimer = null;
+    }
+    if (state.eventsWS) {
+      const ws = state.eventsWS;
+      state.eventsWS = null;
+      try { ws.close(); } catch (_) {}
+    }
+    const dot = document.getElementById('events-ws-dot');
+    if (dot) {
+      dot.className = 'ws-dot';
+      dot.title = state.auth.locked ? 'Locked' : 'Event stream disconnected';
+    }
+  }
+
   function connectEventsWS() {
+    if (state.auth.locked) return;
+    disconnectEventsWS();
+
     const dot = document.getElementById('events-ws-dot');
     if (dot) dot.className = 'ws-dot reconnecting';
 
@@ -499,6 +683,7 @@
     state.eventsWS = ws;
 
     ws.onopen = () => {
+      if (state.eventsWS !== ws || state.auth.locked) return;
       state.eventsRetryMs = 1000;
       if (dot) {
         dot.className = 'ws-dot online';
@@ -514,6 +699,7 @@
     };
 
     ws.onmessage = (ev) => {
+      if (state.eventsWS !== ws || state.auth.locked) return;
       let msg;
       try {
         msg = JSON.parse(ev.data);
@@ -582,11 +768,16 @@
     };
 
     ws.onclose = () => {
+      if (state.eventsWS !== ws || state.auth.locked) return;
+      state.eventsWS = null;
       if (dot) {
         dot.className = 'ws-dot reconnecting';
         dot.title = 'Reconnecting to event stream...';
       }
-      setTimeout(connectEventsWS, state.eventsRetryMs);
+      state.eventsRetryTimer = setTimeout(() => {
+        state.eventsRetryTimer = null;
+        connectEventsWS();
+      }, state.eventsRetryMs);
       state.eventsRetryMs = Math.min(8000, Math.floor(state.eventsRetryMs * 1.5));
     };
   }
@@ -1008,8 +1199,8 @@
             <button class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" aria-label="Gliff options">▾</button>
           </div>
           <button class="btn btn-sm" data-vm-act="pause" data-vm="${esc(vm.name)}">Pause</button>
-          <button class="btn btn-sm" data-vm-act="restart" data-vm="${esc(vm.name)}">Restart</button>
-          <button class="btn btn-warn btn-sm" data-vm-act="stop" data-vm="${esc(vm.name)}">Stop</button>
+          <button class="btn btn-sm" data-vm-act="restart" data-vm="${esc(vm.name)}" title="Reboot guest via guest agent (falls back to hard reset if unavailable)">Restart</button>
+          <button class="btn btn-warn btn-sm" data-vm-act="stop" data-vm="${esc(vm.name)}" title="Graceful guest shutdown">Stop</button>
           <button class="btn btn-danger btn-sm" data-vm-act="force-stop" data-vm="${esc(vm.name)}" title="Immediate power off">Force</button>
         ` : ''}
         ${isPaused ? `
@@ -1356,10 +1547,12 @@
   function getTermStore(vmName) {
     if (!state.termStore[vmName]) {
       state.termStore[vmName] = {
+        initialized: false,
         activeId: null,
         seq: 0,
         fontSize: window.innerWidth <= 768 ? 12 : 13.5,
         zenMode: false,
+        allowClipboard: false,
         tabs: []
       };
     }
@@ -1368,6 +1561,7 @@
 
   function createTermTab(vmName, mode = 'ssh') {
     const store = getTermStore(vmName);
+    store.initialized = true;
     store.seq++;
     const id = `t-${vmName}-${store.seq}`;
     const hostEl = document.createElement('div');
@@ -1389,6 +1583,7 @@
 
     const term = new window.OmamoxTerminal(hostEl, {
       fontSize: store.fontSize,
+      allowOsc52: !!store.allowClipboard,
       onData: (data) => {
         if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
           tab.ws.send(ENC.encode(data));
@@ -1427,16 +1622,25 @@
     return tab;
   }
 
-  function connectTermTab(tab) {
+  function connectTermTab(tab, opts = {}) {
     if (tab.ws) {
-      try { tab.ws.close(); } catch (_) {}
+      const oldWs = tab.ws;
       tab.ws = null;
+      try { oldWs.close(); } catch (_) {}
+    }
+
+    if (tab.term) {
+      tab.term.reset();
+      if (opts.reconnect) {
+        tab.term.writeln('\x1b[38;2;122;162;247m● Reconnecting...\x1b[0m');
+      }
     }
 
     const vm = getVM(tab.vmName);
     tab.status = 'connecting';
     tab.statusDetail = tab.mode === 'ssh' ? `Connecting SSH · omamox-${tab.vmName}...` : 'Connecting Serial · ttyS0...';
     updateTermStatusBar(tab.vmName);
+    renderTermTabsBar(tab.vmName);
 
     if (vm && vm.state !== 'running' && vm.state !== 'starting') {
       tab.status = 'disconnected';
@@ -1444,6 +1648,7 @@
       tab.term.writeln(`\x1b[38;2;224;175;104m● Instance "${tab.vmName}" is currently ${vm.state}.\x1b[0m`);
       tab.term.writeln('\x1b[38;2;137;147;184m  Start the instance, then click Reconnect.\x1b[0m');
       updateTermStatusBar(tab.vmName);
+      renderTermTabsBar(tab.vmName);
       return;
     }
 
@@ -1454,14 +1659,27 @@
     ws.binaryType = 'arraybuffer';
     tab.ws = ws;
 
-    ws.onopen = () => {
-      if (tab.ws !== ws) return;
+    const markReady = () => {
       tab.status = 'connected';
       tab.statusDetail = tab.mode === 'ssh' ? `SSH · omamox-${tab.vmName}` : 'Serial · ttyS0';
-      ws.send(JSON.stringify({ type: 'resize', cols: tab.cols, rows: tab.rows }));
       updateTermStatusBar(tab.vmName);
       renderTermTabsBar(tab.vmName);
-      tab.term.focus();
+      if (window.innerWidth > 768 && state.selectedVM === tab.vmName && state.vmTab === 'terminal') {
+        tab.term.focus();
+      }
+    };
+
+    ws.onopen = () => {
+      if (tab.ws !== ws) return;
+      ws.send(JSON.stringify({ type: 'resize', cols: tab.cols, rows: tab.rows }));
+      if (tab.mode === 'serial') {
+        markReady();
+      } else {
+        tab.status = 'connecting';
+        tab.statusDetail = `Waiting for SSH · omamox-${tab.vmName}...`;
+        updateTermStatusBar(tab.vmName);
+        renderTermTabsBar(tab.vmName);
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -1469,6 +1687,15 @@
       if (ev.data instanceof ArrayBuffer) {
         tab.term.write(new Uint8Array(ev.data));
       } else if (typeof ev.data === 'string') {
+        if (ev.data.startsWith('{')) {
+          try {
+            const ctrl = JSON.parse(ev.data);
+            if (ctrl && ctrl.type === 'ready') {
+              markReady();
+              return;
+            }
+          } catch (_) {}
+        }
         tab.term.write(ev.data);
       }
     };
@@ -1497,14 +1724,13 @@
     if (idx < 0) return;
     const [tab] = store.tabs.splice(idx, 1);
     if (tab.ws) {
-      try { tab.ws.close(); } catch (_) {}
+      const ws = tab.ws;
+      tab.ws = null;
+      try { ws.close(); } catch (_) {}
     }
     if (tab.term) tab.term.destroy();
     if (store.activeId === tabId) {
       store.activeId = store.tabs.length > 0 ? store.tabs[Math.max(0, idx - 1)].id : null;
-    }
-    if (store.tabs.length === 0) {
-      createTermTab(vmName, 'ssh');
     }
     if (state.view === 'vm' && state.selectedVM === vmName && state.vmTab === 'terminal') {
       mountActiveTermTab(vmName);
@@ -1513,12 +1739,20 @@
 
   function destroyAllTermSessions(vmName) {
     const store = state.termStore[vmName];
-    if (!store) return;
-    for (const tab of store.tabs) {
-      if (tab.ws) try { tab.ws.close(); } catch (_) {}
-      if (tab.term) tab.term.destroy();
+    if (store) {
+      for (const tab of store.tabs) {
+        if (tab.ws) {
+          const ws = tab.ws;
+          tab.ws = null;
+          try { ws.close(); } catch (_) {}
+        }
+        if (tab.term) tab.term.destroy();
+      }
+      delete state.termStore[vmName];
     }
-    delete state.termStore[vmName];
+    delete state.gliffCache[vmName];
+    delete state.snapshotsCache[vmName];
+    delete state.logsCache[vmName];
   }
 
   function getActiveTermTab(vmName) {
@@ -1528,8 +1762,11 @@
 
   function renderTerminalTab(body, vm) {
     const store = getTermStore(vm.name);
-    if (store.tabs.length === 0) {
-      createTermTab(vm.name, 'ssh');
+    if (!store.initialized) {
+      store.initialized = true;
+      if (store.tabs.length === 0) {
+        createTermTab(vm.name, 'ssh');
+      }
     }
 
     body.innerHTML = `
@@ -1551,6 +1788,7 @@
             <button class="btn btn-xs" id="term-reconnect-btn">↻<span class="hide-mobile"> Reconnect</span></button>
             <button class="btn btn-ghost btn-xs" id="term-clear-btn">Clear</button>
             <button class="btn btn-ghost btn-xs" id="term-copy-btn">Copy</button>
+            <button class="btn btn-ghost btn-xs ${store.allowClipboard ? 'btn-clip-on' : ''}" id="term-clip-btn" aria-pressed="${store.allowClipboard ? 'true' : 'false'}" title="Allow guest apps to write host clipboard via OSC 52 (off by default)">Clipboard: ${store.allowClipboard ? 'ON' : 'OFF'}</button>
           </div>
           <div class="term-toolbar-group">
             <button class="btn btn-ghost btn-xs mono" id="term-font-dec" title="Decrease font size">A-</button>
@@ -1611,7 +1849,6 @@
         active.mode = btn.dataset.tmode;
         active.dynamicTitle = null;
         active.title = active.mode === 'ssh' ? `SSH #${active.id.split('-').pop()}` : `Serial #${active.id.split('-').pop()}`;
-        active.term.clear();
         connectTermTab(active);
         renderTermTabsBar(vm.name);
         updateTermModePills(vm.name);
@@ -1620,8 +1857,7 @@
     body.querySelector('#term-reconnect-btn').addEventListener('click', () => {
       const active = getActiveTermTab(vm.name);
       if (active) {
-        active.term.writeln('\r\n\x1b[38;2;122;162;247m● Reconnecting...\x1b[0m');
-        connectTermTab(active);
+        connectTermTab(active, { reconnect: true });
       }
     });
     body.querySelector('#term-clear-btn').addEventListener('click', () => {
@@ -1637,6 +1873,22 @@
         if (!active.term.copySelection()) toast('Select text in the terminal first', 'info', 2000);
       }
     });
+    body.querySelector('#term-clip-btn').addEventListener('click', (e) => {
+      store.allowClipboard = !store.allowClipboard;
+      for (const tab of store.tabs) {
+        if (tab.term) tab.term.setAllowOsc52(store.allowClipboard);
+      }
+      e.target.textContent = `Clipboard: ${store.allowClipboard ? 'ON' : 'OFF'}`;
+      e.target.classList.toggle('btn-clip-on', store.allowClipboard);
+      e.target.setAttribute('aria-pressed', store.allowClipboard ? 'true' : 'false');
+      toast(
+        store.allowClipboard
+          ? 'Guest terminal clipboard sync (OSC 52) enabled'
+          : 'Guest terminal clipboard sync (OSC 52) disabled',
+        'info',
+        2200
+      );
+    });
     body.querySelector('#term-font-dec').addEventListener('click', () => adjustTermFont(vm.name, -1));
     body.querySelector('#term-font-inc').addEventListener('click', () => adjustTermFont(vm.name, 1));
     body.querySelector('#term-zen-btn').addEventListener('click', () => toggleTermZen(vm.name));
@@ -1644,8 +1896,11 @@
     body.querySelectorAll('[data-quick-cmd]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const active = getActiveTermTab(vm.name);
-        if (!active || !active.ws || active.ws.readyState !== WebSocket.OPEN) {
-          toast('Terminal not connected', 'warn');
+        if (!active || !active.ws || active.ws.readyState !== WebSocket.OPEN || active.status !== 'connected') {
+          toast(
+            active && active.status === 'connecting' ? 'Waiting for terminal session to become ready...' : 'Terminal not connected',
+            'warn'
+          );
           return;
         }
         active.ws.send(ENC.encode(btn.dataset.quickCmd + '\r'));
@@ -1719,19 +1974,31 @@
 
   function updateTermModePills(vmName) {
     const active = getActiveTermTab(vmName);
-    if (!active) return;
     document.querySelectorAll('#term-mode-switch [data-tmode]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.tmode === active.mode);
+      btn.classList.toggle('active', !!active && btn.dataset.tmode === active.mode);
+      btn.disabled = !active;
+    });
+    ['term-reconnect-btn', 'term-clear-btn', 'term-copy-btn'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = !active;
     });
   }
 
   function updateTermStatusBar(vmName) {
     if (state.view !== 'vm' || state.selectedVM !== vmName || state.vmTab !== 'terminal') return;
     const active = getActiveTermTab(vmName);
-    if (!active) return;
     const badge = document.getElementById('term-status-badge');
     const detail = document.getElementById('term-status-detail');
     const dims = document.getElementById('term-dims');
+    if (!active) {
+      if (badge) {
+        badge.className = 'badge badge-muted';
+        badge.textContent = 'IDLE';
+      }
+      if (detail) detail.textContent = 'No open terminal tabs';
+      if (dims) dims.textContent = '—';
+      return;
+    }
     if (badge) {
       const cls =
         active.status === 'connected'
@@ -1750,13 +2017,35 @@
 
   function mountActiveTermTab(vmName) {
     const viewport = document.getElementById('term-viewport');
+    if (!viewport) return;
     const active = getActiveTermTab(vmName);
-    if (!viewport || !active) return;
     viewport.innerHTML = '';
-    viewport.appendChild(active.hostEl);
     renderTermTabsBar(vmName);
     updateTermModePills(vmName);
     updateTermStatusBar(vmName);
+    if (!active) {
+      viewport.innerHTML = `
+        <div class="term-empty-state">
+          <div class="term-empty-icon">&gt;_</div>
+          <div class="term-empty-title">No active terminal sessions</div>
+          <div class="term-empty-sub">Open a managed SSH session or attach directly to the serial console for <code class="mono">${esc(vmName)}</code>.</div>
+          <div class="term-empty-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="term-empty-ssh">+ New SSH</button>
+            <button type="button" class="btn btn-sm" id="term-empty-serial">+ Serial Console</button>
+          </div>
+        </div>
+      `;
+      viewport.querySelector('#term-empty-ssh')?.addEventListener('click', () => {
+        createTermTab(vmName, 'ssh');
+        mountActiveTermTab(vmName);
+      });
+      viewport.querySelector('#term-empty-serial')?.addEventListener('click', () => {
+        createTermTab(vmName, 'serial');
+        mountActiveTermTab(vmName);
+      });
+      return;
+    }
+    viewport.appendChild(active.hostEl);
     const ctrlBtn = document.getElementById('term-softkey-ctrl');
     if (ctrlBtn) {
       const ctrlOn = !!(active.term && active.term.ctrlModifier);
@@ -1833,6 +2122,7 @@
               <button class="btn btn-ghost btn-xs mono" data-vnc-combo="super-w" title="Close Window">Super+W</button>
               <button class="btn btn-ghost btn-xs mono" data-vnc-combo="cad" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
               <span style="color:var(--border-strong)">|</span>
+              <button class="btn btn-ghost btn-xs ${state.vnc.allowClipboard ? 'btn-clip-on' : ''}" id="vnc-clip-btn" aria-pressed="${state.vnc.allowClipboard ? 'true' : 'false'}" title="Allow guest desktop to write host clipboard via VNC (off by default)">Clipboard: ${state.vnc.allowClipboard ? 'ON' : 'OFF'}</button>
               <button class="btn btn-xs" id="vnc-fit-btn">${state.vnc.fit ? 'Fit: ON' : 'Fit: 1:1'}</button>
               <button class="btn btn-xs" id="vnc-fs-btn">Fullscreen</button>
               <button class="btn btn-primary btn-xs" id="vnc-connect-btn" ${!isRunning ? 'disabled' : ''}>Connect</button>
@@ -1881,6 +2171,20 @@
           toast('VNC is not connected', 'warn');
         }
       });
+    });
+
+    body.querySelector('#vnc-clip-btn').addEventListener('click', (e) => {
+      state.vnc.allowClipboard = !state.vnc.allowClipboard;
+      e.target.textContent = `Clipboard: ${state.vnc.allowClipboard ? 'ON' : 'OFF'}`;
+      e.target.classList.toggle('btn-clip-on', state.vnc.allowClipboard);
+      e.target.setAttribute('aria-pressed', state.vnc.allowClipboard ? 'true' : 'false');
+      toast(
+        state.vnc.allowClipboard
+          ? 'Guest VNC clipboard sync enabled'
+          : 'Guest VNC clipboard sync disabled',
+        'info',
+        2200
+      );
     });
 
     body.querySelector('#vnc-fit-btn').addEventListener('click', (e) => {
@@ -1986,6 +2290,7 @@
         if (res) res.textContent = `${w}×${h}`;
       },
       onClipboard: (text) => {
+        if (!state.vnc.allowClipboard) return;
         if (text && navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).catch(() => {});
         }
@@ -2007,8 +2312,8 @@
   // ---- Snapshots Tab ----
   function renderSnapshotsTab(body, vm) {
     const snaps = state.snapshotsCache[vm.name] || [];
-    const isRunning = vm.state === 'running';
-    const defaultName = `snap-${new Date().toISOString().replace(/[:.T]/g, '-').slice(0, 16)}`;
+    const isLive = vm.state === 'running' || vm.state === 'paused';
+    const defaultName = defaultSnapshotName();
 
     body.innerHTML = `
       <div class="form-stack" style="gap:16px">
@@ -2017,12 +2322,12 @@
             <div>
               <h3 class="panel-title">Create Snapshot</h3>
               <p class="panel-sub">
-                ${isRunning
-                  ? 'Instance is running — captures live <strong style="color:var(--cyan)">RAM + Disk</strong> state via QMP for instant rollback.'
+                ${isLive
+                  ? `Instance is ${esc(vm.state)} — captures live <strong style="color:var(--cyan)">RAM + Disk</strong> state via QMP for instant rollback.`
                   : 'Instance is stopped — captures a fast offline <strong style="color:var(--text-strong)">Disk only</strong> qcow2 snapshot.'}
               </p>
             </div>
-            <span class="badge ${isRunning ? 'badge-cyan' : 'badge-muted'}">${isRunning ? 'Live RAM + Disk' : 'Offline Disk'}</span>
+            <span class="badge ${isLive ? 'badge-cyan' : 'badge-muted'}">${isLive ? 'Live RAM + Disk' : 'Offline Disk'}</span>
           </div>
           <form id="snap-create-form" class="input-row">
             <input class="input mono" id="snap-name-input" type="text" placeholder="${esc(defaultName)}" value="">
@@ -2081,7 +2386,7 @@
 
     body.querySelector('#snap-create-form').addEventListener('submit', (e) => {
       e.preventDefault();
-      const name = body.querySelector('#snap-name-input').value.trim() || defaultName;
+      const name = body.querySelector('#snap-name-input').value.trim() || defaultSnapshotName();
       withBusyButton(body.querySelector('#snap-create-btn'), 'Saving...', async () => {
         await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots`, { name });
         toast(`Snapshot "${name}" created`, 'success');
@@ -2100,7 +2405,7 @@
         const snapName = btn.dataset.snapRestore;
         openConfirmModal({
           title: `Restore snapshot "${snapName}"?`,
-          message: `Current disk (and live RAM if running) state of "${vm.name}" will revert to snapshot "${snapName}". Unsaved changes will be lost.`,
+          message: `Current disk (and live RAM if running or paused) state of "${vm.name}" will revert to snapshot "${snapName}". Unsaved changes will be lost.`,
           confirmText: 'Restore Snapshot',
           onConfirm: async () => {
             await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots/${encodeURIComponent(snapName)}/restore`);
@@ -2227,7 +2532,7 @@
               </div>
               <div class="field">
                 <label>Memory (MB)</label>
-                <input class="input mono" type="number" name="memory_mb" min="256" step="256" value="${vm.memory_mb}" ${!isStopped ? 'disabled' : ''}>
+                <input class="input mono" type="number" name="memory_mb" min="512" step="256" value="${vm.memory_mb}" ${!isStopped ? 'disabled' : ''}>
               </div>
             </div>
             <div class="form-grid-2">
@@ -2290,17 +2595,38 @@
     editForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const payload = {
-        auto_start: e.target.elements.auto_start.checked,
-        notes: fd.get('notes') || ''
-      };
+      const payload = {};
+      const nextAutoStart = e.target.elements.auto_start.checked;
+      if (nextAutoStart !== !!vm.auto_start) {
+        payload.auto_start = nextAutoStart;
+      }
+      const nextNotes = String(fd.get('notes') || '');
+      if (nextNotes !== String(vm.notes || '')) {
+        payload.notes = nextNotes;
+      }
       if (isStopped) {
         const modeVal = fd.get('mode');
-        payload.mode = modeVal;
-        payload.tiny_mode = modeVal === 'tiny';
-        payload.vcpus = parseInt(fd.get('vcpus'), 10);
-        payload.memory_mb = parseInt(fd.get('memory_mb'), 10);
-        payload.passwordless_login = e.target.elements.passwordless_login.checked;
+        if (modeVal && modeVal !== m) {
+          payload.mode = modeVal;
+          payload.tiny_mode = modeVal === 'tiny';
+        }
+        const vcpusVal = parseInt(fd.get('vcpus'), 10);
+        if (!Number.isNaN(vcpusVal) && vcpusVal !== vm.vcpus) {
+          payload.vcpus = vcpusVal;
+        }
+        const memVal = parseInt(fd.get('memory_mb'), 10);
+        if (!Number.isNaN(memVal) && memVal !== vm.memory_mb) {
+          payload.memory_mb = memVal;
+        }
+        const nextPwless = e.target.elements.passwordless_login.checked;
+        if (nextPwless !== !!vm.passwordless_login) {
+          payload.passwordless_login = nextPwless;
+        }
+      }
+      if (Object.keys(payload).length === 0) {
+        editForm.dataset.dirty = 'false';
+        toast('No configuration changes to save', 'info', 2000);
+        return;
       }
       try {
         const updated = await api('PATCH', `/api/v1/vms/${encodeURIComponent(vm.name)}`, payload);
@@ -2424,7 +2750,7 @@
       btn.addEventListener('click', () => {
         const name = btn.dataset.launchFromImg;
         const kind = btn.dataset.imgKind;
-        openNewVMModal(kind === 'iso' ? { iso: name } : { image: name });
+        openNewVMModal(kind === 'iso' ? { iso: name, image: '' } : { image: name });
       });
     });
     ws.querySelectorAll('[data-del-img]').forEach((btn) => {
@@ -2882,8 +3208,10 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
 
     let selectedMode = 'tiny';
     let selectedPreset = presets.find((p) => p.name === 'small') ? 'small' : presets[0].name;
-    const defaultImg = prefill.image || (baseImages[0] ? baseImages[0].name : '');
     const defaultIso = prefill.iso || '';
+    const defaultImg = Object.prototype.hasOwnProperty.call(prefill, 'image')
+      ? prefill.image
+      : (defaultIso ? '' : (baseImages[0] ? baseImages[0].name : ''));
     const keyFp = state.sshKey?.fingerprint ? state.sshKey.fingerprint.slice(0, 22) + '…' : 'Ed25519';
     const authKeyCount = (state.sshKey && Array.isArray(state.sshKey.authorized_keys)) ? state.sshKey.authorized_keys.length : 0;
     const sshBadgeText = authKeyCount > 0 ? `Managed Key + ${authKeyCount} Authorized` : 'Managed Key';
@@ -2938,7 +3266,7 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
           <div class="field">
             <label for="nv-image">Base Image (qcow2)</label>
             <select class="select mono" id="nv-image" name="image">
-              <option value="">Blank Disk (ISO install)</option>
+              <option value="" ${defaultImg === '' ? 'selected' : ''}>Blank Disk (ISO install)</option>
               ${baseImages
                 .map((i) => `<option value="${esc(i.name)}" ${i.name === defaultImg ? 'selected' : ''}>${esc(i.name)}${i.tiny_ready ? ' [Tiny]' : ''}${i.kernel_path ? ' ⚡ Fast Boot' : ''}</option>`)
                 .join('')}
@@ -3028,7 +3356,7 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
           <div class="accordion-body hidden" id="nv-adv-body">
             <div class="form-grid-3">
               <div class="field"><label>vCPUs Override</label><input class="input mono" type="number" id="nv-vcpus" name="vcpus" min="1" max="64" placeholder="From preset"></div>
-              <div class="field"><label>Memory (MB)</label><input class="input mono" type="number" id="nv-mem" name="memory_mb" min="256" step="256" placeholder="From preset"></div>
+              <div class="field"><label>Memory (MB)</label><input class="input mono" type="number" id="nv-mem" name="memory_mb" min="512" step="256" placeholder="From preset"></div>
               <div class="field"><label>Disk (GB)</label><input class="input mono" type="number" id="nv-disk" name="disk_gb" min="4" placeholder="From preset"></div>
             </div>
             <div class="field">
@@ -3050,10 +3378,6 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
               <div id="nv-pf-list" class="form-stack" style="gap:6px"></div>
             </div>
             ${toggleRow({ name: 'auto_start', title: 'Auto-Start with Daemon', desc: 'Automatically boot this instance when Omamox starts' })}
-            <div class="field">
-              <label for="nv-boot-snap">Boot from Snapshot (optional — sub-second warm resume)</label>
-              <input class="input mono" id="nv-boot-snap" name="boot_snapshot" placeholder="e.g. warm-ready">
-            </div>
             <div class="field"><label>Notes</label><input class="input" name="notes" placeholder="Optional description or purpose"></div>
           </div>
         </div>
@@ -3095,7 +3419,6 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
           tailscale_auth_key: tsChecked ? String(fd.get('tailscale_auth_key') || '').trim() : '',
           start_now: startNowEl.checked,
           auto_start: form.elements.auto_start.checked,
-          boot_snapshot: String(fd.get('boot_snapshot') || '').trim(),
           ssh_public_key: String(fd.get('ssh_public_key') || '').trim(),
           notes: String(fd.get('notes') || '').trim(),
           shares,
@@ -3538,7 +3861,9 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
     if (e.target.closest('#brand-home-btn, #btn-back-instances')) return navigate('instances');
 
     const actionEl = e.target.closest('[data-action]');
-    if (actionEl && ACTION_HANDLERS[actionEl.dataset.action]) return ACTION_HANDLERS[actionEl.dataset.action](actionEl);
+    if (actionEl && Object.prototype.hasOwnProperty.call(ACTION_HANDLERS, actionEl.dataset.action)) {
+      return ACTION_HANDLERS[actionEl.dataset.action](actionEl);
+    }
 
     if (e.target.closest('#btn-new-instance, #sidebar-new-vm-btn')) {
       setSidebarOpen(false);
@@ -3592,6 +3917,7 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
   });
 
   document.addEventListener('keydown', (e) => {
+    if (state.auth.locked) return;
     const modalOpen = !document.getElementById('modal-root')?.classList.contains('hidden');
 
     if (e.key === 'Escape') {
@@ -3640,6 +3966,7 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
   window.addEventListener('hashchange', () => {
     teardownVNC();
     applyInitialRoute();
+    if (state.auth.locked) return;
     renderSidebar();
     renderTopbar();
     renderWorkspace();
@@ -3647,10 +3974,35 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
   });
 
   // ---- Boot ----
-  setupDynamicViewport();
-  applyInitialRoute();
-  loadAll().then(() => {
-    loadViewData();
-    connectEventsWS();
-  });
+  async function init() {
+    setupDynamicViewport();
+    bindAuthUI();
+    applyInitialRoute();
+
+    try {
+      const status = await api('GET', '/api/v1/auth/status', undefined, { skipAuthLock: true });
+      const required = Boolean(status && status.auth_required);
+      const authenticated = Boolean(status && status.authenticated);
+      state.auth.required = required;
+      state.auth.authenticated = authenticated || !required;
+      syncLockButton();
+      if (required && !authenticated) {
+        showAuthOverlay();
+        return;
+      }
+    } catch (err) {
+      if (err && err.status && err.status !== 404) {
+        enterLockedState(err.message || 'Authentication required');
+        return;
+      }
+      state.auth.required = false;
+      state.auth.authenticated = true;
+      syncLockButton();
+    }
+
+    hideAuthOverlay();
+    startApp();
+  }
+
+  init();
 })();

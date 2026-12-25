@@ -183,6 +183,34 @@ func TestSSHConfigAndInclude(t *testing.T) {
 	}
 }
 
+func TestRenderSSHConfigValidatesHostEntries(t *testing.T) {
+	entries := []HostEntry{
+		{VMName: "good-user", HostName: "127.0.0.1", Port: 22200, User: "omarchy"},
+		{VMName: "good-lan", HostName: "192.168.122.55", Port: 22, User: "omarchy"},
+		{VMName: "good-ts", HostName: "100.89.10.2", Port: 22, User: "omarchy"},
+		{VMName: "bad-inject", HostName: "10.0.0.1\n    ProxyCommand id", Port: 22, User: "omarchy"},
+		{VMName: "bad-unspec", HostName: "0.0.0.0", Port: 22, User: "omarchy"},
+		{VMName: "bad-linklocal", HostName: "169.254.1.5", Port: 22, User: "omarchy"},
+		{VMName: "bad-multicast", HostName: "224.0.0.1", Port: 22, User: "omarchy"},
+		{VMName: "bad-loop2", HostName: "127.0.0.2", Port: 22, User: "omarchy"},
+		{VMName: "bad-ipv6", HostName: "fe80::1", Port: 22, User: "omarchy"},
+		{VMName: "bad-user", HostName: "127.0.0.1", Port: 22201, User: "root\nProxyCommand id"},
+	}
+	rendered := RenderSSHConfig(entries, "/tmp/id_ed25519")
+	for _, want := range []string{"Host omamox-good-user", "Host omamox-good-lan", "Host omamox-good-ts"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("RenderSSHConfig missing valid entry %q:\n%s", want, rendered)
+		}
+	}
+	for _, forbid := range []string{
+		"bad-inject", "ProxyCommand", "0.0.0.0", "169.254.1.5", "224.0.0.1", "127.0.0.2", "fe80::1", "bad-user",
+	} {
+		if strings.Contains(rendered, forbid) {
+			t.Fatalf("RenderSSHConfig must filter unsafe value %q:\n%s", forbid, rendered)
+		}
+	}
+}
+
 func TestMergeAuthorizedKeys(t *testing.T) {
 	k1 := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIone omamox"
 	k1SameBlobDiffComment := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIone laptop"

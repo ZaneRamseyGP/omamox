@@ -130,6 +130,14 @@
           <span id="host-load-text">load —</span>
         </div>
       </div>
+
+      <button type="button" class="sidebar-lock-btn hidden" id="sidebar-lock-btn" title="Lock dashboard and clear browser session">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="7" width="10" height="7" rx="1.5"/>
+          <path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/>
+        </svg>
+        <span>Lock</span>
+      </button>
     </aside>
 
     <!-- Main Area -->
@@ -167,6 +175,42 @@
 
   <!-- Dropdown Root -->
   <div id="dropdown-root"></div>
+
+  <!-- Auth Unlock Overlay -->
+  <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-logo auth-logo" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="28" height="28" fill="none">
+            <path d="M5 9.5L14 4.5L23 9.5V18.5L14 23.5L5 18.5V9.5Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M5 9.5L14 14.5L23 9.5" stroke="#2ac3de" stroke-width="1.75" stroke-linejoin="round"/>
+            <path d="M14 14.5V23.5" stroke="#2ac3de" stroke-width="1.75"/>
+            <circle cx="14" cy="14.5" r="2.2" fill="#9ece6a"/>
+          </svg>
+        </span>
+        <div>
+          <h2 id="auth-title">Unlock Omamox</h2>
+          <p class="auth-subtitle">Enter the host API token to access the dashboard and consoles.</p>
+        </div>
+      </div>
+
+      <form id="auth-unlock-form" class="form-stack">
+        <div class="field">
+          <label for="auth-token-input">API Token</label>
+          <div class="input-row">
+            <input class="input mono" id="auth-token-input" name="token" type="password" required autocomplete="current-password" placeholder="Paste API token...">
+            <button type="button" class="btn btn-xs" id="auth-token-eye">Show</button>
+          </div>
+        </div>
+        <div id="auth-error" class="auth-error hidden" role="alert"></div>
+        <button type="submit" class="btn btn-primary auth-submit-btn" id="auth-unlock-btn">Unlock</button>
+      </form>
+
+      <div class="auth-hint">
+        Run <code class="mono">omamox token</code> on the host to view the token
+      </div>
+    </div>
+  </div>
 
   <script src="/terminal.js"></script>
   <script src="/rfb.js"></script>

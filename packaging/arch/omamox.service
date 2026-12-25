@@ -5,7 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/omamox daemon --listen 127.0.0.1:8090
+EnvironmentFile=-%h/.config/omamox/daemon.env
+ExecStart="/usr/bin/omamox" daemon
 KillMode=process
 Restart=on-failure
 RestartSec=2

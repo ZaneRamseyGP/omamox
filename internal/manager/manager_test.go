@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,25 +30,37 @@ type mockGuestExecCall struct {
 }
 
 type mockEnv struct {
-	mu              sync.Mutex
-	snapshots       map[string][]model.Snapshot
-	liveQMP         map[string]net.Listener
-	alivePIDs       map[int]bool
-	guestIPs        []string
-	guestPingErr    error
-	guestExecErr    error
-	guestExecCalls  []mockGuestExecCall
-	hostTailscale   qemu.HostTailscaleStatus
-	lastBoot        qemu.BootOptions
-	nextPID         int
-	gliffBin        string
-	gliffInvoked    [][]string
-	sshIncludeCalls int
+	mu                 sync.Mutex
+	snapshots          map[string][]model.Snapshot
+	liveQMP            map[string]net.Listener
+	qmpStates          map[string]string
+	qmpIgnorePowerdown map[string]bool
+	alivePIDs          map[int]bool
+	guestIPs           []string
+	guestPingErr       error
+	guestExecErr       error
+	guestExecFn        func(sockPath, path string, args []string, stdin []byte) (int, string, string, error)
+	guestExecCalls     []mockGuestExecCall
+	guestShutdownFn    func(sockPath, mode string) error
+	guestShutdownCalls []string
+	guestSetTimeCalls  int
+	hostTailscale      qemu.HostTailscaleStatus
+	lastBoot           qemu.BootOptions
+	nextPID            int
+	gliffBin           string
+	gliffInvoked       [][]string
+	sshIncludeCalls    int
 }
 
 func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 	tb.Helper()
-	root := tb.TempDir()
+	// Use a short temp prefix so Unix socket paths under run/vms/_pool-<16hex>/qmp.sock
+	// stay well below Linux's 108-byte sun_path limit regardless of test function name length.
+	root, err := os.MkdirTemp("", "omx-")
+	if err != nil {
+		tb.Fatalf("MkdirTemp: %v", err)
+	}
+	tb.Cleanup(func() { _ = os.RemoveAll(root) })
 	cfg := config.Config{
 		DataDir:    filepath.Join(root, "data"),
 		RuntimeDir: filepath.Join(root, "run"),
@@ -56,21 +69,24 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 	}
 
 	env := &mockEnv{
-		snapshots: make(map[string][]model.Snapshot),
-		liveQMP:   make(map[string]net.Listener),
-		alivePIDs: make(map[int]bool),
-		nextPID:   50000,
-		gliffBin:  "/usr/bin/gliff",
+		snapshots:          make(map[string][]model.Snapshot),
+		liveQMP:            make(map[string]net.Listener),
+		qmpStates:          make(map[string]string),
+		qmpIgnorePowerdown: make(map[string]bool),
+		alivePIDs:          make(map[int]bool),
+		nextPID:            50000,
+		gliffBin:           "/usr/bin/gliff",
 	}
 
 	ops := backendOps{
 		detect: func() qemu.Capabilities {
 			return qemu.Capabilities{
-				QEMUBinary:    "/usr/bin/qemu-system-x86_64",
-				QEMUVersion:   "QEMU emulator version 9.1.0",
-				QEMUImgBinary: "/usr/bin/qemu-img",
-				GliffBinary:   env.gliffBin,
-				KVM:           true,
+				QEMUBinary:     "/usr/bin/qemu-system-x86_64",
+				QEMUVersion:    "QEMU emulator version 9.1.0",
+				DefaultMachine: "pc-q35-9.1",
+				QEMUImgBinary:  "/usr/bin/qemu-img",
+				GliffBinary:    env.gliffBin,
+				KVM:            true,
 			}
 		},
 		detectHostTailscale: func() qemu.HostTailscaleStatus {
@@ -161,15 +177,19 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 			}
 			env.mu.Lock()
 			env.liveQMP[paths.QMPSock] = ln
+			env.qmpStates[paths.QMPSock] = "running"
 			env.mu.Unlock()
 
-			go serveMockVMQMP(ln, env, pid, paths.Disk)
+			go serveMockVMQMP(ln, env, pid, paths.Disk, paths.QMPSock)
 			return pid, nil
 		},
 		processAlive: func(pid int, vmName string) bool {
 			env.mu.Lock()
 			defer env.mu.Unlock()
 			return env.alivePIDs[pid]
+		},
+		killProcess: func(pid int, sig syscall.Signal) error {
+			return nil
 		},
 		queryGuestIPs: func(sockPath string, timeout time.Duration) []string {
 			env.mu.Lock()
@@ -183,17 +203,39 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 		},
 		guestExec: func(sockPath, path string, args []string, stdin []byte, timeout time.Duration) (int, string, string, error) {
 			env.mu.Lock()
-			defer env.mu.Unlock()
 			env.guestExecCalls = append(env.guestExecCalls, mockGuestExecCall{
 				SockPath: sockPath,
 				Path:     path,
 				Args:     append([]string(nil), args...),
 				Stdin:    string(stdin),
 			})
-			if env.guestExecErr != nil {
-				return -1, "", "", env.guestExecErr
+			fn := env.guestExecFn
+			execErr := env.guestExecErr
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(sockPath, path, args, stdin)
+			}
+			if execErr != nil {
+				return -1, "", "", execErr
 			}
 			return 0, "ok\n", "", nil
+		},
+		guestShutdown: func(sockPath, mode string, timeout time.Duration) error {
+			env.mu.Lock()
+			env.guestShutdownCalls = append(env.guestShutdownCalls, mode)
+			fn := env.guestShutdownFn
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(sockPath, mode)
+			}
+			// Default in tests: fall back to mock QMP (which handles powerdown/reset)
+			return errors.New("qga unavailable in default mock")
+		},
+		guestSetTime: func(sockPath string, timeout time.Duration) error {
+			env.mu.Lock()
+			env.guestSetTimeCalls++
+			env.mu.Unlock()
+			return nil
 		},
 		lookPathGliff: func() (string, error) {
 			if env.gliffBin == "" {
@@ -234,10 +276,7 @@ func newTestManager(t *testing.T) (*Manager, *mockEnv) {
 	return newTestManagerTB(t)
 }
 
-func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath string) {
-	var stateMu sync.Mutex
-	runState := "running"
-
+func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath, qmpSock string) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -264,21 +303,36 @@ func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath string) {
 				case "qmp_capabilities":
 					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
 				case "query-status":
-					stateMu.Lock()
-					st := runState
-					stateMu.Unlock()
+					env.mu.Lock()
+					st := env.qmpStates[qmpSock]
+					if st == "" {
+						st = "running"
+					}
+					env.mu.Unlock()
 					_, _ = c.Write([]byte(`{"return":{"running":` + boolJSON(st == "running") + `,"status":"` + st + `"}}` + "\n"))
 				case "stop":
-					stateMu.Lock()
-					runState = "paused"
-					stateMu.Unlock()
+					env.mu.Lock()
+					env.qmpStates[qmpSock] = "paused"
+					env.mu.Unlock()
 					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
 				case "cont":
-					stateMu.Lock()
-					runState = "running"
-					stateMu.Unlock()
+					env.mu.Lock()
+					env.qmpStates[qmpSock] = "running"
+					env.mu.Unlock()
 					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
-				case "system_powerdown", "quit":
+				case "system_powerdown":
+					env.mu.Lock()
+					ignore := env.qmpIgnorePowerdown[qmpSock]
+					if !ignore {
+						env.alivePIDs[pid] = false
+					}
+					env.mu.Unlock()
+					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+					if !ignore {
+						_ = ln.Close()
+						return
+					}
+				case "quit":
 					env.mu.Lock()
 					env.alivePIDs[pid] = false
 					env.mu.Unlock()
@@ -788,18 +842,12 @@ func TestManagerFastBootDirectKernelWarmSnapshotAndFastReconcile(t *testing.T) {
 		t.Fatalf("expected direct-kernel fields persisted: %+v", img)
 	}
 
-	// Reject invalid BootSnapshot
-	if _, err := m.CreateVM(model.CreateVMRequest{Name: "bad-snap", BootSnapshot: "../evil"}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("expected ErrInvalid for bad boot_snapshot, got %v", err)
-	}
-
-	// Create bridge VM with direct-kernel base image + warm BootSnapshot; pre-copies OVMF_VARS in parallel
+	// Create bridge VM with direct-kernel base image; pre-copies OVMF_VARS in parallel
 	vm, err := m.CreateVM(model.CreateVMRequest{
-		Name:         "fast-tiny",
-		Image:        "fast-base",
-		NetworkMode:  "bridge",
-		BridgeName:   "omamox0",
-		BootSnapshot: "warm-ready",
+		Name:        "fast-tiny",
+		Image:       "fast-base",
+		NetworkMode: "bridge",
+		BridgeName:  "omamox0",
 	})
 	if err != nil {
 		t.Fatalf("CreateVM fast-tiny: %v", err)
@@ -820,7 +868,7 @@ func TestManagerFastBootDirectKernelWarmSnapshotAndFastReconcile(t *testing.T) {
 	env.mu.Lock()
 	boot := env.lastBoot
 	env.mu.Unlock()
-	if boot.KernelPath != kernelFile || boot.InitrdPath != initrdFile || boot.BootSnapshot != "warm-ready" || boot.CacheDir != m.Config().CacheDir() {
+	if boot.KernelPath != kernelFile || boot.InitrdPath != initrdFile || boot.CacheDir != m.Config().CacheDir() {
 		t.Fatalf("unexpected BootOptions passed to launchVM: %+v", boot)
 	}
 
@@ -1059,8 +1107,8 @@ func TestManagerStandbyPoolWarmClaimFallbackAndDrain(t *testing.T) {
 
 	st := waitPoolReady(1, "")
 	standbyName := st.Standbys[0].Name
-	if !strings.HasPrefix(standbyName, "_pool-") || st.Standbys[0].State != model.StatePaused || !st.Standbys[0].Ready {
-		t.Fatalf("unexpected standby info: %+v", st.Standbys[0])
+	if !strings.HasPrefix(standbyName, "_pool-") || len(standbyName) != len("_pool-")+16 || st.Standbys[0].State != model.StatePaused || !st.Standbys[0].Ready {
+		t.Fatalf("unexpected standby info (expected _pool-<16hex>): %+v", st.Standbys[0])
 	}
 
 	// Standbys must be hidden from ListVMs, HostInfo, and ssh_config
@@ -1075,13 +1123,35 @@ func TestManagerStandbyPoolWarmClaimFallbackAndDrain(t *testing.T) {
 		t.Fatalf("ssh_config must never contain _pool-* entries:\n%s", string(sshCfg))
 	}
 
-	// Claim warm standby via CreateVM(StartNow: true)
+	// Requesting a custom username different from standby's "omarchy" must fall back to cold boot
+	customUserVM, err := m.CreateVM(model.CreateVMRequest{
+		Name:     "custom-user-cold",
+		Image:    "base",
+		Mode:     model.ModeTiny,
+		Preset:   "small",
+		Username: "alice",
+		StartNow: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateVM custom username cold fallback: %v", err)
+	}
+	if customUserVM.ClaimedFromPool {
+		t.Fatalf("expected custom username request to fall back to cold boot, not claim standby")
+	}
+	_ = m.DeleteVM("custom-user-cold")
+
+	// Clear readiness guest-exec calls before measuring warm claim calls
+	env.mu.Lock()
+	env.guestExecCalls = nil
+	env.guestSetTimeCalls = 0
+	env.mu.Unlock()
+
+	// Claim warm standby via CreateVM(StartNow: true) with matching username
 	claimed, err := m.CreateVM(model.CreateVMRequest{
 		Name:     "fast-dev",
 		Image:    "base",
 		Mode:     model.ModeTiny,
 		Preset:   "small",
-		Username: "alice",
 		Password: "claim-password",
 		StartNow: true,
 		Notes:    "warm claim test",
@@ -1102,26 +1172,33 @@ func TestManagerStandbyPoolWarmClaimFallbackAndDrain(t *testing.T) {
 		t.Fatalf("VMPaths(fast-dev) did not resolve to RuntimeName %q: %+v", standbyName, claimedPaths)
 	}
 
-	// Verify 0600 seed.iso regenerated with new hostname/user/password
+	// Verify 0600 seed.iso regenerated with new hostname and secrets scrubbed after live claim
 	if fi, err := os.Stat(claimedPaths.SeedISO); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected regenerated seed.iso mode 0600, got %v %v", fi, err)
 	}
 	seedRaw, _ := os.ReadFile(claimedPaths.SeedISO)
-	if !strings.Contains(string(seedRaw), "VM_HOST='fast-dev'") || !strings.Contains(string(seedRaw), "VM_USER='alice'") {
+	if !strings.Contains(string(seedRaw), "VM_HOST='fast-dev'") || !strings.Contains(string(seedRaw), "VM_USER='omarchy'") {
 		t.Fatalf("regenerated seed.iso missing claimed identity")
 	}
+	if strings.Contains(string(seedRaw), "claim-password") {
+		t.Fatalf("expected secrets scrubbed from seed.iso after successful warm claim")
+	}
 
-	// Verify guest-exec ran with OMAMOX_FORCE_PROVISION=1 and full script
+	// Verify guest-set-time and guest-exec ran with OMAMOX_FORCE_PROVISION=1 and full script
 	env.mu.Lock()
 	calls := append([]mockGuestExecCall(nil), env.guestExecCalls...)
+	setTimeCalls := env.guestSetTimeCalls
 	env.mu.Unlock()
+	if setTimeCalls < 1 {
+		t.Fatalf("expected GuestSetTime to be called on warm claim, got %d", setTimeCalls)
+	}
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 guest-exec call during warm claim, got %d", len(calls))
 	}
 	if calls[0].SockPath != claimedPaths.QGASock || calls[0].Path != "/bin/bash" ||
 		len(calls[0].Args) != 2 || calls[0].Args[1] != "OMAMOX_FORCE_PROVISION=1 bash -s" ||
 		!strings.Contains(calls[0].Stdin, "VM_HOST='fast-dev'") ||
-		!strings.Contains(calls[0].Stdin, "VM_USER='alice'") ||
+		!strings.Contains(calls[0].Stdin, "VM_USER='omarchy'") ||
 		!strings.Contains(calls[0].Stdin, "VM_PASS='claim-password'") {
 		t.Fatalf("unexpected guest-exec call: %+v", calls[0])
 	}
@@ -1354,6 +1431,11 @@ func TestManagerAuthorizedSSHKeysPersistenceDedupAndInjection(t *testing.T) {
 	if _, err := m.AddAuthorizedSSHKeys(model.AddSSHKeyRequest{Label: "iPad", PublicKey: lateKeyLine}); err != nil {
 		t.Fatalf("AddAuthorizedSSHKeys late: %v", err)
 	}
+
+	// Clear readiness probe calls before claiming
+	env.mu.Lock()
+	env.guestExecCalls = nil
+	env.mu.Unlock()
 
 	claimed, err := m.CreateVM(model.CreateVMRequest{
 		Name:     "warm-keys-vm",

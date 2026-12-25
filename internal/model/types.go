@@ -80,6 +80,7 @@ type Snapshot struct {
 // VM represents an Omarchy Tiny or Full Omarchy virtual machine instance.
 type VM struct {
 	Name              string        `json:"name"`
+	InstanceID        string        `json:"instance_id,omitempty"`
 	RuntimeName       string        `json:"runtime_name,omitempty"` // actual disk/runtime dir & QEMU -name stem when claimed from pool
 	PoolStandby       bool          `json:"pool_standby,omitempty"`
 	PoolReady         bool          `json:"pool_ready,omitempty"`
@@ -93,8 +94,10 @@ type VM struct {
 	DiskGB            int           `json:"disk_gb"`
 	TinyMode          bool          `json:"tiny_mode"`              // synced with Mode == "tiny"
 	UEFI              bool          `json:"uefi"`                   // boot with OVMF UEFI firmware
+	MachineType       string        `json:"machine_type,omitempty"` // pinned QEMU machine type (e.g. pc-q35-11.2)
 	NetworkMode       string        `json:"network_mode"`           // user (default) or bridge
 	BridgeName        string        `json:"bridge_name,omitempty"`  // e.g. omamox0
+	MACAddress        string        `json:"mac_address,omitempty"`  // unique locally administered 52:54:00:xx:xx:xx MAC
 	SSHPort           int           `json:"ssh_port"`               // auto-allocated host SSH port in user mode
 	PortForwards      []PortForward `json:"port_forwards,omitempty"`
 	Shares            []ShareMount  `json:"shares,omitempty"`
@@ -103,7 +106,6 @@ type VM struct {
 	PasswordSet       bool          `json:"password_set"`
 	PasswordlessLogin bool          `json:"passwordless_login"`
 	AutoStart         bool          `json:"auto_start"`
-	BootSnapshot      string        `json:"boot_snapshot,omitempty"`
 	Tailscale         bool          `json:"tailscale,omitempty"`
 	TailscaleSSH      bool          `json:"tailscale_ssh,omitempty"`
 	TailscaleTags     string        `json:"tailscale_tags,omitempty"`
@@ -227,7 +229,6 @@ type CreateVMRequest struct {
 	PasswordlessLogin *bool         `json:"passwordless_login,omitempty"`
 	AutoStart         bool          `json:"auto_start,omitempty"`
 	StartNow          bool          `json:"start_now,omitempty"`
-	BootSnapshot      string        `json:"boot_snapshot,omitempty"`
 	Tailscale         *bool         `json:"tailscale,omitempty"`
 	TailscaleSSH      *bool         `json:"tailscale_ssh,omitempty"`
 	TailscaleTags     string        `json:"tailscale_tags,omitempty"`

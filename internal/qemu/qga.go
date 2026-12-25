@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -121,6 +125,78 @@ func GuestPing(sockPath string, timeout time.Duration) error {
 	return err
 }
 
+// GuestShutdown asks qemu-guest-agent to shut down or reboot the guest OS cleanly.
+// mode must be "powerdown", "reboot", or "halt" (defaults to "powerdown").
+// Note: QEMU guest-shutdown has success-response=false, so EOF or a short read
+// timeout after writing the command indicates the shutdown request was accepted.
+func GuestShutdown(sockPath, mode string, timeout time.Duration) error {
+	if mode == "" {
+		mode = "powerdown"
+	}
+	switch mode {
+	case "powerdown", "reboot", "halt":
+	default:
+		return fmt.Errorf("invalid guest-shutdown mode %q", mode)
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	c, err := dialQGA(sockPath, timeout)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	payload, err := json.Marshal(qgaRequest{
+		Execute:   "guest-shutdown",
+		Arguments: map[string]string{"mode": mode},
+	})
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	if _, err := c.conn.Write(payload); err != nil {
+		return fmt.Errorf("qga guest-shutdown write: %w", err)
+	}
+
+	// QGA only replies on error (or closes the socket as the guest shuts down).
+	wait := min(timeout, 300*time.Millisecond)
+	_ = c.conn.SetReadDeadline(time.Now().Add(wait))
+	line, err := c.rd.ReadBytes('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+			return nil
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil
+		}
+		return fmt.Errorf("qga guest-shutdown read: %w", err)
+	}
+	var resp qgaResponse
+	if err := json.Unmarshal(line, &resp); err == nil && resp.Error != nil {
+		return fmt.Errorf("qga guest-shutdown (%s): %s", resp.Error.Class, resp.Error.Desc)
+	}
+	return nil
+}
+
+// GuestSetTime synchronizes the guest OS clock to the current host UTC time (nanoseconds)
+// via qemu-guest-agent's guest-set-time command.
+func GuestSetTime(sockPath string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	c, err := dialQGA(sockPath, timeout)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_, err = c.call("guest-set-time", map[string]int64{
+		"time": time.Now().UTC().UnixNano(),
+	})
+	return err
+}
+
 // GuestExec runs a command inside the guest via qemu-guest-agent guest-exec,
 // optionally piping stdin (base64-encoded), and polls guest-exec-status until completion.
 func GuestExec(sockPath, path string, args []string, stdin []byte, timeout time.Duration) (exitCode int, stdout, stderr string, err error) {
@@ -232,34 +308,51 @@ func QueryGuestIPs(sockPath string, timeout time.Duration) []string {
 	}
 
 	var lanIPs, tsIPs []string
+	seen := make(map[string]bool)
 	for _, iface := range ifaces {
 		if iface.Name == "lo" {
 			continue
 		}
 		for _, addr := range iface.IPAddresses {
-			if addr.IPAddressType == "ipv4" && !strings.HasPrefix(addr.IPAddress, "127.") {
-				if IsTailscaleIP(addr.IPAddress) {
-					tsIPs = append(tsIPs, addr.IPAddress)
-				} else {
-					lanIPs = append(lanIPs, addr.IPAddress)
-				}
+			if addr.IPAddressType != "ipv4" {
+				continue
+			}
+			validIP, ok := ValidateGuestIP(addr.IPAddress)
+			if !ok || seen[validIP] {
+				continue
+			}
+			seen[validIP] = true
+			if IsTailscaleIP(validIP) {
+				tsIPs = append(tsIPs, validIP)
+			} else {
+				lanIPs = append(lanIPs, validIP)
 			}
 		}
 	}
 	return append(lanIPs, tsIPs...)
 }
 
+// ValidateGuestIP strictly parses and validates a guest-reported IPv4 address using net/netip,
+// rejecting non-IPv4, loopback, unspecified, multicast, and link-local addresses.
+func ValidateGuestIP(raw string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || !addr.Is4() {
+		return "", false
+	}
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return "", false
+	}
+	return addr.String(), true
+}
+
 // IsTailscaleIP reports whether ipStr is an IPv4 address in Tailscale's CGNAT range (100.64.0.0/10).
 func IsTailscaleIP(ipStr string) bool {
-	ip := net.ParseIP(strings.TrimSpace(ipStr))
-	if ip == nil {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil || !addr.Is4() {
 		return false
 	}
-	v4 := ip.To4()
-	if v4 == nil {
-		return false
-	}
-	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	b := addr.As4()
+	return b[0] == 100 && b[1] >= 64 && b[1] <= 127
 }
 
 // FindTailscaleIP returns the first IPv4 address in 100.64.0.0/10 from ips, or "".

@@ -7,12 +7,15 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -274,7 +277,7 @@ func (m *mockBackend) GetVM(name string) (*model.VM, error) {
 	defer m.mu.Unlock()
 	vm, ok := m.vms[name]
 	if !ok {
-		return nil, fmt.Errorf("vm %q not found", name)
+		return nil, fmt.Errorf("%w: vm %q", manager.ErrNotFound, name)
 	}
 	cp := *vm
 	return &cp, nil
@@ -282,12 +285,12 @@ func (m *mockBackend) GetVM(name string) (*model.VM, error) {
 
 func (m *mockBackend) CreateVM(req model.CreateVMRequest) (*model.VM, error) {
 	if req.Name == "" {
-		return nil, fmt.Errorf("name is required")
+		return nil, fmt.Errorf("%w: name is required", manager.ErrInvalid)
 	}
 	m.mu.Lock()
 	if _, exists := m.vms[req.Name]; exists {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("vm %q already exists", req.Name)
+		return nil, fmt.Errorf("%w: vm %q already exists", manager.ErrExists, req.Name)
 	}
 	mode := req.Mode
 	if mode == "" {
@@ -327,7 +330,7 @@ func (m *mockBackend) UpdateVM(name string, req model.UpdateVMRequest) (*model.V
 	defer m.mu.Unlock()
 	vm, ok := m.vms[name]
 	if !ok {
-		return nil, fmt.Errorf("vm %q not found", name)
+		return nil, fmt.Errorf("%w: vm %q", manager.ErrNotFound, name)
 	}
 	if req.Notes != nil {
 		vm.Notes = *req.Notes
@@ -340,7 +343,7 @@ func (m *mockBackend) DeleteVM(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.vms[name]; !ok {
-		return fmt.Errorf("vm %q not found", name)
+		return fmt.Errorf("%w: vm %q", manager.ErrNotFound, name)
 	}
 	delete(m.vms, name)
 	return nil
@@ -351,7 +354,7 @@ func (m *mockBackend) StartVM(name string) (*model.VM, error) {
 	defer m.mu.Unlock()
 	vm, ok := m.vms[name]
 	if !ok {
-		return nil, fmt.Errorf("vm %q not found", name)
+		return nil, fmt.Errorf("%w: vm %q", manager.ErrNotFound, name)
 	}
 	vm.State = model.StateRunning
 	now := time.Now().UTC()
@@ -365,7 +368,7 @@ func (m *mockBackend) StopVM(name string, force bool) (*model.VM, error) {
 	defer m.mu.Unlock()
 	vm, ok := m.vms[name]
 	if !ok {
-		return nil, fmt.Errorf("vm %q not found", name)
+		return nil, fmt.Errorf("%w: vm %q", manager.ErrNotFound, name)
 	}
 	vm.State = model.StateStopped
 	cp := *vm
@@ -379,7 +382,7 @@ func (m *mockBackend) PauseVM(name string) (*model.VM, error) {
 	defer m.mu.Unlock()
 	vm, ok := m.vms[name]
 	if !ok {
-		return nil, fmt.Errorf("vm %q not found", name)
+		return nil, fmt.Errorf("%w: vm %q", manager.ErrNotFound, name)
 	}
 	vm.State = model.StatePaused
 	cp := *vm
@@ -536,7 +539,7 @@ func (m *mockBackend) DeleteImage(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.images[name]; !ok {
-		return fmt.Errorf("image %q not found", name)
+		return fmt.Errorf("%w: image %q", manager.ErrNotFound, name)
 	}
 	delete(m.images, name)
 	return nil
@@ -555,6 +558,7 @@ func TestRESTLifecycleAndClient(t *testing.T) {
 	defer ts.Close()
 
 	client := NewClient(mb.cfg, ts.URL)
+	client.SetToken(srv.Token())
 
 	// Host, Doctor, Presets, SSH Key
 	host, err := client.HostInfo()
@@ -647,8 +651,10 @@ func TestRESTLifecycleAndClient(t *testing.T) {
 		t.Fatalf("DeleteVM: %v", err)
 	}
 
-	// Unknown /api/ route returns JSON 404, while / returns UI
-	resp, err := http.Get(ts.URL + "/api/v1/does-not-exist")
+	// Unknown /api/ route returns JSON 404 when authenticated, while / returns UI
+	notFoundReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/does-not-exist", nil)
+	notFoundReq.Header.Set("Authorization", "Bearer "+srv.Token())
+	resp, err := http.DefaultClient.Do(notFoundReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -766,7 +772,7 @@ func TestWebSocketEventsSerialAndVNC(t *testing.T) {
 	defer ts.Close()
 
 	// 1. Events WS receives immediate host.stats + subsequent vm.updated
-	evConn, evBR := dialRawWS(t, ts.URL, "/api/v1/ws/events")
+	evConn, evBR := dialRawWS(t, ts.URL, "/api/v1/ws/events?token="+srv.Token())
 	defer evConn.Close()
 	op, data := readRawServerFrame(t, evBR)
 	if op != ws.OpText {
@@ -791,7 +797,7 @@ func TestWebSocketEventsSerialAndVNC(t *testing.T) {
 	}
 
 	// 2. Serial terminal WS bridges bytes and ignores resize JSON control frames
-	serConn, serBR := dialRawWS(t, ts.URL, "/api/v1/vms/vm1/ws/terminal?mode=serial")
+	serConn, serBR := dialRawWS(t, ts.URL, "/api/v1/vms/vm1/ws/terminal?mode=serial&token="+srv.Token())
 	defer serConn.Close()
 	op, data = readRawServerFrame(t, serBR)
 	if op != ws.OpBinary || string(data) != "login: " {
@@ -805,7 +811,7 @@ func TestWebSocketEventsSerialAndVNC(t *testing.T) {
 	}
 
 	// 3. VNC WS bridges binary RFB bytes
-	vncConn, vncBR := dialRawWS(t, ts.URL, "/api/v1/vms/vm1/ws/vnc")
+	vncConn, vncBR := dialRawWS(t, ts.URL, "/api/v1/vms/vm1/ws/vnc?token="+srv.Token())
 	defer vncConn.Close()
 	op, data = readRawServerFrame(t, vncBR)
 	if op != ws.OpBinary || string(data) != "RFB 003.008\n" {
@@ -897,6 +903,7 @@ func TestServerWithRealManager(t *testing.T) {
 	defer ts.Close()
 
 	client := NewClient(cfg, ts.URL)
+	client.SetToken(srv.Token())
 	key, err := client.SSHKeyInfo()
 	if err != nil {
 		t.Fatalf("SSHKeyInfo: %v", err)
@@ -990,6 +997,7 @@ func TestServerWithRealManager(t *testing.T) {
 	// POST /api/v1/ssh-keys returns 201 Created
 	addReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ssh-keys", strings.NewReader(fmt.Sprintf(`{"label":"","public_key":%q}`, line1+"\n# comment\n"+line2)))
 	addReq.Header.Set("Content-Type", "application/json")
+	addReq.Header.Set("Authorization", "Bearer "+srv.Token())
 	addResp, err := http.DefaultClient.Do(addReq)
 	if err != nil {
 		t.Fatal(err)
@@ -1014,6 +1022,7 @@ func TestServerWithRealManager(t *testing.T) {
 
 	// DELETE /api/v1/ssh-keys/{id} returns 204 No Content
 	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/ssh-keys/"+added[0].ID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+srv.Token())
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
 		t.Fatal(err)
@@ -1055,6 +1064,7 @@ func TestCSRFAndTokenProtection(t *testing.T) {
 
 	// 2. Valid bearer token works via Client
 	client := NewClient(mb.cfg, ts.URL)
+	client.SetToken(srv.Token())
 	client.SetToken("super-secret-token")
 	if _, err := client.ListVMs(); err != nil {
 		t.Fatalf("ListVMs with valid token failed: %v", err)
@@ -1175,7 +1185,7 @@ func TestWSTerminalSSHBootWaitSpinnerAndCancel(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	conn, br := dialRawWS(t, ts.URL, "/api/v1/vms/booting/ws/terminal?mode=ssh&cols=100&rows=30")
+	conn, br := dialRawWS(t, ts.URL, "/api/v1/vms/booting/ws/terminal?mode=ssh&cols=100&rows=30&token="+srv.Token())
 	op, data := readRawServerFrame(t, br)
 	if op != ws.OpBinary || !strings.Contains(string(data), "Waiting for booting SSH") {
 		conn.Close()
@@ -1183,4 +1193,331 @@ func TestWSTerminalSSHBootWaitSpinnerAndCancel(t *testing.T) {
 	}
 	// Closing client WS must cancel the boot-wait cleanly without leaking goroutines.
 	conn.Close()
+}
+
+func dialRawWSWithHeader(t *testing.T, baseURL, path, extraHeaders string) (net.Conn, *bufio.Reader, int) {
+	t.Helper()
+	addr := strings.TrimPrefix(baseURL, "http://")
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n%s\r\n", path, addr, extraHeaders)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn, br, resp.StatusCode
+}
+
+func TestTCPTokenAuthCookieLoginLogoutAndUnixExempt(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	srv := NewServer(mb, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Default TCP requires auth even without explicit SetToken
+	resp, err := http.Get(ts.URL + "/api/v1/host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on TCP without auth, got %d", resp.StatusCode)
+	}
+
+	// 2. GET /api/v1/auth/status is exempt from tokenMiddleware
+	resp, err = http.Get(ts.URL + "/api/v1/auth/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st AuthStatus
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !st.AuthRequired || st.Authenticated {
+		t.Fatalf("unexpected unauth status: code=%d %+v", resp.StatusCode, st)
+	}
+
+	// 3. POST /api/v1/auth/login with wrong token -> 401
+	badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/login", strings.NewReader(`{"token":"wrong"}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong login token, got %d", resp.StatusCode)
+	}
+
+	// 4. POST /api/v1/auth/login with valid token sets HttpOnly SameSite=Strict cookie
+	loginReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/login", strings.NewReader(fmt.Sprintf(`{"token":%q}`, srv.Token())))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	resp, err = http.DefaultClient.Do(loginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := resp.Cookies()
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on login, got %d", resp.StatusCode)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range cookies {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil || !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteStrictMode || !sessionCookie.Secure || sessionCookie.MaxAge != sessionCookieMaxAge {
+		t.Fatalf("unexpected session cookie: %+v", sessionCookie)
+	}
+
+	// 5. Cookie authenticates REST endpoints and /api/v1/auth/status
+	hostReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/host", nil)
+	hostReq.AddCookie(sessionCookie)
+	resp, err = http.DefaultClient.Do(hostReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for /api/v1/host with cookie, got %d", resp.StatusCode)
+	}
+
+	statusReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/status", nil)
+	statusReq.AddCookie(sessionCookie)
+	resp, err = http.DefaultClient.Do(statusReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	resp.Body.Close()
+	if !st.AuthRequired || !st.Authenticated {
+		t.Fatalf("expected authenticated=true with cookie, got %+v", st)
+	}
+
+	// 6. WebSocket rejects unauthenticated upgrade, accepts session cookie
+	cNoAuth, _, code := dialRawWSWithHeader(t, ts.URL, "/api/v1/ws/events", "")
+	cNoAuth.Close()
+	if code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated WS, got %d", code)
+	}
+	cCookie, br, code := dialRawWSWithHeader(t, ts.URL, "/api/v1/ws/events", fmt.Sprintf("Cookie: %s=%s\r\n", sessionCookieName, srv.Token()))
+	if code != http.StatusSwitchingProtocols {
+		cCookie.Close()
+		t.Fatalf("expected 101 for cookie-authenticated WS, got %d", code)
+	}
+	_, frame := readRawServerFrame(t, br)
+	cCookie.Close()
+	if !strings.Contains(string(frame), `"host.stats"`) {
+		t.Fatalf("expected host.stats event on cookie WS, got %q", frame)
+	}
+
+	// 7. POST /api/v1/auth/logout clears cookie
+	logoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/logout", nil)
+	logoutReq.AddCookie(sessionCookie)
+	resp, err = http.DefaultClient.Do(logoutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logoutCookies := resp.Cookies()
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(logoutCookies) == 0 || logoutCookies[0].MaxAge >= 0 {
+		t.Fatalf("expected cleared cookie on logout: status=%d cookies=%+v", resp.StatusCode, logoutCookies)
+	}
+
+	// 8. Unix socket handler is exempt from token auth and reports auth_required=false
+	unixRec := httptest.NewRecorder()
+	srv.unixHandler().ServeHTTP(unixRec, httptest.NewRequest(http.MethodGet, "http://omamox.local/api/v1/auth/status", nil))
+	var unixSt AuthStatus
+	_ = json.NewDecoder(unixRec.Body).Decode(&unixSt)
+	if unixRec.Code != http.StatusOK || unixSt.AuthRequired || !unixSt.Authenticated {
+		t.Fatalf("unexpected unix auth status: code=%d %+v", unixRec.Code, unixSt)
+	}
+	unixHostRec := httptest.NewRecorder()
+	srv.unixHandler().ServeHTTP(unixHostRec, httptest.NewRequest(http.MethodGet, "http://omamox.local/api/v1/host", nil))
+	if unixHostRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on unix socket without token, got %d", unixHostRec.Code)
+	}
+}
+
+func TestDNSRebindingHostAllowlist(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	srv := NewServer(mb, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.SetAllowedHosts([]string{"omamox.lan", "proxy.internal:8443"})
+
+	checkHost := func(host, path string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8090"+path, nil)
+		req.Host = host
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Malicious / unknown hosts blocked with 403 across UI, auth, and API
+	for _, bad := range []string{"attacker.example:8090", "evil.ts.net:8090", "10.0.2.2:8090"} {
+		if code := checkHost(bad, "/"); code != http.StatusForbidden {
+			t.Fatalf("Host %q on /: expected 403, got %d", bad, code)
+		}
+		if code := checkHost(bad, "/api/v1/auth/status"); code != http.StatusForbidden {
+			t.Fatalf("Host %q on /api/v1/auth/status: expected 403, got %d", bad, code)
+		}
+		if code := checkHost(bad, "/api/v1/host"); code != http.StatusForbidden {
+			t.Fatalf("Host %q on /api/v1/host: expected 403, got %d", bad, code)
+		}
+	}
+
+	// Loopback, Tailscale IP, MagicDNS, and explicit --allow-hosts accepted
+	allowed := []string{
+		"localhost:8090",
+		"127.0.0.1:8090",
+		"[::1]:8090",
+		"100.64.0.1:8090",
+		"omamox.lan:8090",
+		"proxy.internal",
+	}
+	if srv.shortHostname != "" {
+		allowed = append(allowed, srv.shortHostname+".tailtest.ts.net:8090")
+	}
+	for _, good := range allowed {
+		if code := checkHost(good, "/api/v1/host"); code != http.StatusOK {
+			t.Fatalf("Host %q: expected 200, got %d", good, code)
+		}
+	}
+}
+
+func TestEnsureAPITokenAndLoopbackClientAutoRead(t *testing.T) {
+	t.Setenv("OMAMOX_TOKEN", "")
+	mb := newMockBackend(t.TempDir())
+	tok1, err := EnsureAPIToken(mb.cfg.APITokenPath())
+	if err != nil || len(tok1) != 64 {
+		t.Fatalf("EnsureAPIToken: tok=%q err=%v", tok1, err)
+	}
+	st, err := os.Stat(mb.cfg.APITokenPath())
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on api.token, got %v err=%v", st, err)
+	}
+	tok2, err := EnsureAPIToken(mb.cfg.APITokenPath())
+	if err != nil || tok2 != tok1 {
+		t.Fatalf("expected persisted token reuse: tok1=%q tok2=%q err=%v", tok1, tok2, err)
+	}
+
+	srv := NewServer(mb, nil)
+	srv.SetToken(tok1)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Loopback client without explicit SetToken auto-loads cfg.APITokenPath()
+	client := NewClient(mb.cfg, ts.URL)
+	if _, err := client.HostInfo(); err != nil {
+		t.Fatalf("loopback client auto-token failed: %v", err)
+	}
+}
+
+func TestWriteBackendErrorSentinels(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"not found", fmt.Errorf("%w: vm missing", manager.ErrNotFound), http.StatusNotFound},
+		{"exists", fmt.Errorf("%w: snap dup", manager.ErrExists), http.StatusConflict},
+		{"conflict", fmt.Errorf("%w: vm must be stopped", manager.ErrConflict), http.StatusConflict},
+		{"invalid", fmt.Errorf("%w: bad name", manager.ErrInvalid), http.StatusBadRequest},
+		// Unmarked error mentioning "not found" in log text must NOT become 404
+		{"unmarked qemu log", errors.New("qemu exited: OVMF file not found"), http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		writeBackendError(rec, tc.err)
+		if rec.Code != tc.want {
+			t.Errorf("%s: got HTTP %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+}
+
+func TestVMSSHReadyEndpoint(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("SSH-2.0-OpenSSH_9.9\r\n"))
+			c.Close()
+		}
+	}()
+
+	_, _ = mb.CreateVM(model.CreateVMRequest{Name: "sshvm", StartNow: true})
+	mb.mu.Lock()
+	mb.vms["sshvm"].SSHPort = ln.Addr().(*net.TCPAddr).Port
+	mb.mu.Unlock()
+
+	srv := NewServer(mb, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := NewClient(mb.cfg, ts.URL)
+	client.SetToken(srv.Token())
+
+	st, err := client.SSHReady("sshvm")
+	if err != nil || !st.Ready || st.Host != "127.0.0.1" || st.Port != ln.Addr().(*net.TCPAddr).Port {
+		t.Fatalf("SSHReady ready: %+v err=%v", st, err)
+	}
+
+	ln.Close()
+	st, err = client.SSHReady("sshvm")
+	if err != nil || st.Ready {
+		t.Fatalf("SSHReady after close: %+v err=%v", st, err)
+	}
+}
+
+func TestWSTerminalReaderCleanupOnEarlyExit(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	_, _ = mb.CreateVM(model.CreateVMRequest{Name: "leaktest", StartNow: true})
+	mb.mu.Lock()
+	mb.vms["leaktest"].SSHPort = closedPort
+	mb.mu.Unlock()
+
+	srv := NewServer(mb, nil)
+	srv.sshWaitTimeout = 250 * time.Millisecond
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	before := runtime.NumGoroutine()
+	conn, br := dialRawWS(t, ts.URL, "/api/v1/vms/leaktest/ws/terminal?mode=ssh&token="+srv.Token())
+	defer conn.Close()
+	// Flood >16 inbound frames to fill wsCh while waitForSSHReady times out.
+	for range 25 {
+		writeRawClientFrame(t, conn, ws.OpBinary, []byte("a"))
+	}
+	// Drain server frames until the server closes the connection after timeout.
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.Copy(io.Discard, br)
+	time.Sleep(50 * time.Millisecond)
+
+	if after := runtime.NumGoroutine(); after > before+4 {
+		t.Fatalf("possible goroutine leak after early terminal exit: before=%d after=%d", before, after)
+	}
 }

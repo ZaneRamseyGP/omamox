@@ -21,14 +21,15 @@ import (
 
 // Capabilities describes the QEMU/KVM/OVMF binaries available on this host.
 type Capabilities struct {
-	QEMUBinary    string
-	QEMUVersion   string
-	QEMUImgBinary string
-	OVMFCodePath  string
-	OVMFVarsPath  string
-	GliffBinary   string
-	KVM           bool
-	KVMError      string
+	QEMUBinary     string
+	QEMUVersion    string
+	DefaultMachine string
+	QEMUImgBinary  string
+	OVMFCodePath   string
+	OVMFVarsPath   string
+	GliffBinary    string
+	KVM            bool
+	KVMError       string
 }
 
 // HostTailscaleStatus describes the host machine's Tailscale connection status.
@@ -160,6 +161,12 @@ func Detect() Capabilities {
 				line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
 				c.QEMUVersion = line
 			}
+			if out, err := exec.Command(p, "-machine", "help").Output(); err == nil {
+				c.DefaultMachine = parseDefaultQ35Machine(string(out))
+			}
+		}
+		if c.DefaultMachine == "" {
+			c.DefaultMachine = "q35"
 		}
 		if p, err := exec.LookPath("qemu-img"); err == nil {
 			c.QEMUImgBinary = p
@@ -175,6 +182,13 @@ func Detect() Capabilities {
 		detectCacheMu.Unlock()
 	}
 
+	// KVM acceleration for qemu-system-x86_64 is only valid on native amd64 hosts.
+	if runtime.GOARCH != "amd64" {
+		c.KVM = false
+		c.KVMError = fmt.Sprintf("KVM for qemu-system-x86_64 requires amd64 host (current arch: %s)", runtime.GOARCH)
+		return c
+	}
+
 	// KVM accessibility check is a fast open/close syscall, always probed live.
 	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
 	if err == nil {
@@ -187,6 +201,29 @@ func Detect() Capabilities {
 	}
 
 	return c
+}
+
+// parseDefaultQ35Machine extracts the concrete versioned q35 machine type
+// (e.g. "pc-q35-11.2") from `qemu-system-x86_64 -machine help` output,
+// falling back to "q35" when unavailable.
+func parseDefaultQ35Machine(helpOutput string) string {
+	for _, line := range strings.Split(helpOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "q35" {
+			continue
+		}
+		const marker = "(alias of "
+		if idx := strings.Index(line, marker); idx >= 0 {
+			rest := line[idx+len(marker):]
+			if end := strings.IndexByte(rest, ')'); end > 0 {
+				target := strings.TrimSpace(rest[:end])
+				if strings.HasPrefix(target, "pc-q35-") && !strings.ContainsAny(target, " \t,") {
+					return target
+				}
+			}
+		}
+	}
+	return "q35"
 }
 
 func findOVMF() (string, string) {

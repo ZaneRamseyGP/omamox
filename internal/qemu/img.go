@@ -107,6 +107,19 @@ func ListDiskSnapshots(diskPath string) ([]model.Snapshot, error) {
 	return snapshotsFromDiskInfo(info), nil
 }
 
+// VMSnapshotDisks returns all existing qcow2 images that participate in snapshots
+// for a VM (always disk.qcow2 when present, plus OVMF_VARS.qcow2 when present).
+func VMSnapshotDisks(paths VMPaths) []string {
+	var disks []string
+	if paths.Disk != "" && fileExists(paths.Disk) {
+		disks = append(disks, paths.Disk)
+	}
+	if paths.OVMFVarsQCOW2 != "" && fileExists(paths.OVMFVarsQCOW2) {
+		disks = append(disks, paths.OVMFVarsQCOW2)
+	}
+	return disks
+}
+
 // ListVMSnapshots lists snapshots for a VM, merging any live VM RAM state
 // metadata stored in OVMF_VARS.qcow2 (where QEMU's savevm often stores RAM state
 // for UEFI VMs).

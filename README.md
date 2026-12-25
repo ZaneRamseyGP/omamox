@@ -12,7 +12,7 @@ Run Omamox on a bare-metal **Omarchy Tiny** box to turn a spare NUC or workstati
 - **Omarchy Tiny & Full Omarchy**: Defaults to lean `--mode tiny` instances (~350 MB idle), or switch to `--mode full` whenever you want a complete Hyprland desktop.
 - **Instant access, zero friction**: Passwordless auto-login is ON by default, and Omamox generates a managed Ed25519 SSH key injected into every VM (`omamox ssh <name>` or `ssh omamox-<name>`).
 - **One-click Gliff + embedded VNC**: Stream a VM's native Hyprland desktop straight onto your screen with `omamox gliff <name>` (or `--headless`), or use the built-in browser VNC screen for ISO installs and recovery.
-- **Built-in Web Terminal (Desktop & Mobile)**: Multi-tab SSH PTY terminal with automatic reconnect, serial console fallback, and a touch keybar (`ESC`, `TAB`, `CTRL`, arrows) for your phone.
+- **Built-in Web Terminal (Desktop & Mobile)**: Multi-tab SSH PTY terminal with one-click reconnect, serial console fallback, and a touch keybar (`ESC`, `TAB`, `CTRL`, arrows) for your phone.
 - **Sub-second warm standby pool**: Keep 1–5 pre-booted, paused standbys ready in the background so new instances launch in under a second.
 - **Automatic Tailnet enrollment**: Save a reusable Tailscale auth key once and every new VM joins your Tailnet on first boot with MagicDNS, Tailscale SSH, and direct Tailnet Gliff commands.
 - **Live & offline snapshots**: Take RAM+disk snapshots on running UEFI VMs via QMP (`savevm`) or disk snapshots when stopped.
@@ -56,12 +56,17 @@ omamox daemon
 
 # Or install and enable the systemd user service (VMs survive daemon restarts)
 omamox systemd install
+
+# 3. View the auto-generated API token to unlock the Web UI in your browser
+omamox token
 ```
 
-Running on a headless bare-metal **Omarchy Tiny** box on your LAN? Protect non-loopback binds with a bearer token (or expose over Tailscale):
+**Authentication is enabled automatically on TCP** to protect the host against QEMU guest loopback access (`10.0.2.2`) and DNS rebinding. On first start, the daemon generates a `0600` token at `~/.local/share/omamox/keys/api.token` (reused across restarts so browsers stay unlocked via an `HttpOnly; SameSite=Strict` cookie). Local CLI commands talk over the Unix socket (`omamoxd.sock`) and require no token.
+
+Running on a headless bare-metal **Omarchy Tiny** box on your LAN or behind a custom hostname?
 
 ```bash
-omamox daemon --listen 0.0.0.0:8090 --token "$(openssl rand -hex 24)"
+omamox daemon --listen 0.0.0.0:8090 --allow-hosts omamox.lan
 ```
 
 ## Golden Tiny Image & Warm Standby Pool
@@ -148,6 +153,7 @@ omamox keys add --label laptop @~/.ssh/id_ed25519.pub
 omamox keys ls
 omamox keys rm laptop
 omamox logs dev1 --lines 100
+omamox token                          # Print TCP API token to unlock the Web UI
 omamox doctor
 omamox version
 ```
@@ -177,7 +183,8 @@ Arch packaging files (`PKGBUILD`, `omamox.service`, `Omamox.desktop`) live in [`
 | Variable | Default | Purpose |
 |---|---|---|
 | `OMAMOX_LISTEN` | `127.0.0.1:8090` | Daemon HTTP + WebSocket listen address |
-| `OMAMOX_TOKEN` | *(empty)* | Bearer token for TCP API auth (recommended for non-loopback bind) |
+| `OMAMOX_TOKEN` | *(auto-generated `0600`)* | Override TCP API token (defaults to `~/.local/share/omamox/keys/api.token`) |
+| `OMAMOX_ALLOW_HOSTS` | *(loopback, host, Tailnet)* | Extra comma-separated `Host` headers allowed on TCP requests |
 | `OMAMOX_ADDR` | *(Unix socket)* | Target a remote daemon (`http://host:8090`) |
 | `OMAMOX_DATA_DIR` | `~/.local/share/omamox` | State, images, VMs, keys, and `ssh_config` |
 | `OMAMOX_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/omamox` | Daemon and QEMU runtime sockets |

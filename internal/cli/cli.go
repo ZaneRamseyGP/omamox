@@ -32,9 +32,21 @@ import (
 // Version is overridden at build time via -ldflags "-X omamox/internal/cli.Version=...".
 var Version = "dev"
 
+type exitCodeError struct {
+	code int
+}
+
+func (e exitCodeError) Error() string {
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
 // Run executes the Omamox CLI with args (excluding argv[0]) and returns an exit code.
 func Run(args []string) int {
 	if err := run(args); err != nil {
+		var ec exitCodeError
+		if errors.As(err, &ec) {
+			return ec.code
+		}
 		fmt.Fprintf(os.Stderr, "omamox: %v\n", err)
 		return 1
 	}
@@ -108,7 +120,7 @@ func run(args []string) error {
 	case "rm", "delete":
 		return cmdRemove(newClient(), rest)
 	case "ssh":
-		return cmdSSH(newClient(), rest)
+		return cmdSSH(addrOverride, newClient(), rest)
 	case "gliff":
 		return cmdGliff(newClient(), rest)
 	case "console":
@@ -131,6 +143,8 @@ func run(args []string) error {
 		return cmdPool(newClient(), rest)
 	case "logs":
 		return cmdLogs(newClient(), rest)
+	case "token":
+		return cmdToken(cfg, rest)
 	case "doctor":
 		return cmdDoctor(cfg, addrOverride, newClient(), rest)
 	case "systemd":
@@ -147,8 +161,9 @@ Usage:
   omamox [--addr host:port] [--token secret] <command> [arguments]
 
 Daemon & Setup:
-  daemon [--listen 127.0.0.1:8090] [--token secret]
+  daemon [--listen 127.0.0.1:8090] [--token secret] [--allow-hosts h1,h2]
                                        Start the Omamox daemon & embedded Web UI (alias: serve)
+  token                                Print the TCP API token used to unlock the Web UI
   doctor [--json]                      Check KVM, QEMU, OVMF, Gliff, and host readiness
   key [--json]                         Show Omamox's managed Ed25519 SSH key & authorized keys
   keys [ls|add|rm]                     Manage authorized SSH public keys injected into new VMs
@@ -183,9 +198,10 @@ Snapshots & Images:
   image prep-script                    Print the first-boot golden image prep script
 
 Environment:
-  OMAMOX_LISTEN        Daemon HTTP address (default 127.0.0.1:8090)
-  OMAMOX_TOKEN         Optional bearer token for TCP API auth (recommended for non-loopback bind)
-  OMAMOX_ADDR          Override daemon URL for CLI requests
+  OMAMOX_LISTEN             Daemon HTTP address (default 127.0.0.1:8090)
+  OMAMOX_TOKEN              TCP API token override (auto-generated into keys/api.token if unset)
+  OMAMOX_ALLOW_HOSTS        Comma-separated extra allowed Host headers for TCP requests
+  OMAMOX_ADDR               Override daemon URL for CLI requests
   OMAMOX_DATA_DIR           Data directory (default ~/.local/share/omamox)
   OMAMOX_RUNTIME_DIR        Runtime sockets directory (default $XDG_RUNTIME_DIR/omamox)
   OMAMOX_TAILSCALE_AUTHKEY  Optional Tailscale auth key override for automatic VM Tailnet enrollment
@@ -203,9 +219,26 @@ func cmdDaemon(cfg config.Config, globalToken string, args []string) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
 	fs.StringVar(&cfg.SocketPath, "socket", cfg.SocketPath, "Unix domain socket path")
-	token := fs.String("token", defaultTok, "Optional bearer token for TCP API authentication")
+	token := fs.String("token", defaultTok, "TCP API authentication token (auto-generated into keys/api.token if unset)")
+	allowHosts := fs.String("allow-hosts", strings.TrimSpace(os.Getenv("OMAMOX_ALLOW_HOSTS")), "Comma-separated extra allowed Host headers for TCP API requests")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+
+	lockFile, err := config.AcquireDaemonLock(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+
+	tok := strings.TrimSpace(*token)
+	tokenFromFile := false
+	if tok == "" {
+		tok, err = api.EnsureAPIToken(cfg.APITokenPath())
+		if err != nil {
+			return fmt.Errorf("ensure API token: %w", err)
+		}
+		tokenFromFile = true
 	}
 
 	mgr, err := manager.New(cfg)
@@ -218,9 +251,9 @@ func cmdDaemon(cfg config.Config, globalToken string, args []string) error {
 	mgr.StartPoolManager()
 
 	srv := api.NewServer(mgr, web.Handler())
-	tok := strings.TrimSpace(*token)
-	if tok != "" {
-		srv.SetToken(tok)
+	srv.SetToken(tok)
+	if hosts := splitCSV(*allowHosts); len(hosts) > 0 {
+		srv.SetAllowedHosts(hosts)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -228,25 +261,17 @@ func cmdDaemon(cfg config.Config, globalToken string, args []string) error {
 
 	host := mgr.HostInfo()
 	key := mgr.SSHKeyInfo()
-	uiURL := "http://" + cfg.ListenAddr
-	if strings.HasPrefix(cfg.ListenAddr, "0.0.0.0:") {
-		uiURL = "http://127.0.0.1:" + strings.TrimPrefix(cfg.ListenAddr, "0.0.0.0:")
-	}
-
-	if !isLoopbackListenAddr(cfg.ListenAddr) && tok == "" {
-		fmt.Fprintf(os.Stderr, "\nWARNING: Listening on non-loopback address %s WITHOUT authentication!\n", cfg.ListenAddr)
-		fmt.Fprintf(os.Stderr, "         Anyone on the network can create host shares, open VM terminals, and control VNC.\n")
-		fmt.Fprintf(os.Stderr, "         Pass --token <secret> or set OMAMOX_TOKEN, or tunnel over SSH/Tailscale.\n\n")
-	}
+	uiURL := normalizeWebURL(cfg.ListenAddr)
 
 	fmt.Printf("Omamox daemon ready\n")
 	fmt.Printf("  Web UI:      %s\n", uiURL)
-	fmt.Printf("  API Listen:  %s", cfg.ListenAddr)
-	if tok != "" {
-		fmt.Printf(" (bearer token auth enabled)")
+	fmt.Printf("  API Listen:  %s (token auth enabled)\n", cfg.ListenAddr)
+	if tokenFromFile {
+		fmt.Printf("  API Token:   run 'omamox token' to view (%s)\n", cfg.APITokenPath())
+	} else {
+		fmt.Printf("  API Token:   configured via --token / OMAMOX_TOKEN\n")
 	}
-	fmt.Println()
-	fmt.Printf("  Unix Socket: %s\n", cfg.SocketPath)
+	fmt.Printf("  Unix Socket: %s (local CLI, no token needed)\n", cfg.SocketPath)
 	fmt.Printf("  Data Dir:    %s\n", cfg.DataDir)
 	fmt.Printf("  KVM:         %v (%d cores)\n", host.KVM, host.CPUCores)
 	if key.Fingerprint != "" {
@@ -255,6 +280,35 @@ func cmdDaemon(cfg config.Config, globalToken string, args []string) error {
 	fmt.Printf("  Press Ctrl+C to stop (running VMs continue uninterrupted).\n")
 
 	return srv.ListenAndServe(ctx)
+}
+
+func cmdToken(cfg config.Config, args []string) error {
+	fs := flag.NewFlagSet("token", flag.ContinueOnError)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	tok := strings.TrimSpace(os.Getenv("OMAMOX_TOKEN"))
+	if tok == "" {
+		raw, err := os.ReadFile(cfg.APITokenPath())
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("API token not found at %s (start the daemon first with 'omamox daemon')", cfg.APITokenPath())
+			}
+			return fmt.Errorf("read API token %s: %w", cfg.APITokenPath(), err)
+		}
+		tok = strings.TrimSpace(string(raw))
+		if tok == "" {
+			return fmt.Errorf("API token file %s is empty (restart the daemon to regenerate)", cfg.APITokenPath())
+		}
+	}
+
+	fmt.Fprintln(os.Stdout, tok)
+	if pty.IsTerminal(os.Stdout.Fd()) {
+		fmt.Fprintf(os.Stderr, "\nPaste this token into the Omamox Web UI (%s) to unlock browser access.\n", normalizeWebURL(cfg.ListenAddr))
+		fmt.Fprintf(os.Stderr, "Local CLI commands use %s and do not require a token.\n", cfg.SocketPath)
+	}
+	return nil
 }
 
 // --- Instance Commands ---
@@ -277,7 +331,6 @@ func cmdNew(client *api.Client, args []string) error {
 	autoStart := fs.Bool("auto-start", false, "Start VM automatically when daemon boots")
 	noStart := fs.Bool("no-start", false, "Create VM without starting it")
 	noUEFI := fs.Bool("no-uefi", false, "Disable OVMF UEFI firmware")
-	bootSnap := fs.String("boot-snapshot", "", "Warm snapshot name to resume immediately on start")
 	tsEnable := fs.Bool("tailscale", false, "Auto-join Tailnet on first boot (default ON when auth key is configured)")
 	noTailscale := fs.Bool("no-tailscale", false, "Disable automatic Tailnet enrollment for this VM")
 	tsKey := fs.String("tailscale-key", "", "Per-VM Tailscale auth key override (never persisted in state.json)")
@@ -344,7 +397,6 @@ func cmdNew(client *api.Client, args []string) error {
 		Username:          *username,
 		Password:          *password,
 		PasswordlessLogin: &pwless,
-		BootSnapshot:      strings.TrimSpace(*bootSnap),
 		TailscaleTags:     strings.TrimSpace(*tsTags),
 		TailscaleAuthKey:  strings.TrimSpace(*tsKey),
 		AutoStart:         *autoStart,
@@ -374,6 +426,14 @@ func cmdNew(client *api.Client, args []string) error {
 	}
 	elapsed := time.Since(startedAt)
 	if *asJSON {
+		if *wait && !*noStart {
+			if err := waitForVMSSH(client, vm, *waitTimeout, true); err != nil {
+				return err
+			}
+			if latest, err := client.GetVM(vm.Name); err == nil {
+				vm = latest
+			}
+		}
 		return printJSON(vm)
 	}
 
@@ -386,6 +446,9 @@ func cmdNew(client *api.Client, args []string) error {
 	} else {
 		fmt.Printf("Created %s (%s, %s, %d vCPU / %d MB / %d GB) in %s — state: %s\n",
 			vm.Name, vmMode(vm), vm.Preset, vm.VCPUs, vm.MemoryMB, vm.DiskGB, formatDuration(elapsed), vm.State)
+	}
+	if vm.LastError != "" {
+		fmt.Fprintf(os.Stderr, "  Warning: %s\n", vm.LastError)
 	}
 	fmt.Printf("  SSH:    omamox ssh %s  (ssh omamox-%s)\n", vm.Name, vm.Name)
 	fmt.Printf("  Gliff:  omamox gliff %s\n", vm.Name)
@@ -402,7 +465,7 @@ func cmdNew(client *api.Client, args []string) error {
 	fmt.Printf("  Web UI: %s/#vm/%s/terminal\n", client.WebURL(), url.PathEscape(vm.Name))
 
 	if *wait && !*noStart {
-		return waitForVMSSH(client, vm, *waitTimeout)
+		return waitForVMSSH(client, vm, *waitTimeout, false)
 	}
 	return nil
 }
@@ -550,7 +613,7 @@ func cmdStart(client *api.Client, args []string) error {
 	}
 	fmt.Printf("Started %s in %s (%s)\n", vm.Name, formatDuration(time.Since(startedAt)), vm.State)
 	if *wait {
-		return waitForVMSSH(client, vm, *waitTimeout)
+		return waitForVMSSH(client, vm, *waitTimeout, false)
 	}
 	return nil
 }
@@ -623,9 +686,12 @@ func cmdRemove(client *api.Client, args []string) error {
 
 // --- Access & Desktop Commands ---
 
-func cmdSSH(client *api.Client, args []string) error {
+func cmdSSH(addrOverride string, client *api.Client, args []string) error {
 	if len(args) < 1 {
 		return errors.New("usage: omamox ssh <name> [-- <command...>]")
+	}
+	if isRemoteAddr(addrOverride) {
+		return errors.New("omamox ssh requires local access to the daemon's managed SSH key and forwarded ports; for remote daemons, connect directly with 'ssh <user>@<tailnet-dns>' or use the Web UI Terminal")
 	}
 	name, extra := args[0], args[1:]
 	if len(extra) > 0 && extra[0] == "--" {
@@ -661,7 +727,14 @@ func cmdSSH(client *api.Client, args []string) error {
 
 	cmd := exec.Command(sshBin, sshArgs...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitCodeError{code: exitErr.ExitCode()}
+		}
+		return err
+	}
+	return nil
 }
 
 func cmdGliff(client *api.Client, args []string) error {
@@ -1503,6 +1576,14 @@ func cmdDoctor(cfg config.Config, addrOverride string, client *api.Client, args 
 	return nil
 }
 
+var systemdEnvKeys = []string{
+	"OMAMOX_LISTEN",
+	"OMAMOX_DATA_DIR",
+	"OMAMOX_RUNTIME_DIR",
+	"OMAMOX_TOKEN",
+	"OMAMOX_ALLOW_HOSTS",
+}
+
 func cmdSystemd(cfg config.Config, args []string) error {
 	if len(args) < 1 {
 		return errors.New("usage: omamox systemd print|install")
@@ -1514,7 +1595,7 @@ func cmdSystemd(cfg config.Config, args []string) error {
 		exe = resolved
 	}
 
-	unit := renderSystemdUnit(exe, cfg.ListenAddr)
+	unit := renderSystemdUnit(exe)
 
 	switch args[0] {
 	case "print":
@@ -1525,6 +1606,19 @@ func cmdSystemd(cfg config.Config, args []string) error {
 		if err != nil {
 			return err
 		}
+		if envContent := renderSystemdEnvFile(os.Getenv); envContent != "" {
+			envDir := filepath.Join(home, ".config", "omamox")
+			if err := os.MkdirAll(envDir, 0o700); err != nil {
+				return err
+			}
+			_ = os.Chmod(envDir, 0o700)
+			envPath := filepath.Join(envDir, "daemon.env")
+			if err := config.WriteFileAtomic(envPath, []byte(envContent), 0o600); err != nil {
+				return fmt.Errorf("write %s: %w", envPath, err)
+			}
+			fmt.Printf("Wrote %s (0600)\n", envPath)
+		}
+
 		unitDir := filepath.Join(home, ".config", "systemd", "user")
 		if err := os.MkdirAll(unitDir, 0o755); err != nil {
 			return err
@@ -1535,25 +1629,66 @@ func cmdSystemd(cfg config.Config, args []string) error {
 		}
 		fmt.Printf("Wrote %s\n", unitPath)
 
-		if sc, err := exec.LookPath("systemctl"); err == nil {
-			if out, err := exec.Command(sc, "--user", "daemon-reload").CombinedOutput(); err != nil {
-				fmt.Fprintf(os.Stderr, "Note: systemctl --user daemon-reload failed: %s\n", strings.TrimSpace(string(out)))
-				fmt.Println("Enable manually with: systemctl --user enable --now omamox.service")
-				return nil
-			}
-			if out, err := exec.Command(sc, "--user", "enable", "--now", "omamox.service").CombinedOutput(); err != nil {
-				fmt.Fprintf(os.Stderr, "Note: systemctl --user enable --now failed: %s\n", strings.TrimSpace(string(out)))
-				return nil
-			}
-			fmt.Println("Enabled and started omamox.service (systemd user unit).")
+		sc, err := exec.LookPath("systemctl")
+		if err != nil {
+			return fmt.Errorf("wrote %s, but systemctl was not found in PATH", unitPath)
 		}
+		if out, err := exec.Command(sc, "--user", "daemon-reload").CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl --user daemon-reload failed: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
+		if out, err := exec.Command(sc, "--user", "enable", "--now", "omamox.service").CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl --user enable --now omamox.service failed: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
+		fmt.Println("Enabled and started omamox.service (systemd user unit).")
+		warnIfLingerDisabled()
 		return nil
 	default:
 		return fmt.Errorf("unknown systemd subcommand %q (expected print or install)", args[0])
 	}
 }
 
-func renderSystemdUnit(exe, listenAddr string) string {
+func renderSystemdEnvFile(getenv func(string) string) string {
+	var b strings.Builder
+	for _, k := range systemdEnvKeys {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
+			fmt.Fprintf(&b, "%s=%s\n", k, systemdEnvValue(v))
+		}
+	}
+	return b.String()
+}
+
+func systemdEnvValue(v string) string {
+	if strings.ContainsAny(v, " \t\n\"'\\") {
+		return systemdQuote(v)
+	}
+	return v
+}
+
+func systemdQuote(s string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return `"` + replacer.Replace(s) + `"`
+}
+
+func warnIfLingerDisabled() {
+	lc, err := exec.LookPath("loginctl")
+	if err != nil {
+		return
+	}
+	user := strings.TrimSpace(os.Getenv("USER"))
+	if user == "" {
+		return
+	}
+	out, err := exec.Command(lc, "show-user", user, "-p", "Linger").Output()
+	if err != nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(string(out)), "Linger=no") {
+		fmt.Fprintf(os.Stderr, "\nNote: systemd user lingering is disabled for %s (VMs will stop on logout and won't auto-start on boot).\n", user)
+		fmt.Fprintf(os.Stderr, "      Enable with: sudo loginctl enable-linger %s\n", user)
+	}
+}
+
+func renderSystemdUnit(exe string) string {
 	return fmt.Sprintf(`[Unit]
 Description=Omamox QEMU Hypervisor & Web UI for Omarchy
 After=network-online.target graphical-session.target
@@ -1561,7 +1696,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%s daemon --listen %s
+EnvironmentFile=-%%h/.config/omamox/daemon.env
+ExecStart=%s daemon
 KillMode=process
 Restart=on-failure
 RestartSec=2
@@ -1569,7 +1705,7 @@ PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNAT
 
 [Install]
 WantedBy=default.target
-`, exe, listenAddr)
+`, systemdQuote(exe))
 }
 
 // --- Helpers ---
@@ -1779,7 +1915,31 @@ func formatBytes(b uint64) string {
 	}
 }
 
-func waitForVMSSH(client *api.Client, vm *model.VM, timeout time.Duration) error {
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func normalizeWebURL(listenAddr string) string {
+	listenAddr = strings.TrimSpace(listenAddr)
+	if listenAddr == "" {
+		listenAddr = config.DefaultListenAddr
+	}
+	if strings.HasPrefix(listenAddr, "0.0.0.0:") {
+		return "http://127.0.0.1:" + strings.TrimPrefix(listenAddr, "0.0.0.0:")
+	}
+	if strings.HasPrefix(listenAddr, ":") {
+		return "http://127.0.0.1" + listenAddr
+	}
+	return "http://" + listenAddr
+}
+
+func waitForVMSSH(client *api.Client, vm *model.VM, timeout time.Duration, quiet bool) error {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -1794,16 +1954,10 @@ func waitForVMSSH(client *api.Client, vm *model.VM, timeout time.Duration) error
 		if cur.State != model.StateRunning && cur.State != model.StateStarting {
 			return fmt.Errorf("instance %q entered state %s while waiting for SSH", cur.Name, cur.State)
 		}
-		var addr string
-		if cur.NetworkMode == "bridge" {
-			if len(cur.GuestIPs) > 0 {
-				addr = net.JoinHostPort(cur.GuestIPs[0], "22")
+		if st, err := client.SSHReady(cur.Name); err == nil && st.Ready {
+			if !quiet {
+				fmt.Printf("SSH ready in %s — run: omamox ssh %s\n", formatDuration(time.Since(start)), cur.Name)
 			}
-		} else if cur.SSHPort > 0 {
-			addr = fmt.Sprintf("127.0.0.1:%d", cur.SSHPort)
-		}
-		if addr != "" && api.ProbeSSHReady(addr, 350*time.Millisecond) {
-			fmt.Printf("SSH ready in %s — run: omamox ssh %s\n", formatDuration(time.Since(start)), cur.Name)
 			return nil
 		}
 		if time.Now().After(deadline) {

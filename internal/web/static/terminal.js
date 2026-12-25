@@ -82,6 +82,23 @@
     x: '│', y: '≤', z: '≥', '{': 'π', '|': '≠', '}': '£', '~': '·'
   };
 
+  function isZeroWidthCodePoint(cp) {
+    return (
+      cp === 0x200b || // ZERO WIDTH SPACE
+      cp === 0x200c || // ZERO WIDTH NON-JOINER
+      cp === 0x200d || // ZERO WIDTH JOINER
+      cp === 0x2060 || // WORD JOINER
+      cp === 0xfeff || // ZERO WIDTH NO-BREAK SPACE
+      (cp >= 0x0300 && cp <= 0x036f) || // Combining Diacritical Marks
+      (cp >= 0x1ab0 && cp <= 0x1aff) || // Combining Diacritical Marks Extended
+      (cp >= 0x1dc0 && cp <= 0x1dff) || // Combining Diacritical Marks Supplement
+      (cp >= 0x20d0 && cp <= 0x20ff) || // Combining Diacritical Marks for Symbols
+      (cp >= 0xfe00 && cp <= 0xfe0f) || // Variation Selectors
+      (cp >= 0xfe20 && cp <= 0xfe2f) || // Combining Half Marks
+      (cp >= 0xe0100 && cp <= 0xe01ef)  // Variation Selectors Supplement
+    );
+  }
+
   function isWideCodePoint(cp) {
     if (cp < 0x1100) return false;
     return (
@@ -98,6 +115,11 @@
       (cp >= 0x1f300 && cp <= 0x1faff) ||
       (cp >= 0x20000 && cp <= 0x2fffd)
     );
+  }
+
+  function charWidth(cp) {
+    if (isZeroWidthCodePoint(cp)) return 0;
+    return isWideCodePoint(cp) ? 2 : 1;
   }
 
   function makeRow(cols) {
@@ -149,6 +171,7 @@
       this.onCopy = opts.onCopy || (() => {});
       this.onBell = opts.onBell || (() => {});
       this.onModifierChange = opts.onModifierChange || (() => {});
+      this.allowOsc52 = !!opts.allowOsc52;
 
       this.cols = opts.cols || 100;
       this.rows = opts.rows || 30;
@@ -294,6 +317,8 @@
       this.g1Charset = 'B';
       this.activeCharset = 0;
       this.lastPrintedChar = ' ';
+      this.decoder = new TextDecoder('utf-8');
+      this._mousePressedBtn = -1;
 
       this.pState = STATE_GROUND;
       this.escInter = '';
@@ -698,6 +723,14 @@
       }
     }
 
+    setAllowOsc52(allow) {
+      this.allowOsc52 = !!allow;
+    }
+
+    _charWidth(codePoint) {
+      return charWidth(codePoint);
+    }
+
     _putChar(ch, codePoint) {
       const b = this.buf;
       const cs = this.activeCharset === 0 ? this.g0Charset : this.g1Charset;
@@ -705,8 +738,33 @@
         ch = DEC_GRAPHICS[ch];
       }
 
-      const wide = isWideCodePoint(codePoint);
-      const width = wide ? 2 : 1;
+      const width = this._charWidth(codePoint);
+      if (width === 0) {
+        let targetRow = null;
+        let targetCol = -1;
+        if (b.wrapPending) {
+          targetRow = b.lines[b.cy];
+          targetCol = b.cx;
+        } else if (b.cx > 0) {
+          targetRow = b.lines[b.cy];
+          targetCol = b.cx - 1;
+        } else if (b.cy > 0 && b.lines[b.cy - 1].wrapped) {
+          targetRow = b.lines[b.cy - 1];
+          targetCol = this.cols - 1;
+        }
+        if (targetRow && targetCol >= 0) {
+          if ((targetRow.flags[targetCol] & FLAG_WIDE_CONT) && targetCol > 0) {
+            targetCol--;
+          }
+          const existing = targetRow.chars[targetCol];
+          if (existing && existing.length < 16) {
+            targetRow.chars[targetCol] = existing + ch;
+          }
+        }
+        return;
+      }
+
+      const wide = width === 2;
 
       if (b.wrapPending || (wide && b.cx === this.cols - 1)) {
         if (this.autoWrap) {
@@ -930,18 +988,20 @@
           b.wrapPending = false;
           b.cy = Math.max(0, Math.min(this.rows - 1, Math.max(1, p1) - 1));
           break;
-        case 'I': // CHT
+        case 'I': { // CHT
           b.wrapPending = false;
-          for (let i = 0; i < Math.max(1, p1); i++) {
-            b.cx = Math.min(this.cols - 1, (Math.floor(b.cx / 8) + 1) * 8);
+          const steps = Math.min(this.cols, Math.max(1, p1));
+          b.cx = Math.min(this.cols - 1, (Math.floor(b.cx / 8) + steps) * 8);
+          break;
+        }
+        case 'Z': { // CBT
+          b.wrapPending = false;
+          if (b.cx > 0) {
+            const steps = Math.min(this.cols, Math.max(1, p1));
+            b.cx = Math.max(0, (Math.floor((b.cx - 1) / 8) - (steps - 1)) * 8);
           }
           break;
-        case 'Z': // CBT
-          b.wrapPending = false;
-          for (let i = 0; i < Math.max(1, p1); i++) {
-            b.cx = Math.max(0, Math.floor((b.cx - 1) / 8) * 8);
-          }
-          break;
+        }
         case 'J': // ED
           this._eraseDisplay(p1);
           break;
@@ -1212,6 +1272,7 @@
       if (code === '0' || code === '2') {
         this.onTitle(val);
       } else if (code === '52') {
+        if (!this.allowOsc52) return;
         const parts = val.split(';');
         if (parts.length >= 2 && parts[1] && parts[1] !== '?') {
           try {
@@ -1463,7 +1524,8 @@
       const normalized = text.replace(/\r?\n/g, '\r');
       this.scrollToBottom();
       if (this.bracketedPaste) {
-        this.onData('\x1b[200~' + normalized + '\x1b[201~');
+        const safe = normalized.replace(/(?:\x1b\[|\x9b)20[01]~/g, '');
+        this.onData('\x1b[200~' + safe + '\x1b[201~');
       } else {
         this.onData(normalized);
       }

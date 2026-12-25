@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,11 +23,66 @@ import (
 	"time"
 
 	"omamox/internal/config"
+	"omamox/internal/manager"
 	"omamox/internal/model"
 	"omamox/internal/pty"
 	"omamox/internal/qemu"
 	"omamox/internal/ws"
 )
+
+const (
+	sessionCookieName   = "omamox_session"
+	sessionCookieMaxAge = 2592000 // 30 days
+	maxPendingTermInput = 4096
+)
+
+type unixConnCtxKey struct{}
+
+// AuthStatus reports whether the current transport requires token auth and whether
+// the caller is currently authenticated.
+type AuthStatus struct {
+	AuthRequired  bool `json:"auth_required"`
+	Authenticated bool `json:"authenticated"`
+}
+
+// SSHReadyStatus reports whether a VM's SSH daemon is accepting connections from the host.
+type SSHReadyStatus struct {
+	Ready bool   `json:"ready"`
+	Host  string `json:"host"`
+	Port  int    `json:"port"`
+}
+
+// EnsureAPIToken loads an existing API token from path (enforcing 0600 permissions)
+// or generates a new 32-byte random hex token atomically on first startup.
+func EnsureAPIToken(path string) (string, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		if tok := strings.TrimSpace(string(raw)); tok != "" {
+			_ = os.Chmod(path, 0o600)
+			return tok, nil
+		}
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create api token dir: %w", err)
+	}
+	_ = os.Chmod(dir, 0o700)
+	tok, err := generateRandomToken()
+	if err != nil {
+		return "", err
+	}
+	if err := config.WriteFileAtomic(path, []byte(tok+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("write api token: %w", err)
+	}
+	return tok, nil
+}
+
+func generateRandomToken() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate api token: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
 
 // Backend is the manager contract consumed by the HTTP/WebSocket API server.
 // *manager.Manager implements this interface directly.
@@ -73,40 +130,210 @@ type Backend interface {
 
 // Server serves the Omamox REST API, WebSockets, and embedded Web UI over TCP and Unix sockets.
 type Server struct {
-	mgr   Backend
-	ui    http.Handler
-	mux   *http.ServeMux
-	token string
+	mgr           Backend
+	ui            http.Handler
+	mux           *http.ServeMux
+	token         string
+	tokenExplicit bool
 
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	hostsMu       sync.RWMutex
+	allowedHosts  map[string]struct{}
+	hostname      string
+	shortHostname string
+	allowLocalIPs bool
+
+	stopCh         chan struct{}
+	stopOnce       sync.Once
+	sshWaitTimeout time.Duration
 }
 
 // NewServer constructs an HTTP/WebSocket server backed by mgr and serving ui at /.
+// TCP authentication is always enabled (defaulting to a random in-memory token until
+// SetToken or ListenAndServe configures a persistent token).
 func NewServer(mgr Backend, ui http.Handler) *Server {
-	s := &Server{
-		mgr:    mgr,
-		ui:     ui,
-		mux:    http.NewServeMux(),
-		stopCh: make(chan struct{}),
+	tok, err := generateRandomToken()
+	if err != nil {
+		panic(err)
 	}
+	s := &Server{
+		mgr:            mgr,
+		ui:             ui,
+		mux:            http.NewServeMux(),
+		token:          tok,
+		allowedHosts:   map[string]struct{}{},
+		stopCh:         make(chan struct{}),
+		sshWaitTimeout: defaultSSHWaitTimeout,
+	}
+	s.initAllowedHosts()
 	s.registerRoutes()
 	return s
 }
 
-// SetToken configures an optional bearer token enforced on TCP /api/* requests.
-// Local Unix socket clients bypass token auth.
-func (s *Server) SetToken(token string) {
-	s.token = strings.TrimSpace(token)
+func (s *Server) initAllowedHosts() {
+	s.allowedHosts["localhost"] = struct{}{}
+	s.allowedHosts["127.0.0.1"] = struct{}{}
+	s.allowedHosts["::1"] = struct{}{}
+
+	if hn, err := os.Hostname(); err == nil {
+		hn = normalizeHostToken(hn)
+		if hn != "" {
+			s.hostname = hn
+			s.allowedHosts[hn] = struct{}{}
+			if short, _, ok := strings.Cut(hn, "."); ok && short != "" {
+				s.shortHostname = short
+				s.allowedHosts[short] = struct{}{}
+			} else {
+				s.shortHostname = hn
+			}
+		}
+	}
+
+	if listenAddr := strings.TrimSpace(s.mgr.Config().ListenAddr); listenAddr != "" {
+		host := normalizeHostHeader(listenAddr)
+		switch host {
+		case "", "0.0.0.0", "::", "*":
+			s.allowLocalIPs = true
+		default:
+			s.allowedHosts[host] = struct{}{}
+		}
+	}
 }
 
-// Handler returns the TCP HTTP handler with CSRF protection and optional bearer token auth.
+// SetToken configures the bearer/cookie token enforced on TCP /api/* requests.
+// Empty values are ignored so TCP authentication cannot be accidentally disabled.
+// Local Unix socket clients bypass token auth.
+func (s *Server) SetToken(token string) {
+	if tok := strings.TrimSpace(token); tok != "" {
+		s.token = tok
+		s.tokenExplicit = true
+	}
+}
+
+// Token returns the active TCP API authentication token.
+func (s *Server) Token() string {
+	return s.token
+}
+
+// SetAllowedHosts adds extra hostnames or IPs permitted in the HTTP Host header on TCP requests.
+func (s *Server) SetAllowedHosts(hosts []string) {
+	s.hostsMu.Lock()
+	defer s.hostsMu.Unlock()
+	for _, raw := range hosts {
+		if h := normalizeHostHeader(raw); h != "" {
+			s.allowedHosts[h] = struct{}{}
+		}
+	}
+}
+
+// Handler returns the TCP HTTP handler with DNS-rebinding Host allowlist, token/cookie auth, and CSRF protection.
 func (s *Server) Handler() http.Handler {
-	return s.tokenMiddleware(s.csrfMiddleware(s.mux))
+	return s.hostAllowlistMiddleware(s.tokenMiddleware(s.csrfMiddleware(s.mux)))
 }
 
 func (s *Server) unixHandler() http.Handler {
-	return s.csrfMiddleware(s.mux)
+	return s.unixContextMiddleware(s.csrfMiddleware(s.mux))
+}
+
+func (s *Server) unixContextMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), unixConnCtxKey{}, true)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func isUnixRequest(r *http.Request) bool {
+	v, _ := r.Context().Value(unixConnCtxKey{}).(bool)
+	return v
+}
+
+func (s *Server) hostAllowlistMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAllowedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "forbidden: host header not allowed")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isAllowedHost(rawHost string) bool {
+	host := normalizeHostHeader(rawHost)
+	if host == "" {
+		return false
+	}
+
+	s.hostsMu.RLock()
+	_, ok := s.allowedHosts[host]
+	allowLocal := s.allowLocalIPs
+	shortHN := s.shortHostname
+	fullHN := s.hostname
+	s.hostsMu.RUnlock()
+	if ok {
+		return true
+	}
+
+	if allowLocal {
+		if ip := net.ParseIP(host); ip != nil && isLocalInterfaceIP(ip) {
+			return true
+		}
+	}
+
+	// Dynamic Tailscale IP and MagicDNS check (cached 60s in qemu.DetectHostTailscale).
+	ts := s.mgr.TailscaleStatus()
+	if tsIP := normalizeHostToken(ts.HostTailscaleIP); tsIP != "" && host == tsIP {
+		return true
+	}
+	if tailnet := normalizeHostToken(ts.HostTailnet); tailnet != "" {
+		if shortHN != "" && host == shortHN+"."+tailnet {
+			return true
+		}
+		if fullHN != "" && host == fullHN+"."+tailnet {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeHostHeader(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		return normalizeHostToken(h)
+	}
+	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		return normalizeHostToken(raw[1 : len(raw)-1])
+	}
+	// Bare IPv6 address without port is valid; any other colon without brackets is malformed.
+	if strings.Contains(raw, ":") && net.ParseIP(raw) == nil {
+		return ""
+	}
+	return normalizeHostToken(raw)
+}
+
+func normalizeHostToken(h string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+}
+
+func isLocalInterfaceIP(ip net.IP) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ifaceIP net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ifaceIP = v.IP
+		case *net.IPAddr:
+			ifaceIP = v.IP
+		}
+		if ifaceIP != nil && ifaceIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
@@ -132,18 +359,47 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func isAuthRoute(path string) bool {
+	return path == "/api/v1/auth/status" || path == "/api/v1/auth/login" || path == "/api/v1/auth/logout"
+}
+
+func (s *Server) isAuthenticated(r *http.Request) bool {
+	if s.token == "" {
+		return false
+	}
+	tokenBytes := []byte(s.token)
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(auth[7:])), tokenBytes) == 1 {
+			return true
+		}
+	}
+	if qtok := strings.TrimSpace(r.URL.Query().Get("token")); qtok != "" {
+		if subtle.ConstantTimeCompare([]byte(qtok), tokenBytes) == 1 {
+			return true
+		}
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(c.Value)), tokenBytes) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+	return strings.EqualFold(proto, "https")
+}
+
 func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.token != "" && strings.HasPrefix(r.URL.Path, "/api/") {
-			var provided string
-			if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-				provided = strings.TrimSpace(auth[7:])
-			} else if qtok := strings.TrimSpace(r.URL.Query().Get("token")); qtok != "" {
-				provided = qtok
-			}
-			if subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) != 1 {
+		if strings.HasPrefix(r.URL.Path, "/api/") && !isAuthRoute(r.URL.Path) {
+			if !s.isAuthenticated(r) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="omamox"`)
-				writeError(w, http.StatusUnauthorized, "unauthorized: valid bearer token required")
+				writeError(w, http.StatusUnauthorized, "unauthorized: valid API token required")
 				return
 			}
 		}
@@ -156,6 +412,11 @@ func isMutatingMethod(method string) bool {
 }
 
 func (s *Server) registerRoutes() {
+	// Authentication (exempt from tokenMiddleware; protected by Host allowlist + CSRF)
+	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+
 	// Host & diagnostics
 	s.mux.HandleFunc("GET /api/v1/host", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.mgr.HostInfo()) })
 	s.mux.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.Doctor())) })
@@ -222,13 +483,14 @@ func (s *Server) registerRoutes() {
 		return s.mgr.SealVM(r.PathValue("name"), req)
 	}))
 
-	// Gliff & logs
+	// Gliff, logs & SSH readiness
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/gliff", func(w http.ResponseWriter, r *http.Request) {
 		info, err := s.mgr.GliffInfo(r.PathValue("name"))
 		writeResult(w, http.StatusOK, info, err)
 	})
 	s.mux.HandleFunc("POST /api/v1/vms/{name}/gliff", s.handleLaunchGliff)
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/logs", s.handleVMLogs)
+	s.mux.HandleFunc("GET /api/v1/vms/{name}/ssh-ready", s.handleVMSSHReady)
 
 	// Snapshots
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/snapshots", func(w http.ResponseWriter, r *http.Request) {
@@ -281,6 +543,13 @@ func (s *Server) registerRoutes() {
 // blocking until ctx is canceled or a listener fails.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	cfg := s.mgr.Config()
+	if !s.tokenExplicit && cfg.DataDir != "" {
+		tok, err := EnsureAPIToken(cfg.APITokenPath())
+		if err != nil {
+			return fmt.Errorf("ensure API token: %w", err)
+		}
+		s.SetToken(tok)
+	}
 
 	tcpLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -348,7 +617,75 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 }
 
-// --- Custom REST Handlers ---
+// --- Auth & Custom REST Handlers ---
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if isUnixRequest(r) {
+		writeJSON(w, http.StatusOK, AuthStatus{AuthRequired: false, Authenticated: true})
+		return
+	}
+	writeJSON(w, http.StatusOK, AuthStatus{AuthRequired: true, Authenticated: s.isAuthenticated(r)})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !isUnixRequest(r) {
+		if s.token == "" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(s.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "invalid API token")
+			return
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    s.token,
+		Path:     "/",
+		MaxAge:   sessionCookieMaxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   isHTTPSRequest(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": true})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   isHTTPSRequest(r),
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+}
+
+func (s *Server) handleVMSSHReady(w http.ResponseWriter, r *http.Request) {
+	vm, err := s.mgr.GetVM(r.PathValue("name"))
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	st := SSHReadyStatus{}
+	if vm.State == model.StateRunning || vm.State == model.StateStarting {
+		host, port := vmSSHHostPort(vm)
+		st.Host = host
+		st.Port = port
+		if host != "" && port > 0 {
+			st.Ready = ProbeSSHReady(net.JoinHostPort(host, strconv.Itoa(port)), 350*time.Millisecond)
+		}
+	}
+	writeJSON(w, http.StatusOK, st)
+}
 
 func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
@@ -542,21 +879,34 @@ func (s *Server) bridgeSSHTerminal(conn *ws.Conn, vm *model.VM, cols, rows uint1
 	// Pump inbound WebSocket frames into a channel so we can cancel the boot-wait
 	// immediately on disconnect and capture live terminal resizes before SSH spawns.
 	wsCh := make(chan wsFrame, 16)
+	readerDone := make(chan struct{})
+	readerExited := make(chan struct{})
 	go func() {
+		defer close(readerExited)
 		defer close(wsCh)
 		for {
 			op, data, rerr := conn.ReadMessage()
-			wsCh <- wsFrame{op: op, data: data, err: rerr}
+			select {
+			case wsCh <- wsFrame{op: op, data: data, err: rerr}:
+			case <-readerDone:
+				return
+			}
 			if rerr != nil {
 				return
 			}
 		}
 	}()
+	defer func() {
+		close(readerDone)
+		_ = conn.Close()
+		<-readerExited
+	}()
 
 	// Zero-friction auto-connect: wait up to 20s for bridge IP + SSH port to accept
 	// before spawning ssh, showing an inline spinner only when the port isn't immediately ready.
 	var ready bool
-	ready, cols, rows = s.waitForSSHReady(conn, vm, cols, rows, wsCh)
+	var pendingInput []byte
+	ready, cols, rows, pendingInput = s.waitForSSHReady(conn, vm, cols, rows, wsCh)
 	if !ready {
 		return
 	}
@@ -588,6 +938,10 @@ func (s *Server) bridgeSSHTerminal(conn *ws.Conn, vm *model.VM, cols, rows uint1
 	if err != nil {
 		_ = conn.WriteBinary([]byte(fmt.Sprintf("\r\n\x1b[1;31m✖ Failed to allocate PTY for SSH: %v\x1b[0m\r\n", err)))
 		return
+	}
+	_ = conn.WriteJSON(map[string]string{"type": "ready"})
+	if len(pendingInput) > 0 {
+		_, _ = master.Write(pendingInput)
 	}
 
 	var closeOnce sync.Once
@@ -681,28 +1035,34 @@ func (s *Server) bridgeSSHTerminal(conn *ws.Conn, vm *model.VM, cols, rows uint1
 	}
 }
 
-var sshWaitTimeout = 20 * time.Second
+const defaultSSHWaitTimeout = 20 * time.Second
 
 func (s *Server) waitForSSHReady(
 	conn *ws.Conn,
 	vm *model.VM,
 	cols, rows uint16,
 	wsCh <-chan wsFrame,
-) (bool, uint16, uint16) {
+) (bool, uint16, uint16, []byte) {
 	// Fast path: if SSH is already answering, connect immediately with zero spinner output.
 	if addr := vmSSHAddr(vm); addr != "" && ProbeSSHReady(addr, 350*time.Millisecond) {
-		return true, cols, rows
+		return true, cols, rows, nil
+	}
+
+	waitTimeout := s.sshWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultSSHWaitTimeout
 	}
 
 	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 	start := time.Now()
-	deadline := start.Add(sshWaitTimeout)
+	deadline := start.Add(waitTimeout)
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 
 	frameIdx := 0
 	showedSpinner := false
 	cur := vm
+	var pending []byte
 
 	for {
 		if latest, err := s.mgr.GetVM(cur.Name); err == nil {
@@ -713,7 +1073,7 @@ func (s *Server) waitForSSHReady(
 				_ = conn.WriteBinary([]byte("\r\x1b[2K"))
 			}
 			_ = conn.WriteBinary([]byte(fmt.Sprintf("\r\n\x1b[1;33m● Instance %q is %s.\x1b[0m\r\n", cur.Name, cur.State)))
-			return false, cols, rows
+			return false, cols, rows, nil
 		}
 
 		addr := vmSSHAddr(cur)
@@ -721,7 +1081,7 @@ func (s *Server) waitForSSHReady(
 			if showedSpinner {
 				_ = conn.WriteBinary([]byte("\r\x1b[2K"))
 			}
-			return true, cols, rows
+			return true, cols, rows, pending
 		}
 
 		if time.Now().After(deadline) {
@@ -731,7 +1091,7 @@ func (s *Server) waitForSSHReady(
 			hint := fmt.Sprintf(
 				"\r\n\x1b[1;33m● %s SSH did not respond within %s.\x1b[0m\r\n"+
 					"\x1b[36m  Tip:\x1b[0m Switch to \x1b[1mSerial Console\x1b[0m to inspect boot progress, or click \x1b[1mReconnect\x1b[0m.\r\n",
-				cur.Name, sshWaitTimeout.Round(time.Second),
+				cur.Name, waitTimeout.Round(time.Second),
 			)
 			if cur.NetworkMode == "bridge" && len(cur.GuestIPs) == 0 {
 				hint = fmt.Sprintf(
@@ -741,7 +1101,7 @@ func (s *Server) waitForSSHReady(
 				)
 			}
 			_ = conn.WriteBinary([]byte(hint))
-			return false, cols, rows
+			return false, cols, rows, nil
 		}
 
 		elapsed := time.Since(start).Seconds()
@@ -751,45 +1111,64 @@ func (s *Server) waitForSSHReady(
 		}
 		status := fmt.Sprintf("\r\x1b[2K\x1b[36m%s Waiting for %s %s (%.1fs)...\x1b[0m", frames[frameIdx%len(frames)], cur.Name, label, elapsed)
 		if err := conn.WriteBinary([]byte(status)); err != nil {
-			return false, cols, rows
+			return false, cols, rows, nil
 		}
 		showedSpinner = true
 		frameIdx++
 
 		select {
 		case <-s.stopCh:
-			return false, cols, rows
+			return false, cols, rows, nil
 		case msg, ok := <-wsCh:
 			if !ok || msg.err != nil {
-				return false, cols, rows
+				return false, cols, rows, nil
 			}
 			if msg.op == ws.OpText && len(msg.data) > 0 && msg.data[0] == '{' {
 				var ctrl terminalControlMsg
-				if json.Unmarshal(msg.data, &ctrl) == nil && ctrl.Type == "resize" && ctrl.Cols > 0 && ctrl.Rows > 0 {
-					cols = uint16(min(max(ctrl.Cols, 20), 500))
-					rows = uint16(min(max(ctrl.Rows, 5), 200))
+				if json.Unmarshal(msg.data, &ctrl) == nil {
+					if ctrl.Type == "resize" && ctrl.Cols > 0 && ctrl.Rows > 0 {
+						cols = uint16(min(max(ctrl.Cols, 20), 500))
+						rows = uint16(min(max(ctrl.Rows, 5), 200))
+						continue
+					}
+					if ctrl.Type == "ping" {
+						_ = conn.WriteJSON(map[string]string{"type": "pong"})
+						continue
+					}
 				}
+			}
+			if len(msg.data) > 0 && len(pending) < maxPendingTermInput {
+				remain := maxPendingTermInput - len(pending)
+				pending = append(pending, msg.data[:min(len(msg.data), remain)]...)
 			}
 		case <-ticker.C:
 		}
 	}
 }
 
-// vmSSHAddr returns the TCP host:port of a VM's SSH endpoint, or "" if not yet known.
-func vmSSHAddr(vm *model.VM) string {
+func vmSSHHostPort(vm *model.VM) (string, int) {
 	if vm == nil {
-		return ""
+		return "", 0
 	}
 	if vm.NetworkMode == "bridge" {
 		if len(vm.GuestIPs) == 0 {
-			return ""
+			return "", 0
 		}
-		return net.JoinHostPort(vm.GuestIPs[0], "22")
+		return vm.GuestIPs[0], 22
 	}
 	if vm.SSHPort > 0 {
-		return fmt.Sprintf("127.0.0.1:%d", vm.SSHPort)
+		return "127.0.0.1", vm.SSHPort
 	}
-	return ""
+	return "", 0
+}
+
+// vmSSHAddr returns the TCP host:port of a VM's SSH endpoint, or "" if not yet known.
+func vmSSHAddr(vm *model.VM) string {
+	host, port := vmSSHHostPort(vm)
+	if host == "" || port <= 0 {
+		return ""
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // ProbeSSHReady dials addr over TCP and verifies an OpenSSH banner ("SSH-") is emitted,
@@ -938,28 +1317,16 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 func writeBackendError(w http.ResponseWriter, err error) {
-	msg := err.Error()
-	low := strings.ToLower(msg)
 	status := http.StatusInternalServerError
 	switch {
-	case strings.Contains(low, "not found"):
+	case errors.Is(err, manager.ErrNotFound):
 		status = http.StatusNotFound
-	case strings.Contains(low, "already exists"),
-		strings.Contains(low, "conflict"),
-		strings.Contains(low, "must be stopped"),
-		strings.Contains(low, "already running"),
-		strings.Contains(low, "not running"),
-		strings.Contains(low, "not paused"),
-		strings.Contains(low, "in use"):
+	case errors.Is(err, manager.ErrExists), errors.Is(err, manager.ErrConflict):
 		status = http.StatusConflict
-	case strings.Contains(low, "invalid"),
-		strings.Contains(low, "required"),
-		strings.Contains(low, "empty"),
-		strings.Contains(low, "unknown preset"),
-		strings.Contains(low, "unknown mode"):
+	case errors.Is(err, manager.ErrInvalid):
 		status = http.StatusBadRequest
 	}
-	writeError(w, status, msg)
+	writeError(w, status, err.Error())
 }
 
 func queryBool(r *http.Request, key string) bool {

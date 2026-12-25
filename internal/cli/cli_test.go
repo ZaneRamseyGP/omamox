@@ -3,8 +3,11 @@ package cli
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"flag"
 	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -120,6 +123,7 @@ func TestTailscaleCLICommandsAndNewFlags(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	client := api.NewClient(cfg, ts.URL)
+	client.SetToken(srv.Token())
 
 	// 1. tailscale set-key
 	if err := cmdTailscale(client, []string{"set-key", "tskey-auth-k999999CNTRL-abcd4321", "--tags", "tag:omarchy", "--no-ssh"}); err != nil {
@@ -214,6 +218,7 @@ func TestPoolCLICommands(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	client := api.NewClient(cfg, ts.URL)
+	client.SetToken(srv.Token())
 
 	// 1. Default status
 	if err := cmdPool(client, nil); err != nil {
@@ -269,14 +274,42 @@ func captureStdout(t *testing.T, fn func() error) (string, error) {
 }
 
 func TestSystemdUnitKillModeProcess(t *testing.T) {
-	unit := renderSystemdUnit("/usr/bin/omamox", "127.0.0.1:8090")
+	unit := renderSystemdUnit("/usr/bin/omamox")
 	for _, want := range []string{
 		"[Service]",
-		"ExecStart=/usr/bin/omamox daemon --listen 127.0.0.1:8090",
+		`EnvironmentFile=-%h/.config/omamox/daemon.env`,
+		`ExecStart="/usr/bin/omamox" daemon`,
 		"KillMode=process",
 	} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+
+	spaced := renderSystemdUnit(`/opt/my apps/omamox`)
+	if !strings.Contains(spaced, `ExecStart="/opt/my apps/omamox" daemon`) {
+		t.Fatalf("expected quoted ExecStart for path with spaces:\n%s", spaced)
+	}
+
+	env := renderSystemdEnvFile(func(k string) string {
+		switch k {
+		case "OMAMOX_LISTEN":
+			return "0.0.0.0:8090"
+		case "OMAMOX_TOKEN":
+			return "secret token"
+		case "OMAMOX_ALLOW_HOSTS":
+			return "omamox.lan"
+		default:
+			return ""
+		}
+	})
+	for _, want := range []string{
+		"OMAMOX_LISTEN=0.0.0.0:8090\n",
+		`OMAMOX_TOKEN="secret token"` + "\n",
+		"OMAMOX_ALLOW_HOSTS=omamox.lan\n",
+	} {
+		if !strings.Contains(env, want) {
+			t.Fatalf("daemon.env missing %q:\n%s", want, env)
 		}
 	}
 
@@ -287,8 +320,112 @@ func TestSystemdUnitKillModeProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cmdSystemd print: %v", err)
 	}
-	if !strings.Contains(printed, "KillMode=process") {
-		t.Fatalf("cmdSystemd print missing KillMode=process:\n%s", printed)
+	if !strings.Contains(printed, "KillMode=process") || !strings.Contains(printed, "EnvironmentFile=-%h/.config/omamox/daemon.env") {
+		t.Fatalf("cmdSystemd print missing expected directives:\n%s", printed)
+	}
+}
+
+func TestTokenCommand(t *testing.T) {
+	t.Setenv("OMAMOX_TOKEN", "")
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:    filepath.Join(tmp, "data"),
+		RuntimeDir: filepath.Join(tmp, "run"),
+		ListenAddr: "127.0.0.1:8090",
+		SocketPath: filepath.Join(tmp, "run", "omamoxd.sock"),
+	}
+
+	// Missing token returns error
+	if _, err := captureStdout(t, func() error { return cmdToken(cfg, nil) }); err == nil {
+		t.Fatal("expected error when api.token does not exist")
+	}
+
+	// Persisted token is printed cleanly
+	tok, err := api.EnsureAPIToken(cfg.APITokenPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error { return cmdToken(cfg, nil) })
+	if err != nil || strings.TrimSpace(out) != tok {
+		t.Fatalf("cmdToken from file: out=%q want=%q err=%v", out, tok, err)
+	}
+
+	// OMAMOX_TOKEN override wins
+	t.Setenv("OMAMOX_TOKEN", "env-override-token")
+	out, err = captureStdout(t, func() error { return cmdToken(cfg, nil) })
+	if err != nil || strings.TrimSpace(out) != "env-override-token" {
+		t.Fatalf("cmdToken from env: out=%q err=%v", out, err)
+	}
+}
+
+func TestSSHRejectsRemoteAddr(t *testing.T) {
+	cfg := config.Config{ListenAddr: "127.0.0.1:8090"}
+	client := api.NewClient(cfg, "http://remote.example:8090")
+	err := cmdSSH("http://remote.example:8090", client, []string{"dev1"})
+	if err == nil || !strings.Contains(err.Error(), "Web UI Terminal") {
+		t.Fatalf("expected remote addr rejection with hint, got: %v", err)
+	}
+}
+
+func TestNewJSONWaitWaitsBeforePrinting(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	readyCalls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(model.VM{
+				Name:    "waitbox",
+				Mode:    model.ModeTiny,
+				Preset:  "small",
+				State:   model.StateRunning,
+				SSHPort: ln.Addr().(*net.TCPAddr).Port,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/waitbox":
+			_ = json.NewEncoder(w).Encode(model.VM{
+				Name:     "waitbox",
+				Mode:     model.ModeTiny,
+				Preset:   "small",
+				State:    model.StateRunning,
+				GuestIPs: []string{"10.0.2.15"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/waitbox/ssh-ready":
+			readyCalls++
+			_ = json.NewEncoder(w).Encode(api.SSHReadyStatus{
+				Ready: readyCalls >= 2,
+				Host:  "127.0.0.1",
+				Port:  ln.Addr().(*net.TCPAddr).Port,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := config.Config{ListenAddr: ts.URL}
+	client := api.NewClient(cfg, ts.URL)
+
+	out, err := captureStdout(t, func() error {
+		return cmdNew(client, []string{"waitbox", "--json", "--wait", "--wait-timeout", "5s"})
+	})
+	if err != nil {
+		t.Fatalf("cmdNew --json --wait: %v", err)
+	}
+	if readyCalls < 2 {
+		t.Fatalf("expected cmdNew --json --wait to poll ssh-ready before returning, got %d calls", readyCalls)
+	}
+	var got model.VM
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("expected valid JSON stdout, got %q (err=%v)", out, err)
+	}
+	if got.Name != "waitbox" || len(got.GuestIPs) != 1 || got.GuestIPs[0] != "10.0.2.15" {
+		t.Fatalf("expected post-wait refreshed VM JSON, got %+v", got)
 	}
 }
 
@@ -328,6 +465,7 @@ func TestKeysCLICommands(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	client := api.NewClient(cfg, ts.URL)
+	client.SetToken(srv.Token())
 
 	pub1, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

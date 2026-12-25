@@ -1,6 +1,7 @@
 package qemu
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,16 +21,20 @@ import (
 
 const ioctlFICLONE = 0x40049409
 
+// ErrQMPTimeout is returned by LaunchWithBoot when QEMU started and is still
+// alive, but its QMP monitor socket did not become ready within the startup window.
+var ErrQMPTimeout = errors.New("qemu started but QMP socket did not become ready in time")
+
 var ovmfCacheMu sync.Mutex
 
-// BootOptions configures optional fast-boot and installer overrides when building QEMU args or launching a VM.
+// BootOptions configures optional direct-kernel fast-boot and installer overrides
+// when building QEMU args or launching a VM.
 type BootOptions struct {
-	ISOPath      string
-	KernelPath   string
-	InitrdPath   string
-	KernelArgs   string
-	BootSnapshot string
-	CacheDir     string
+	ISOPath    string
+	KernelPath string
+	InitrdPath string
+	KernelArgs string
+	CacheDir   string
 }
 
 // VMPaths groups all filesystem and socket paths for a single VM instance.
@@ -38,6 +43,7 @@ type VMPaths struct {
 	RunDir        string
 	Disk          string
 	SeedISO       string
+	BootstrapFile string
 	OVMFVars      string
 	OVMFVarsQCOW2 string
 	QMPSock       string
@@ -55,6 +61,7 @@ func ResolveVMPaths(dataDir, runDir string) VMPaths {
 		RunDir:        runDir,
 		Disk:          filepath.Join(dataDir, "disk.qcow2"),
 		SeedISO:       filepath.Join(dataDir, "seed.iso"),
+		BootstrapFile: filepath.Join(dataDir, "bootstrap.json"),
 		OVMFVars:      filepath.Join(dataDir, "OVMF_VARS.fd"),
 		OVMFVarsQCOW2: filepath.Join(dataDir, "OVMF_VARS.qcow2"),
 		QMPSock:       filepath.Join(runDir, "qmp.sock"),
@@ -83,6 +90,7 @@ func ValidateTailscaleTags(raw string) (string, error) {
 
 // ProvisionOptions controls the NoCloud CIDATA seed image built for a VM.
 type ProvisionOptions struct {
+	InstanceID        string
 	Hostname          string
 	Username          string
 	Password          string
@@ -134,7 +142,11 @@ func WriteSeedISO(destPath string, opts ProvisionOptions) error {
 	}
 	opts.TailscaleTags = tags
 
-	metaData := fmt.Sprintf("instance-id: omamox-%s\nlocal-hostname: %s\n", opts.Hostname, opts.Hostname)
+	instanceID := strings.TrimSpace(opts.InstanceID)
+	if instanceID == "" {
+		instanceID = "omamox-" + opts.Hostname
+	}
+	metaData := fmt.Sprintf("instance-id: %s\nlocal-hostname: %s\n", instanceID, opts.Hostname)
 	userData := buildCloudInitUserData(opts)
 	script := buildProvisionScript(opts)
 
@@ -198,6 +210,10 @@ func buildProvisionScript(opts ProvisionOptions) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/bash\n")
 	b.WriteString("set -euo pipefail\n\n")
+	b.WriteString("# Serialize provisioning against concurrent first-boot and warm-pool claim runs\n")
+	b.WriteString("mkdir -p /run/lock\n")
+	b.WriteString("exec 9>/run/lock/omamox-provision.lock\n")
+	b.WriteString("flock -w 60 9\n\n")
 	b.WriteString("# Omamox first-boot provisioning for Omarchy Tiny / Full Omarchy\n")
 	tsEnable := opts.Tailscale && strings.TrimSpace(opts.TailscaleAuthKey) != ""
 	tsKey := ""
@@ -211,6 +227,7 @@ func buildProvisionScript(opts ProvisionOptions) string {
 		}
 	}
 
+	b.WriteString(fmt.Sprintf("VM_INSTANCE_ID=%s\n", shellSingleQuote(strings.TrimSpace(opts.InstanceID))))
 	b.WriteString(fmt.Sprintf("VM_HOST=%s\n", shellSingleQuote(opts.Hostname)))
 	b.WriteString(fmt.Sprintf("VM_USER=%s\n", shellSingleQuote(opts.Username)))
 	b.WriteString(fmt.Sprintf("VM_PASS=%s\n", shellSingleQuote(opts.Password)))
@@ -221,17 +238,35 @@ func buildProvisionScript(opts ProvisionOptions) string {
 	b.WriteString(fmt.Sprintf("VM_TS_SSH=%t\n", tsSSH))
 	b.WriteString(fmt.Sprintf("VM_TS_TAGS=%s\n\n", shellSingleQuote(tsTags)))
 
-	b.WriteString(`# Skip re-provisioning on subsequent reboots unless forced (warm pool claim) or the seed ISO was updated
+	b.WriteString(`# Skip re-provisioning on subsequent reboots unless forced (warm pool claim), instance identity changed (clone/new VM), or seed ISO changed
 SEED_HASH=""
 if [ -f "$0" ]; then
   SEED_HASH=$(sha256sum "$0" 2>/dev/null | awk '{print $1}' || true)
 fi
 FORCE_PROVISION="${OMAMOX_FORCE_PROVISION:-0}"
+CURRENT_INSTANCE_ID=$(cat /var/lib/omamox-instance-id 2>/dev/null || true)
+IDENTITY_CHANGED=false
+if [ -n "$VM_INSTANCE_ID" ] && [ "$CURRENT_INSTANCE_ID" != "$VM_INSTANCE_ID" ]; then
+  IDENTITY_CHANGED=true
+fi
 FIRST_BOOT=false
-if [ "$FORCE_PROVISION" = "1" ] || [ ! -f /var/lib/omamox-provisioned ]; then
+if [ "$FORCE_PROVISION" = "1" ] || [ "$IDENTITY_CHANGED" = "true" ] || [ ! -f /var/lib/omamox-provisioned ]; then
   FIRST_BOOT=true
 elif [ -n "$SEED_HASH" ] && [ -f /var/lib/omamox-seed.sha256 ] && [ "$(cat /var/lib/omamox-seed.sha256 2>/dev/null || true)" = "$SEED_HASH" ]; then
+  touch /run/omamox-ready
   exit 0
+fi
+
+# 0. Reset per-instance machine-id, SSH host keys, and Tailscale node state on clone or new VM from sealed image
+if [ "$IDENTITY_CHANGED" = "true" ]; then
+  if [ -n "$CURRENT_INSTANCE_ID" ] || [ ! -s /etc/machine-id ]; then
+    rm -f /etc/machine-id
+    systemd-machine-id-setup 2>/dev/null || dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
+  fi
+  rm -f /etc/ssh/ssh_host_*
+  ssh-keygen -A >/dev/null 2>&1 || true
+  systemctl stop tailscaled.service 2>/dev/null || true
+  rm -f /var/lib/tailscale/tailscaled.state /var/lib/omamox-tailscale-joined /etc/omamox/tailscale.env
 fi
 
 # 1. Hostname
@@ -252,7 +287,7 @@ mkdir -p /etc/sudoers.d
 echo "$VM_USER ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/90-omamox-$VM_USER"
 chmod 0440 "/etc/sudoers.d/90-omamox-$VM_USER"
 
-# 3. SSH keys & sshd
+# 3. SSH keys & sshd (never use synchronous --now inside omamox-firstboot.service to avoid Before=sshd.service deadlock)
 USER_HOME=$(getent passwd "$VM_USER" | cut -d: -f6)
 `)
 	if len(keys) > 0 {
@@ -269,8 +304,10 @@ USER_HOME=$(getent passwd "$VM_USER" | cut -d: -f6)
 fi
 `)
 	}
-	b.WriteString(`systemctl is-active -q sshd.service 2>/dev/null || systemctl enable --now sshd.service 2>/dev/null || true
-systemctl is-active -q qemu-guest-agent.service 2>/dev/null || systemctl enable --now qemu-guest-agent.service 2>/dev/null || true
+	b.WriteString(`systemctl enable sshd.service 2>/dev/null || true
+systemctl is-active -q sshd.service 2>/dev/null || systemctl start --no-block sshd.service 2>/dev/null || true
+systemctl enable qemu-guest-agent.service 2>/dev/null || true
+systemctl is-active -q qemu-guest-agent.service 2>/dev/null || systemctl start --no-block qemu-guest-agent.service 2>/dev/null || true
 
 # Include Omarchy bin directories in PATH when invoked from systemd
 export PATH="$PATH:/usr/local/bin"
@@ -340,67 +377,110 @@ fi
 	}
 
 	b.WriteString(`
-# 7. Tailscale automatic Tailnet enrollment (first boot or forced warm claim)
-omamox_tailscale_join() {
-  if ! command -v tailscale >/dev/null 2>&1; then
-    pacman -S --needed --noconfirm tailscale || true
-  fi
-  if command -v tailscale >/dev/null 2>&1; then
-    systemctl is-active -q tailscaled.service 2>/dev/null || systemctl enable --now tailscaled.service 2>/dev/null || true
-    for _ in 1 2 3 4 5; do
-      [ -S /run/tailscale/tailscaled.sock ] && break
-      sleep 0.5
-    done
-    TS_ARGS=(--auth-key="$VM_TS_AUTHKEY" --hostname="$VM_HOST" --operator="$VM_USER" --accept-routes)
-    if [ "$VM_TS_SSH" = "true" ]; then
-      TS_ARGS+=(--ssh)
-    fi
-    if [ -n "$VM_TS_TAGS" ]; then
-      TS_ARGS+=(--advertise-tags="$VM_TS_TAGS")
-    fi
-    if tailscale up "${TS_ARGS[@]}"; then
-      mkdir -p /var/lib
-      touch /var/lib/omamox-tailscale-joined
-    fi
-  fi
-}
-
+# 7. Tailscale non-blocking retryable Tailnet enrollment (independent of /var/lib/omamox-instance-id)
 if [ "$VM_TS_ENABLE" = "true" ] && [ -n "$VM_TS_AUTHKEY" ] && [ ! -f /var/lib/omamox-tailscale-joined ]; then
-  if [ "$FORCE_PROVISION" = "1" ]; then
-    omamox_tailscale_join >/var/log/omamox-tailscale.log 2>&1 </dev/null &
+  mkdir -p /etc/omamox
+  chmod 0700 /etc/omamox
+  umask 077
+  {
+    printf 'VM_HOST=%q\n' "$VM_HOST"
+    printf 'VM_USER=%q\n' "$VM_USER"
+    printf 'VM_TS_AUTHKEY=%q\n' "$VM_TS_AUTHKEY"
+    printf 'VM_TS_SSH=%q\n' "$VM_TS_SSH"
+    printf 'VM_TS_TAGS=%q\n' "$VM_TS_TAGS"
+  } > /etc/omamox/tailscale.env
+  chmod 0600 /etc/omamox/tailscale.env
+  if [ ! -x /usr/local/bin/omamox-tailscale-enroll ]; then
+    cat <<'OMAMOX_TS_EOF' > /usr/local/bin/omamox-tailscale-enroll
+` + tailscaleEnrollHelperScript() + `OMAMOX_TS_EOF
+    chmod 0755 /usr/local/bin/omamox-tailscale-enroll
+  fi
+  if systemctl list-unit-files omamox-tailscale.service >/dev/null 2>&1; then
+    systemctl start --no-block omamox-tailscale.service 2>/dev/null || /usr/local/bin/omamox-tailscale-enroll >/var/log/omamox-tailscale.log 2>&1 </dev/null &
   else
-    omamox_tailscale_join
+    /usr/local/bin/omamox-tailscale-enroll >/var/log/omamox-tailscale.log 2>&1 </dev/null &
   fi
 fi
 
-# Record provisioning marker & seed hash, and restart greetd on first boot / warm claim
+# Record provisioning marker, instance ID & seed hash, restart greetd if needed, and mark guest ready
 `)
 	b.WriteString("mkdir -p /var/lib\n")
 	b.WriteString("if [ -n \"$SEED_HASH\" ]; then printf '%s\\n' \"$SEED_HASH\" > /var/lib/omamox-seed.sha256; fi\n")
+	b.WriteString("if [ -n \"$VM_INSTANCE_ID\" ]; then printf '%s\\n' \"$VM_INSTANCE_ID\" > /var/lib/omamox-instance-id; fi\n")
 	b.WriteString("if [ \"$FIRST_BOOT\" = \"true\" ]; then\n")
 	b.WriteString("  touch /var/lib/omamox-provisioned\n")
 	b.WriteString("  if [ \"$VM_AUTOLOGIN\" = \"true\" ] || [ \"$FORCE_PROVISION\" = \"1\" ]; then\n")
-	b.WriteString("    systemctl restart --no-block greetd.service 2>/dev/null || systemctl restart greetd.service 2>/dev/null || true\n")
+	b.WriteString("    systemctl restart --no-block greetd.service 2>/dev/null || true\n")
 	b.WriteString("  fi\n")
 	b.WriteString("fi\n")
+	b.WriteString("touch /run/omamox-ready\n")
 	return b.String()
+}
+
+func tailscaleEnrollHelperScript() string {
+	return `#!/bin/bash
+set -euo pipefail
+mkdir -p /run/lock
+exec 8>/run/lock/omamox-tailscale.lock
+flock -n 8 || exit 0
+
+[ ! -f /var/lib/omamox-tailscale-joined ] || exit 0
+[ -f /etc/omamox/tailscale.env ] || exit 0
+
+# shellcheck disable=SC1091
+source /etc/omamox/tailscale.env
+[ -n "${VM_TS_AUTHKEY:-}" ] || exit 0
+
+if ! command -v tailscale >/dev/null 2>&1; then
+  pacman -S --needed --noconfirm tailscale || true
+fi
+command -v tailscale >/dev/null 2>&1 || exit 1
+
+systemctl enable tailscaled.service 2>/dev/null || true
+systemctl is-active -q tailscaled.service 2>/dev/null || systemctl start --no-block tailscaled.service 2>/dev/null || true
+for _ in $(seq 1 20); do
+  [ -S /run/tailscale/tailscaled.sock ] && break
+  sleep 0.5
+done
+
+TS_ARGS=(--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_HOST" --operator="$VM_USER" --accept-routes)
+if [ "${VM_TS_SSH:-false}" = "true" ]; then
+  TS_ARGS+=(--ssh)
+fi
+if [ -n "${VM_TS_TAGS:-}" ]; then
+  TS_ARGS+=(--advertise-tags="$VM_TS_TAGS")
+fi
+
+for delay in 5 10 15 20 30; do
+  if tailscale up "${TS_ARGS[@]}"; then
+    mkdir -p /var/lib
+    touch /var/lib/omamox-tailscale-joined
+    rm -f /etc/omamox/tailscale.env
+    exit 0
+  fi
+  sleep "$delay"
+done
+exit 1
+`
 }
 
 // BuildArgs constructs the QEMU command line tailored for fast-booting Omarchy instances.
 func BuildArgs(vm *model.VM, paths VMPaths, isoPath string, caps Capabilities) []string {
 	return BuildArgsWithBoot(vm, paths, BootOptions{
-		ISOPath:      isoPath,
-		BootSnapshot: vm.BootSnapshot,
+		ISOPath: isoPath,
 	}, caps)
 }
 
-// BuildArgsWithBoot constructs the QEMU command line with optional direct-kernel fast boot
-// and warm-snapshot resume flags.
+// BuildArgsWithBoot constructs the QEMU command line with optional direct-kernel fast boot flags.
 func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabilities) []string {
+	machine := strings.TrimSpace(vm.MachineType)
+	if machine == "" {
+		machine = "q35"
+	}
 	args := []string{
 		"-name", "omamox-" + vm.EffectiveRuntimeName(),
 		"-no-user-config",
-		"-machine", "q35",
+		"-machine", machine,
 		"-smp", fmt.Sprintf("%d", max(vm.VCPUs, 1)),
 		"-m", fmt.Sprintf("%dM", max(vm.MemoryMB, 512)),
 		"-rtc", "base=utc,clock=host",
@@ -462,15 +542,6 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		}
 	}
 
-	// Optional warm-snapshot resume (-loadvm <snap>) for sub-second desktop startup
-	snap := strings.TrimSpace(boot.BootSnapshot)
-	if snap == "" {
-		snap = strings.TrimSpace(vm.BootSnapshot)
-	}
-	if snap != "" {
-		args = append(args, "-loadvm", snap)
-	}
-
 	// NoCloud seed ISO (read-only raw virtio block device; LABEL=CIDATA & cloud-init NoCloud detect it cleanly)
 	if fileExists(paths.SeedISO) {
 		args = append(args,
@@ -489,11 +560,15 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		"-device", "usb-kbd",
 	)
 
-	// Networking
+	// Networking (attach per-VM unique locally administered MAC when set)
+	nicDev := "virtio-net-pci,netdev=net0"
+	if mac := strings.TrimSpace(vm.MACAddress); mac != "" {
+		nicDev += ",mac=" + mac
+	}
 	if vm.NetworkMode == "bridge" && vm.BridgeName != "" {
 		args = append(args,
 			"-netdev", fmt.Sprintf("bridge,id=net0,br=%s", vm.BridgeName),
-			"-device", "virtio-net-pci,netdev=net0",
+			"-device", nicDev,
 		)
 	} else {
 		netdev := "user,id=net0"
@@ -515,7 +590,7 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		}
 		args = append(args,
 			"-netdev", netdev,
-			"-device", "virtio-net-pci,netdev=net0",
+			"-device", nicDev,
 		)
 	}
 
@@ -610,8 +685,7 @@ func EnsureOVMFVars(paths VMPaths, caps Capabilities, cacheDir string) error {
 // Launch starts a QEMU process detached from the daemon process group so VMs survive daemon restarts.
 func Launch(vm *model.VM, paths VMPaths, isoPath string, caps Capabilities) (int, error) {
 	return LaunchWithBoot(vm, paths, BootOptions{
-		ISOPath:      isoPath,
-		BootSnapshot: vm.BootSnapshot,
+		ISOPath: isoPath,
 	}, caps)
 }
 
@@ -628,8 +702,14 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	}
 
 	if vm.UEFI {
+		if caps.OVMFCodePath == "" || caps.OVMFVarsPath == "" {
+			return 0, fmt.Errorf("UEFI requested for VM %q but OVMF firmware was not found (install edk2-ovmf or disable UEFI)", vm.Name)
+		}
 		if err := EnsureOVMFVars(paths, caps, boot.CacheDir); err != nil {
 			return 0, err
+		}
+		if !fileExists(paths.OVMFVarsQCOW2) && !fileExists(paths.OVMFVars) {
+			return 0, fmt.Errorf("UEFI OVMF_VARS file missing for VM %q", vm.Name)
 		}
 	}
 
@@ -676,7 +756,11 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 		backoff = min(backoff+10*time.Millisecond, 50*time.Millisecond)
 	}
 
-	return cmd.Process.Pid, nil
+	if !ProcessAlive(cmd.Process.Pid) {
+		tail := TailFile(paths.LogFile, 12)
+		return 0, fmt.Errorf("qemu exited during startup:\n%s", tail)
+	}
+	return cmd.Process.Pid, fmt.Errorf("%w (pid=%d); check %s", ErrQMPTimeout, cmd.Process.Pid, paths.LogFile)
 }
 
 // ProcessAlive checks whether a PID is currently running.
@@ -743,24 +827,31 @@ func CopyFile(src, dst string) error {
 		return err
 	}
 	tmp := out.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
 
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, out.Fd(), ioctlFICLONE, in.Fd())
 	if errno != 0 {
 		if _, err := io.Copy(out, in); err != nil {
 			out.Close()
-			os.Remove(tmp)
 			return err
 		}
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
 		return err
 	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		os.Remove(tmp)
+	if err := os.Chmod(tmp, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 const maxTailReadBytes = 256 * 1024
@@ -829,6 +920,10 @@ fi
 EOF
 sudo chmod +x /usr/local/bin/omamox-firstboot
 
+cat <<'EOF' | sudo tee /usr/local/bin/omamox-tailscale-enroll >/dev/null
+` + tailscaleEnrollHelperScript() + `EOF
+sudo chmod +x /usr/local/bin/omamox-tailscale-enroll
+
 cat <<'EOF' | sudo tee /etc/systemd/system/omamox-firstboot.service >/dev/null
 [Unit]
 Description=Omamox NoCloud Provisioning
@@ -837,14 +932,30 @@ Before=greetd.service sshd.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=90
 ExecStart=/usr/local/bin/omamox-firstboot
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
+cat <<'EOF' | sudo tee /etc/systemd/system/omamox-tailscale.service >/dev/null
+[Unit]
+Description=Omamox Tailscale Enrollment
+After=network-online.target omamox-firstboot.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240
+ExecStart=/usr/local/bin/omamox-tailscale-enroll
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 sudo systemctl daemon-reload
-sudo systemctl enable omamox-firstboot.service qemu-guest-agent.service sshd.service
+sudo systemctl enable omamox-firstboot.service omamox-tailscale.service qemu-guest-agent.service sshd.service
 
 # Fast-boot optimizations (2-3x faster cold boots & standby pool refills)
 sudo systemctl mask NetworkManager-wait-online.service systemd-networkd-wait-online.service 2>/dev/null || true
@@ -866,8 +977,9 @@ if command -v lz4 >/dev/null 2>&1 && command -v mkinitcpio >/dev/null 2>&1; then
   sudo mkinitcpio -P || true
 fi
 
-# Reset instance identity so every clone & warm standby generates unique SSH host keys and machine-id
-sudo rm -f /var/lib/omamox-provisioned /var/lib/omamox-seed.sha256 /var/lib/omamox-tailscale-joined /etc/ssh/ssh_host_*
+# Reset instance identity and Tailscale state so every clone & warm standby starts clean
+sudo systemctl stop tailscaled.service 2>/dev/null || true
+sudo rm -f /var/lib/tailscale/tailscaled.state /var/lib/omamox-provisioned /var/lib/omamox-seed.sha256 /var/lib/omamox-tailscale-joined /var/lib/omamox-instance-id /etc/omamox/tailscale.env /etc/ssh/ssh_host_*
 sudo truncate -s 0 /etc/machine-id
 echo "Ready! Power off this VM, then run: omamox image seal <vm-name> base"
 `

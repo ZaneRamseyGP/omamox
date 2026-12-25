@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"omamox/internal/model"
 )
@@ -121,23 +122,79 @@ func (c Config) KeysDir() string           { return filepath.Join(c.DataDir, "ke
 func (c Config) PrivateKeyPath() string      { return filepath.Join(c.KeysDir(), "id_ed25519") }
 func (c Config) PublicKeyPath() string       { return filepath.Join(c.KeysDir(), "id_ed25519.pub") }
 func (c Config) AuthorizedKeysPath() string  { return filepath.Join(c.KeysDir(), "authorized_keys.json") }
+func (c Config) APITokenPath() string        { return filepath.Join(c.KeysDir(), "api.token") }
 func (c Config) SSHConfigPath() string       { return filepath.Join(c.DataDir, "ssh_config") }
 func (c Config) TailscaleKeyPath() string    { return filepath.Join(c.KeysDir(), "tailscale.key") }
 func (c Config) TailscaleConfigPath() string { return filepath.Join(c.DataDir, "tailscale.json") }
 func (c Config) PoolConfigPath() string      { return filepath.Join(c.DataDir, "pool.json") }
 
+// AcquireDaemonLock obtains a non-blocking exclusive flock on <dataDir>/omamoxd.lock
+// so a second daemon cannot start or mutate state concurrently. Callers must keep the
+// returned *os.File open for the lifetime of the daemon and Close() it on exit.
+func AcquireDaemonLock(dataDir string) (*os.File, error) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create data dir for lock: %w", err)
+	}
+	lockPath := filepath.Join(dataDir, "omamoxd.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open daemon lock %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("another omamox daemon is already running (lock %s busy): %w", lockPath, err)
+	}
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, 0)
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	return f, nil
+}
+
 // EnsureDirs creates required data and runtime directories with safe permissions.
 func (c Config) EnsureDirs() error {
-	for _, d := range []string{c.DataDir, c.ImagesDir(), c.CacheDir()} {
+	for _, d := range []string{c.DataDir, c.CacheDir()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
 		}
 	}
-	for _, d := range []string{c.VMsDir(), c.KeysDir(), c.RuntimeDir, filepath.Join(c.RuntimeDir, "vms")} {
+	if err := verifyOwnedDir(c.RuntimeDir); err != nil {
+		return err
+	}
+	for _, d := range []string{c.ImagesDir(), c.VMsDir(), c.KeysDir(), c.RuntimeDir, filepath.Join(c.RuntimeDir, "vms")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
-		_ = os.Chmod(d, 0o700)
+		if err := verifyOwnedDir(d); err != nil {
+			return err
+		}
+		if err := os.Chmod(d, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyOwnedDir fails closed if dir already exists as a symlink, non-directory,
+// or is owned by a different UID (e.g. a pre-created /tmp/omamox-run-<uid>).
+func verifyOwnedDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to use symlinked directory %q", dir)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("path %q exists and is not a directory", dir)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		uid := uint32(os.Getuid())
+		if st.Uid != uid {
+			return fmt.Errorf("directory %q is owned by uid %d, expected %d", dir, st.Uid, uid)
+		}
 	}
 	return nil
 }
@@ -165,25 +222,31 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := f.Write(data); err != nil {
 		f.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
 		return err
 	}
 	if mode != 0o600 {
 		if err := os.Chmod(tmp, mode); err != nil {
-			os.Remove(tmp)
 			return err
 		}
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }

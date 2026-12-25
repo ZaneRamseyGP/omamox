@@ -76,10 +76,46 @@ func (m *Manager) wakePool() {
 	}
 }
 
+func poolBackoffDuration(failures int) time.Duration {
+	switch {
+	case failures <= 1:
+		return 5 * time.Second
+	case failures == 2:
+		return 15 * time.Second
+	case failures == 3:
+		return 30 * time.Second
+	case failures == 4:
+		return 60 * time.Second
+	default:
+		return 120 * time.Second
+	}
+}
+
 func (m *Manager) setPoolLastError(msg string) {
 	m.poolMu.Lock()
 	changed := m.poolLastErr != msg
 	m.poolLastErr = msg
+	m.poolMu.Unlock()
+	if changed {
+		m.emit("pool.updated", "", m.PoolStatus())
+	}
+}
+
+func (m *Manager) recordPoolFailure(msg string) {
+	m.poolMu.Lock()
+	m.poolFailCount++
+	m.poolNextRetry = time.Now().Add(poolBackoffDuration(m.poolFailCount))
+	m.poolLastErr = msg
+	m.poolMu.Unlock()
+	m.emit("pool.updated", "", m.PoolStatus())
+}
+
+func (m *Manager) recordPoolSuccess() {
+	m.poolMu.Lock()
+	changed := m.poolLastErr != "" || m.poolFailCount != 0
+	m.poolLastErr = ""
+	m.poolFailCount = 0
+	m.poolNextRetry = time.Time{}
 	m.poolMu.Unlock()
 	if changed {
 		m.emit("pool.updated", "", m.PoolStatus())
@@ -216,6 +252,8 @@ func (m *Manager) SetPoolConfig(req model.UpdatePoolRequest) (model.PoolStatus, 
 		return model.PoolStatus{}, fmt.Errorf("write pool config: %w", err)
 	}
 	m.poolCfg = next
+	m.poolFailCount = 0
+	m.poolNextRetry = time.Time{}
 	if next.Target == 0 {
 		m.poolLastErr = ""
 	}
@@ -238,21 +276,23 @@ func (m *Manager) DrainPool() (model.PoolStatus, error) {
 	}
 	m.poolCfg = next
 	m.poolLastErr = ""
+	m.poolFailCount = 0
+	m.poolNextRetry = time.Time{}
 	m.poolMu.Unlock()
 
 	m.cancelAllStandbyWarms()
 
-	m.vmMu.Lock()
 	var firstErr error
 	for _, vm := range m.store.ListVMs() {
 		if !vm.PoolStandby {
 			continue
 		}
+		unlock := m.lockVM(vm.Name)
 		if err := m.deleteStandbyLocked(vm.Name); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		unlock()
 	}
-	m.vmMu.Unlock()
 
 	status := m.PoolStatus()
 	m.emit("pool.updated", "", status)
@@ -306,25 +346,37 @@ func (m *Manager) reconcilePool() {
 
 	m.poolMu.Lock()
 	cfg := m.poolCfg
+	nextRetry := m.poolNextRetry
 	m.poolMu.Unlock()
 
 	// Collect current standbys and remove any that died or no longer match (image, mode, preset).
-	m.vmMu.Lock()
 	var matching []*model.VM
 	changed := false
 	for _, vm := range m.store.ListVMs() {
 		if !vm.PoolStandby {
 			continue
 		}
-		vm = m.reconcileVMLocked(vm)
-		dead := vm.State == model.StateStopped || vm.State == model.StateError
-		mismatch := vm.Image != cfg.Image || vm.Mode != cfg.Mode || vm.Preset != cfg.Preset
-		if cfg.Target == 0 || dead || mismatch {
-			_ = m.deleteStandbyLocked(vm.Name)
-			changed = true
+		unlock, ok := m.tryLockVM(vm.Name)
+		if !ok {
+			matching = append(matching, vm)
 			continue
 		}
-		matching = append(matching, vm)
+		cur, err := m.store.GetVM(vm.Name)
+		if err != nil || !cur.PoolStandby {
+			unlock()
+			continue
+		}
+		cur, _ = m.reconcileVMLocked(cur)
+		dead := cur.State == model.StateStopped || cur.State == model.StateError
+		mismatch := cur.Image != cfg.Image || cur.Mode != cfg.Mode || cur.Preset != cfg.Preset
+		if cfg.Target == 0 || dead || mismatch {
+			_ = m.deleteStandbyLocked(cur.Name)
+			changed = true
+			unlock()
+			continue
+		}
+		matching = append(matching, cur)
+		unlock()
 	}
 
 	// Trim excess standbys (prefer removing warming standbys before ready ones).
@@ -337,12 +389,13 @@ func (m *Manager) reconcilePool() {
 		})
 		excess := len(matching) - cfg.Target
 		for i := 0; i < excess; i++ {
+			unlock := m.lockVM(matching[i].Name)
 			_ = m.deleteStandbyLocked(matching[i].Name)
+			unlock()
 			changed = true
 		}
 		matching = matching[excess:]
 	}
-	m.vmMu.Unlock()
 
 	if changed {
 		m.emit("pool.updated", "", m.PoolStatus())
@@ -361,7 +414,11 @@ func (m *Manager) reconcilePool() {
 	}
 
 	if len(matching) >= cfg.Target {
-		m.setPoolLastError("")
+		return
+	}
+
+	// Honor exponential backoff after consecutive warm/spawn failures.
+	if !nextRetry.IsZero() && time.Now().Before(nextRetry) {
 		return
 	}
 
@@ -393,19 +450,18 @@ func (m *Manager) reconcilePool() {
 		}
 		standbyName, err := m.spawnStandby(cfg, baseImg)
 		if err != nil {
-			m.setPoolLastError(err.Error())
+			m.recordPoolFailure(err.Error())
 			return
 		}
-		m.setPoolLastError("")
 		m.emit("pool.updated", "", m.PoolStatus())
 		m.ensureStandbyWarming(standbyName)
 	}
 }
 
 func randomStandbyName() string {
-	var b [3]byte
+	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("_pool-%06x", time.Now().UnixNano()&0xffffff)
+		return fmt.Sprintf("_pool-%016x", time.Now().UnixNano())
 	}
 	return "_pool-" + hex.EncodeToString(b[:])
 }
@@ -421,34 +477,75 @@ func (m *Manager) spawnStandby(cfg model.PoolConfig, baseImg *model.Image) (stri
 		diskGB = max(diskGB, minDiskGB)
 	}
 
-	m.vmMu.Lock()
-	defer m.vmMu.Unlock()
-
-	var name string
-	for tries := 0; tries < 8; tries++ {
+	var (
+		name    string
+		sshPort int
+		macAddr string
+		paths   qemu.VMPaths
+		cleanup func()
+	)
+	for tries := 0; tries < 16; tries++ {
 		cand := randomStandbyName()
-		if _, err := m.store.GetVM(cand); errors.Is(err, ErrNotFound) {
-			name = cand
-			break
+		m.catMu.Lock()
+		if m.vmNameOrRuntimeExistsLocked(cand) {
+			m.catMu.Unlock()
+			continue
 		}
+		port, err := m.allocateSSHPortExcluding(m.usedPortsLocked(""))
+		if err != nil {
+			m.catMu.Unlock()
+			return "", err
+		}
+		mac := m.allocateMACAddressLocked()
+		m.pendingVMs[cand] = struct{}{}
+		m.pendingPorts[port] = struct{}{}
+		m.pendingMACs[mac] = struct{}{}
+		m.catMu.Unlock()
+
+		candPaths := qemu.ResolveVMPaths(m.cfg.VMDir(cand), m.cfg.VMRunDir(cand))
+		candCleanup, dirErr := reserveVMDirs(candPaths)
+		if dirErr != nil {
+			m.catMu.Lock()
+			delete(m.pendingVMs, cand)
+			delete(m.pendingPorts, port)
+			delete(m.pendingMACs, mac)
+			m.catMu.Unlock()
+			if errors.Is(dirErr, os.ErrExist) {
+				continue
+			}
+			return "", dirErr
+		}
+		name = cand
+		sshPort = port
+		macAddr = mac
+		paths = candPaths
+		cleanup = candCleanup
+		break
 	}
 	if name == "" {
 		return "", errors.New("could not allocate unique standby name")
 	}
 
-	sshPort, err := m.allocateSSHPort()
-	if err != nil {
-		return "", err
-	}
+	released := false
+	defer func() {
+		if !released {
+			m.catMu.Lock()
+			delete(m.pendingVMs, name)
+			delete(m.pendingPorts, sshPort)
+			delete(m.pendingMACs, macAddr)
+			m.catMu.Unlock()
+		}
+	}()
 
-	paths := qemu.ResolveVMPaths(m.cfg.VMDir(name), m.cfg.VMRunDir(name))
-	cleanup, err := ensureVMDirs(paths)
-	if err != nil {
-		return "", err
+	caps := m.ops.detect()
+	machineType := caps.DefaultMachine
+	if machineType == "" {
+		machineType = "q35"
 	}
 
 	vm := &model.VM{
 		Name:              name,
+		InstanceID:        generateInstanceID(),
 		RuntimeName:       name,
 		PoolStandby:       true,
 		PoolReady:         false,
@@ -460,7 +557,9 @@ func (m *Manager) spawnStandby(cfg model.PoolConfig, baseImg *model.Image) (stri
 		DiskGB:            diskGB,
 		TinyMode:          cfg.Mode == model.ModeTiny,
 		UEFI:              true,
+		MachineType:       machineType,
 		NetworkMode:       "user",
+		MACAddress:        macAddr,
 		SSHPort:           sshPort,
 		SSHPublicKey:      m.sshKey.PublicKey,
 		Username:          config.DefaultUsername,
@@ -479,7 +578,6 @@ func (m *Manager) spawnStandby(cfg model.PoolConfig, baseImg *model.Image) (stri
 		},
 	}
 	if m.ops.ensureOVMFVars != nil {
-		caps := m.ops.detect()
 		prepTasks = append(prepTasks, func() error {
 			return m.ops.ensureOVMFVars(paths, caps, m.cfg.CacheDir())
 		})
@@ -500,8 +598,14 @@ func (m *Manager) spawnStandby(cfg model.PoolConfig, baseImg *model.Image) (stri
 		InitrdPath: baseImg.InitrdPath,
 		KernelArgs: baseImg.KernelArgs,
 	}
-	pid, err := m.ops.launchVM(vm, paths, boot, m.ops.detect())
+	pid, err := m.ops.launchVM(vm, paths, boot, caps)
 	if err != nil {
+		if pid > 0 {
+			if qmp, qerr := qemu.DialQMP(paths.QMPSock, time.Second); qerr == nil {
+				_ = qmp.Quit()
+				qmp.Close()
+			}
+		}
 		cleanup()
 		return "", fmt.Errorf("launch standby %s: %w", name, err)
 	}
@@ -511,7 +615,14 @@ func (m *Manager) spawnStandby(cfg model.PoolConfig, baseImg *model.Image) (stri
 	vm.PID = pid
 	vm.StartedAt = &now
 
-	if err := m.store.CreateVM(vm); err != nil {
+	m.catMu.Lock()
+	err = m.store.CreateVM(vm)
+	delete(m.pendingVMs, name)
+	delete(m.pendingPorts, sshPort)
+	delete(m.pendingMACs, macAddr)
+	released = true
+	m.catMu.Unlock()
+	if err != nil {
 		if qmp, qerr := qemu.DialQMP(paths.QMPSock, time.Second); qerr == nil {
 			_ = qmp.Quit()
 			qmp.Close()
@@ -572,61 +683,66 @@ func (m *Manager) warmStandby(ctx context.Context, name string, timeout time.Dur
 		paths := m.vmPathsFor(vm)
 
 		if err := m.guestPing(paths.QGASock, 800*time.Millisecond); err == nil {
-			// QGA answered! Pause via QMP and mark PoolReady=true.
-			m.vmMu.Lock()
-			cur, err := m.store.GetVM(name)
-			if err != nil || !cur.PoolStandby {
-				m.vmMu.Unlock()
+			// Require explicit guest readiness before pausing so first-boot provisioning never races warm claims.
+			readyCode, _, _, readyErr := m.guestExec(
+				paths.QGASock,
+				"/bin/sh",
+				[]string{"-c", "test -f /run/omamox-ready || systemctl is-active -q sshd.service"},
+				nil,
+				3*time.Second,
+			)
+			if readyErr == nil && readyCode == 0 {
+				unlock := m.lockVM(name)
+				cur, err := m.store.GetVM(name)
+				if err != nil || !cur.PoolStandby {
+					unlock()
+					return
+				}
+				curPaths := m.vmPathsFor(cur)
+				qmp, qerr := qemu.DialQMP(curPaths.QMPSock, 3*time.Second)
+				if qerr != nil {
+					_ = m.deleteStandbyLocked(name)
+					unlock()
+					m.recordPoolFailure(fmt.Sprintf("standby %s qmp pause dial failed: %v", name, qerr))
+					return
+				}
+				perr := qmp.Pause()
+				qmp.Close()
+				if perr != nil {
+					_ = m.deleteStandbyLocked(name)
+					unlock()
+					m.recordPoolFailure(fmt.Sprintf("standby %s qmp pause failed: %v", name, perr))
+					return
+				}
+				_, uerr := m.store.UpdateVM(name, func(v *model.VM) error {
+					v.State = model.StatePaused
+					v.PoolReady = true
+					v.LastError = ""
+					return nil
+				})
+				unlock()
+				if uerr == nil {
+					m.recordPoolSuccess()
+					m.emit("pool.updated", "", m.PoolStatus())
+				}
 				return
 			}
-			curPaths := m.vmPathsFor(cur)
-			qmp, qerr := qemu.DialQMP(curPaths.QMPSock, 3*time.Second)
-			if qerr != nil {
-				_ = m.deleteStandbyLocked(name)
-				m.vmMu.Unlock()
-				m.setPoolLastError(fmt.Sprintf("standby %s qmp pause dial failed: %v", name, qerr))
-				m.emit("pool.updated", "", m.PoolStatus())
-				return
-			}
-			perr := qmp.Pause()
-			qmp.Close()
-			if perr != nil {
-				_ = m.deleteStandbyLocked(name)
-				m.vmMu.Unlock()
-				m.setPoolLastError(fmt.Sprintf("standby %s qmp pause failed: %v", name, perr))
-				m.emit("pool.updated", "", m.PoolStatus())
-				return
-			}
-			_, uerr := m.store.UpdateVM(name, func(v *model.VM) error {
-				v.State = model.StatePaused
-				v.PoolReady = true
-				v.LastError = ""
-				return nil
-			})
-			m.vmMu.Unlock()
-			if uerr == nil {
-				m.setPoolLastError("")
-				m.emit("pool.updated", "", m.PoolStatus())
-			}
-			return
 		}
 
 		// Verify the standby QEMU process is still alive so we fail fast if it crashed.
 		if vm.PID > 0 && !m.ops.processAlive(vm.PID, vm.EffectiveRuntimeName()) {
-			m.vmMu.Lock()
+			unlock := m.lockVM(name)
 			_ = m.deleteStandbyLocked(name)
-			m.vmMu.Unlock()
-			m.setPoolLastError(fmt.Sprintf("standby %s exited before guest agent became ready", name))
-			m.emit("pool.updated", "", m.PoolStatus())
+			unlock()
+			m.recordPoolFailure(fmt.Sprintf("standby %s exited before guest became ready", name))
 			return
 		}
 
 		if time.Now().After(deadline) {
-			m.vmMu.Lock()
+			unlock := m.lockVM(name)
 			_ = m.deleteStandbyLocked(name)
-			m.vmMu.Unlock()
-			m.setPoolLastError(fmt.Sprintf("standby %s timed out waiting for qemu-guest-agent", name))
-			m.emit("pool.updated", "", m.PoolStatus())
+			unlock()
+			m.recordPoolFailure(fmt.Sprintf("standby %s timed out waiting for guest readiness", name))
 			return
 		}
 
@@ -660,8 +776,8 @@ func (m *Manager) deleteStandbyLocked(name string) error {
 		return err
 	}
 	paths := m.vmPathsFor(vm)
-	vm = m.reconcileVMLocked(vm)
-	if vm.State == model.StateRunning || vm.State == model.StatePaused || vm.State == model.StateStarting {
+	vm, _ = m.reconcileVMLocked(vm)
+	if vm.State == model.StateRunning || vm.State == model.StatePaused || vm.State == model.StateStarting || (vm.PID > 0 && m.ops.processAlive(vm.PID, vm.EffectiveRuntimeName())) {
 		_, _ = m.stopVMLocked(name, true)
 	}
 	if err := m.store.DeleteVM(name); err != nil && !errors.Is(err, ErrNotFound) {
@@ -686,6 +802,20 @@ func (m *Manager) guestExec(sockPath, path string, args []string, stdin []byte, 
 	return qemu.GuestExec(sockPath, path, args, stdin, timeout)
 }
 
+func (m *Manager) guestShutdown(sockPath, mode string, timeout time.Duration) error {
+	if m.ops.guestShutdown != nil {
+		return m.ops.guestShutdown(sockPath, mode, timeout)
+	}
+	return qemu.GuestShutdown(sockPath, mode, timeout)
+}
+
+func (m *Manager) guestSetTime(sockPath string, timeout time.Duration) error {
+	if m.ops.guestSetTime != nil {
+		return m.ops.guestSetTime(sockPath, timeout)
+	}
+	return qemu.GuestSetTime(sockPath, timeout)
+}
+
 type validatedCreateSpec struct {
 	name         string
 	image        string
@@ -706,7 +836,6 @@ type validatedCreateSpec struct {
 	tsSSH        bool
 	tsTags       string
 	tsAuthKey    string
-	bootSnap     string
 	storedPubKey string
 	portForwards []model.PortForward
 	shares       []model.ShareMount
@@ -748,8 +877,8 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 	if req.DiskGB > 0 {
 		diskGB = req.DiskGB
 	}
-	if vcpus < 1 || memMB < 256 || diskGB < 4 {
-		return validatedCreateSpec{}, fmt.Errorf("%w: invalid resources (vcpus>=1, memory_mb>=256, disk_gb>=4)", ErrInvalid)
+	if vcpus < 1 || memMB < 512 || diskGB < 4 {
+		return validatedCreateSpec{}, fmt.Errorf("%w: invalid resources (vcpus>=1, memory_mb>=512, disk_gb>=4)", ErrInvalid)
 	}
 
 	uefi := req.UEFI == nil || *req.UEFI
@@ -779,10 +908,6 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 	}
 	if err := validatePortForwards(req.PortForwards); err != nil {
 		return validatedCreateSpec{}, err
-	}
-	bootSnap := strings.TrimSpace(req.BootSnapshot)
-	if bootSnap != "" && (!validSnapRe.MatchString(bootSnap) || strings.Contains(bootSnap, "..")) {
-		return validatedCreateSpec{}, fmt.Errorf("%w: invalid boot_snapshot %q", ErrInvalid, bootSnap)
 	}
 
 	passwordless := req.PasswordlessLogin == nil || *req.PasswordlessLogin
@@ -817,7 +942,6 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 		tsSSH:        tsSSH,
 		tsTags:       tsTags,
 		tsAuthKey:    tsAuthKey,
-		bootSnap:     bootSnap,
 		storedPubKey: storedPubKey,
 		portForwards: append([]model.PortForward(nil), req.PortForwards...),
 		shares:       append([]model.ShareMount(nil), req.Shares...),
@@ -833,8 +957,7 @@ func (s validatedCreateSpec) canClaimFromPool() bool {
 		s.image != "" &&
 		s.iso == "" &&
 		len(s.shares) == 0 &&
-		len(s.portForwards) == 0 &&
-		s.bootSnap == ""
+		len(s.portForwards) == 0
 }
 
 func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, error) {
@@ -842,38 +965,45 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 		return nil, false, nil
 	}
 
-	m.vmMu.Lock()
-	if _, err := m.store.GetVM(spec.name); err == nil {
-		m.vmMu.Unlock()
+	unlockNew := m.lockVM(spec.name)
+	defer unlockNew()
+
+	m.catMu.Lock()
+	if m.vmNameOrRuntimeExistsLocked(spec.name) {
+		m.catMu.Unlock()
 		return nil, false, fmt.Errorf("%w: vm %q already exists", ErrExists, spec.name)
 	}
 
 	baseImg, err := m.store.GetImage(spec.image)
 	if err != nil {
-		m.vmMu.Unlock()
+		m.catMu.Unlock()
 		return nil, false, fmt.Errorf("%w: base image %q not found", ErrNotFound, spec.image)
 	}
 	if baseImg.Kind != model.ImageKindBase {
-		m.vmMu.Unlock()
+		m.catMu.Unlock()
 		return nil, false, fmt.Errorf("%w: image %q is %q, not a base disk template", ErrInvalid, spec.image, baseImg.Kind)
 	}
 	wantDiskGB := spec.diskGB
 	if baseImg.VirtualSize > 0 {
 		minDiskGB := int((baseImg.VirtualSize + (1 << 30) - 1) / (1 << 30))
 		if spec.explicitDisk > 0 && spec.explicitDisk < minDiskGB {
-			m.vmMu.Unlock()
+			m.catMu.Unlock()
 			return nil, false, fmt.Errorf("%w: disk_gb (%dG) is smaller than base image %q virtual size (%dG)", ErrInvalid, spec.explicitDisk, baseImg.Name, minDiskGB)
 		}
 		wantDiskGB = max(wantDiskGB, minDiskGB)
 	}
 
-	// Find a matching, live, paused PoolReady standby.
+	allVMs := m.store.ListVMs()
+	m.catMu.Unlock()
+
+	// Find a matching, live, paused PoolReady standby (must also match Username!).
 	var (
-		candidate *model.VM
-		candPaths qemu.VMPaths
-		qmp       *qemu.QMPClient
+		candidate  *model.VM
+		candPaths  qemu.VMPaths
+		qmp        *qemu.QMPClient
+		unlockCand func()
 	)
-	for _, vm := range m.store.ListVMs() {
+	for _, vm := range allVMs {
 		if !vm.PoolStandby || !vm.PoolReady || vm.State != model.StatePaused {
 			continue
 		}
@@ -884,26 +1014,38 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 			vm.MemoryMB != spec.memMB ||
 			vm.DiskGB != wantDiskGB ||
 			vm.NetworkMode != spec.netMode ||
-			vm.UEFI != spec.uefi {
+			vm.UEFI != spec.uefi ||
+			vm.Username != spec.username {
 			continue
 		}
-		liveVM := m.reconcileVMLocked(vm)
+		uCand, ok := m.tryLockVM(vm.Name)
+		if !ok {
+			continue
+		}
+		cur, err := m.store.GetVM(vm.Name)
+		if err != nil || !cur.PoolStandby || !cur.PoolReady {
+			uCand()
+			continue
+		}
+		liveVM, _ := m.reconcileVMLocked(cur)
 		if liveVM.State != model.StatePaused {
+			uCand()
 			continue
 		}
 		paths := m.vmPathsFor(liveVM)
 		client, derr := qemu.DialQMP(paths.QMPSock, 2*time.Second)
 		if derr != nil {
+			uCand()
 			continue
 		}
 		candidate = liveVM
 		candPaths = paths
 		qmp = client
+		unlockCand = uCand
 		break
 	}
 
 	if candidate == nil {
-		m.vmMu.Unlock()
 		return nil, false, nil
 	}
 
@@ -911,6 +1053,13 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 	runtimeName := candidate.EffectiveRuntimeName()
 	now := time.Now().UTC()
 
+	m.catMu.Lock()
+	if m.vmNameOrRuntimeExistsLocked(spec.name) {
+		m.catMu.Unlock()
+		qmp.Close()
+		unlockCand()
+		return nil, false, fmt.Errorf("%w: vm %q already exists", ErrExists, spec.name)
+	}
 	claimed, err := m.store.RenameVM(oldName, spec.name, func(v *model.VM) error {
 		v.RuntimeName = runtimeName
 		v.PoolStandby = false
@@ -931,36 +1080,31 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 		v.LastError = ""
 		return nil
 	})
+	m.catMu.Unlock()
+	unlockCand()
 	if err != nil {
 		qmp.Close()
-		m.vmMu.Unlock()
 		return nil, false, err
 	}
 
 	resumeErr := qmp.Resume()
 	qmp.Close()
 	if resumeErr != nil {
-		_, _ = m.store.UpdateVM(claimed.Name, func(v *model.VM) error {
-			v.State = model.StatePaused
-			v.LastError = fmt.Sprintf("resume claimed standby: %v", resumeErr)
-			return nil
-		})
-		m.vmMu.Unlock()
+		_, _ = m.stopVMLocked(claimed.Name, true)
+		_ = m.store.DeleteVM(claimed.Name)
+		_ = os.RemoveAll(candPaths.DataDir)
+		_ = os.RemoveAll(candPaths.RunDir)
+		m.wakePool()
+		m.emit("pool.updated", "", m.PoolStatus())
 		return nil, true, fmt.Errorf("resume claimed standby %s: %w", claimed.Name, resumeErr)
 	}
 
-	// Regenerate 0600 seed.iso for future reboots and sync ssh_config before releasing vmMu.
-	if err := m.writeSeedISO(claimed, candPaths, spec.password, spec.tsAuthKey); err != nil {
-		_, _ = m.store.UpdateVM(claimed.Name, func(v *model.VM) error {
-			v.LastError = fmt.Sprintf("regenerate seed.iso: %v", err)
-			return nil
-		})
-	}
-	_ = m.syncSSHConfig()
-	m.vmMu.Unlock()
+	// Resync guest clock immediately after resuming from paused standby state.
+	_ = m.guestSetTime(candPaths.QGASock, 2*time.Second)
 
-	// Run forced guest-exec provisioning live inside the resumed warm VM (outside vmMu).
+	// Run forced guest-exec provisioning live inside the resumed warm VM.
 	script := qemu.BuildProvisionScript(qemu.ProvisionOptions{
+		InstanceID:        claimed.InstanceID,
 		Hostname:          claimed.Name,
 		Username:          claimed.Username,
 		Password:          spec.password,
@@ -988,13 +1132,27 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 		} else {
 			msg = fmt.Sprintf("warm claim provision exited with code %d: %s", exitCode, strings.TrimSpace(stderr))
 		}
+		_, _ = m.stopVMLocked(claimed.Name, true)
+		_ = m.store.DeleteVM(claimed.Name)
+		_ = os.RemoveAll(candPaths.DataDir)
+		_ = os.RemoveAll(candPaths.RunDir)
+		_ = m.syncSSHConfig()
+		m.wakePool()
+		m.emit("pool.updated", "", m.PoolStatus())
+		return nil, true, errors.New(msg)
+	}
+
+	// Provisioning succeeded live: rewrite 0600 seed.iso WITHOUT bootstrap secrets and remove bootstrap.json.
+	if err := m.writeSeedISO(claimed, candPaths, "", ""); err != nil {
 		if updated, uerr := m.store.UpdateVM(claimed.Name, func(v *model.VM) error {
-			v.LastError = msg
+			v.LastError = fmt.Sprintf("regenerate seed.iso: %v", err)
 			return nil
 		}); uerr == nil {
 			claimed = updated
 		}
 	}
+	_ = os.Remove(candPaths.BootstrapFile)
+	_ = m.syncSSHConfig()
 
 	m.wakePool()
 	m.emit("vm.updated", claimed.Name, claimed)

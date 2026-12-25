@@ -3,7 +3,7 @@ pkgname=omamox
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Focused QEMU hypervisor and embedded Web UI for Omarchy Tiny and Full Omarchy"
-arch=('x86_64' 'aarch64')
+arch=('x86_64')
 url="https://github.com/omacom/omamox"
 license=('MIT')
 depends=(
@@ -18,6 +18,7 @@ optdepends=(
   'tailscale: automatic Tailnet enrollment for VMs and remote UI access'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+# Replace 'SKIP' with the release tarball's SHA-256 checksum (e.g. via updpkgsums) before publishing a tagged release.
 sha256sums=('SKIP')
 
 build() {

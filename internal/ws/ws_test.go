@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // dialTestWS connects a raw TCP WebSocket client to an httptest.Server.
@@ -309,5 +310,67 @@ func TestRejectsUnmaskedAndOversizedControlFrame(t *testing.T) {
 	conn2.Close()
 	if err := <-errCh; err == nil || !strings.Contains(err.Error(), "control frame") {
 		t.Fatalf("expected invalid control frame error, got %v", err)
+	}
+}
+
+func TestCloseDoesNotDeadlockBehindStalledWrite(t *testing.T) {
+	serverPipe, clientPipe := net.Pipe()
+	defer clientPipe.Close()
+
+	c := &Conn{
+		conn:           serverPipe,
+		br:             bufio.NewReader(serverPipe),
+		bw:             bufio.NewWriterSize(serverPipe, 64),
+		maxMessageSize: defaultMaxMessageSize,
+		writeTimeout:   10 * time.Second,
+	}
+
+	// Start a write that blocks because clientPipe never reads.
+	writeErr := make(chan error, 1)
+	go func() {
+		writeErr <- c.WriteBinary(bytes.Repeat([]byte("x"), 512))
+	}()
+
+	// Wait briefly until the writer holds wmu and is blocked on serverPipe.Write.
+	time.Sleep(30 * time.Millisecond)
+
+	// Close() must return immediately and unblock the stalled writer.
+	start := time.Now()
+	_ = c.Close()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Close() stalled for %v behind blocked write", elapsed)
+	}
+
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("expected stalled WriteBinary to fail after Close()")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stalled WriteBinary did not unblock after Close()")
+	}
+}
+
+func TestWriteFrameEnforcesDeadline(t *testing.T) {
+	serverPipe, clientPipe := net.Pipe()
+	defer serverPipe.Close()
+	defer clientPipe.Close()
+
+	c := &Conn{
+		conn:           serverPipe,
+		br:             bufio.NewReader(serverPipe),
+		bw:             bufio.NewWriterSize(serverPipe, 64),
+		maxMessageSize: defaultMaxMessageSize,
+		writeTimeout:   80 * time.Millisecond,
+	}
+
+	start := time.Now()
+	err := c.WriteBinary(bytes.Repeat([]byte("y"), 512))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected write timeout error on unconsumed pipe")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("write took %v, expected bounded writeTimeout", elapsed)
 	}
 }

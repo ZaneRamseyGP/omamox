@@ -187,15 +187,122 @@ func TestQueryGuestIPs(t *testing.T) {
 		if _, err := rd.ReadBytes('\n'); err != nil {
 			return
 		}
-		_, _ = conn.Write([]byte(`{"return":[{"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4"}]},{"name":"tailscale0","ip-addresses":[{"ip-address":"100.89.10.2","ip-address-type":"ipv4"}]},{"name":"enp0s3","ip-addresses":[{"ip-address":"10.0.2.15","ip-address-type":"ipv4"},{"ip-address":"fe80::1","ip-address-type":"ipv6"}]}]}` + "\n"))
+		_, _ = conn.Write([]byte(`{"return":[{"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4"}]},{"name":"tailscale0","ip-addresses":[{"ip-address":"100.89.10.2","ip-address-type":"ipv4"}]},{"name":"enp0s3","ip-addresses":[{"ip-address":"10.0.2.15","ip-address-type":"ipv4"},{"ip-address":"169.254.10.1","ip-address-type":"ipv4"},{"ip-address":"0.0.0.0","ip-address-type":"ipv4"},{"ip-address":"224.0.0.1","ip-address-type":"ipv4"},{"ip-address":"10.0.2.15\nProxyCommand id","ip-address-type":"ipv4"},{"ip-address":"fe80::1","ip-address-type":"ipv6"}]}]}` + "\n"))
 	}()
 
 	ips := QueryGuestIPs(sock, time.Second)
 	if len(ips) != 2 || ips[0] != "10.0.2.15" || ips[1] != "100.89.10.2" {
-		t.Fatalf("unexpected guest IPs (expected LAN IP first, Tailscale IP second): %v", ips)
+		t.Fatalf("unexpected guest IPs (expected LAN IP first, Tailscale IP second, invalid filtered): %v", ips)
 	}
 	if got := FindTailscaleIP(ips); got != "100.89.10.2" {
 		t.Fatalf("FindTailscaleIP got %q, want 100.89.10.2", got)
+	}
+}
+
+func TestGuestShutdownAndSetTime(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "qga-ctrl.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var (
+		mu             sync.Mutex
+		shutdownModes  []string
+		setTimeVal     int64
+		failNextShutdn bool
+	)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				rd := bufio.NewReader(c)
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimLeft(string(line), "\xff")
+					var req struct {
+						Execute   string          `json:"execute"`
+						Arguments json.RawMessage `json:"arguments"`
+					}
+					if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+						return
+					}
+					switch req.Execute {
+					case "guest-sync-delimited":
+						var a struct {
+							ID int64 `json:"id"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						reply, _ := json.Marshal(map[string]int64{"return": a.ID})
+						_, _ = c.Write(append([]byte{0xff}, append(reply, '\n')...))
+					case "guest-shutdown":
+						var a struct {
+							Mode string `json:"mode"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						mu.Lock()
+						shutdownModes = append(shutdownModes, a.Mode)
+						shouldFail := failNextShutdn
+						failNextShutdn = false
+						mu.Unlock()
+						if shouldFail {
+							_, _ = c.Write([]byte(`{"error":{"class":"GenericError","desc":"shutdown disabled"}}` + "\n"))
+						} else {
+							// Simulate QGA success-response:false (close without JSON reply)
+							return
+						}
+					case "guest-set-time":
+						var a struct {
+							Time int64 `json:"time"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						mu.Lock()
+						setTimeVal = a.Time
+						mu.Unlock()
+						_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	if err := GuestShutdown(sock, "powerdown", time.Second); err != nil {
+		t.Fatalf("GuestShutdown powerdown: %v", err)
+	}
+	if err := GuestShutdown(sock, "reboot", time.Second); err != nil {
+		t.Fatalf("GuestShutdown reboot: %v", err)
+	}
+	if err := GuestShutdown(sock, "invalid-mode", time.Second); err == nil {
+		t.Fatalf("expected error for invalid shutdown mode")
+	}
+
+	mu.Lock()
+	failNextShutdn = true
+	mu.Unlock()
+	if err := GuestShutdown(sock, "powerdown", time.Second); err == nil || !strings.Contains(err.Error(), "shutdown disabled") {
+		t.Fatalf("expected error from QGA error reply, got %v", err)
+	}
+
+	if err := GuestSetTime(sock, time.Second); err != nil {
+		t.Fatalf("GuestSetTime: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(shutdownModes) != 3 || shutdownModes[0] != "powerdown" || shutdownModes[1] != "reboot" {
+		t.Fatalf("unexpected shutdown modes: %v", shutdownModes)
+	}
+	if setTimeVal <= 0 {
+		t.Fatalf("expected positive UTC nanoseconds in guest-set-time, got %d", setTimeVal)
 	}
 }
 
@@ -325,6 +432,7 @@ func TestBuildArgsRuntimeNameForceProvisionAndGoldenFastbootPrep(t *testing.T) {
 	}
 
 	script := BuildProvisionScript(ProvisionOptions{
+		InstanceID:        "0123456789abcdef0123456789abcdef",
 		Hostname:          "claimed-dev",
 		Mode:              model.ModeTiny,
 		PasswordlessLogin: true,
@@ -332,18 +440,40 @@ func TestBuildArgsRuntimeNameForceProvisionAndGoldenFastbootPrep(t *testing.T) {
 		TailscaleAuthKey:  "tskey-auth-12345678",
 	})
 	for _, want := range []string{
+		`flock -w 60 9`,
+		`/run/lock/omamox-provision.lock`,
+		`VM_INSTANCE_ID='0123456789abcdef0123456789abcdef'`,
 		`FORCE_PROVISION="${OMAMOX_FORCE_PROVISION:-0}"`,
-		`if [ "$FORCE_PROVISION" = "1" ] || [ ! -f /var/lib/omamox-provisioned ]; then`,
-		`omamox_tailscale_join >/var/log/omamox-tailscale.log 2>&1 </dev/null &`,
+		`if [ "$IDENTITY_CHANGED" = "true" ]; then`,
+		`ssh-keygen -A`,
+		`rm -f /var/lib/tailscale/tailscaled.state`,
+		`systemctl start --no-block sshd.service`,
+		`systemctl start --no-block qemu-guest-agent.service`,
+		`/usr/local/bin/omamox-tailscale-enroll`,
+		`--timeout=30s`,
+		`/var/lib/omamox-instance-id`,
+		`touch /run/omamox-ready`,
 		`if [ -f "$0" ]; then`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("BuildProvisionScript missing %q:\n%s", want, script)
 		}
 	}
+	if strings.Contains(script, "systemctl enable --now sshd.service") || strings.Contains(script, "systemctl enable --now qemu-guest-agent.service") {
+		t.Fatalf("BuildProvisionScript must never synchronously run systemctl enable --now inside omamox-firstboot.service:\n%s", script)
+	}
 
 	prep := GoldenImagePrepScript()
 	for _, want := range []string{
+		"TimeoutStartSec=90",
+		"omamox-tailscale.service",
+		"After=network-online.target omamox-firstboot.service",
+		"Wants=network-online.target",
+		"/usr/local/bin/omamox-tailscale-enroll",
+		"sudo systemctl enable omamox-firstboot.service omamox-tailscale.service qemu-guest-agent.service sshd.service",
+		"sudo systemctl stop tailscaled.service",
+		"/var/lib/tailscale/tailscaled.state",
+		"/var/lib/omamox-instance-id",
 		"systemctl mask NetworkManager-wait-online.service systemd-networkd-wait-online.service",
 		"/boot/limine.conf",
 		"timeout: 0",
@@ -380,6 +510,8 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 		VCPUs:       4,
 		MemoryMB:    4096,
 		UEFI:        true,
+		MachineType: "pc-q35-11.2",
+		MACAddress:  "52:54:00:aa:bb:cc",
 		NetworkMode: "user",
 		SSHPort:     22205,
 		PortForwards: []model.PortForward{
@@ -402,6 +534,7 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 	for _, want := range []string{
 		"-name omamox-devbox",
 		"-no-user-config",
+		"-machine pc-q35-11.2",
 		"-rtc base=utc,clock=host",
 		"-device virtio-rng-pci",
 		"-device virtio-balloon-pci",
@@ -413,6 +546,7 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 		"-boot order=dc,menu=on",
 		"if=virtio,format=raw,readonly=on,file=" + paths.SeedISO,
 		"hostfwd=tcp:127.0.0.1:22205-:22,hostfwd=tcp:127.0.0.1:8080-:80",
+		"-device virtio-net-pci,netdev=net0,mac=52:54:00:aa:bb:cc",
 		"local,path=/home/user/code,mount_tag=code,security_model=mapped-xattr",
 		"local,path=/srv/data,mount_tag=rodata,security_model=mapped-xattr,readonly=on",
 		"-vnc unix:" + paths.VNCSock,
@@ -426,12 +560,11 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 		t.Fatalf("BuildArgs must not use unsupported if=virtio,media=cdrom:\n%s", joined)
 	}
 
-	// Test direct-kernel fast boot + warm snapshot resume + disk-boot menu=off
+	// Test direct-kernel fast boot + disk-boot menu=off
 	fastArgs := BuildArgsWithBoot(vm, paths, BootOptions{
-		KernelPath:   "/boot/vmlinuz-linux",
-		InitrdPath:   "/boot/initramfs-linux.img",
-		KernelArgs:   "root=/dev/vda2 rw",
-		BootSnapshot: "warm-desktop",
+		KernelPath: "/boot/vmlinuz-linux",
+		InitrdPath: "/boot/initramfs-linux.img",
+		KernelArgs: "root=/dev/vda2 rw",
 	}, caps)
 	fastJoined := strings.Join(fastArgs, " ")
 	for _, want := range []string{
@@ -439,7 +572,6 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 		"-kernel /boot/vmlinuz-linux",
 		"-initrd /boot/initramfs-linux.img",
 		"-append root=/dev/vda2 rw omarchy.tiny quiet",
-		"-loadvm warm-desktop",
 	} {
 		if !strings.Contains(fastJoined, want) {
 			t.Fatalf("BuildArgsWithBoot missing %q in:\n%s", want, fastJoined)
@@ -502,7 +634,7 @@ func TestProvisionScriptTinyVsFullAndPasswordless(t *testing.T) {
 		"ssh-ed25519 AAAAuser me",
 		`: > "$USER_HOME/.local/state/omarchy/tiny"`,
 		`chown -R "$VM_USER:$VM_USER" "$USER_HOME/.local"`,
-		`systemctl is-active -q sshd.service 2>/dev/null || systemctl enable --now sshd.service`,
+		`systemctl is-active -q sshd.service 2>/dev/null || systemctl start --no-block sshd.service`,
 		`omarchy-system-login "$VM_USER" --autologin`,
 		`user = "greeter"`,
 		`SERIAL_DROPIN=/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf`,
@@ -592,9 +724,29 @@ func TestCopyFileReflinkOrFallbackAndOVMFCache(t *testing.T) {
 	if err := CopyFile(src, dst); err != nil {
 		t.Fatalf("CopyFile: %v", err)
 	}
+	if st, err := os.Stat(dst); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected CopyFile destination mode 0600, got %v err=%v", st, err)
+	}
 	got, err := os.ReadFile(dst)
 	if err != nil || string(got) != string(payload) {
 		t.Fatalf("CopyFile content mismatch: err=%v len=%d", err, len(got))
+	}
+
+	// LaunchWithBoot must fail clearly when UEFI=true and OVMF is missing (no silent BIOS fallback)
+	uefiPaths := ResolveVMPaths(filepath.Join(dir, "uefi-data"), filepath.Join(dir, "uefi-run"))
+	if _, err := LaunchWithBoot(&model.VM{Name: "uefi-fail", UEFI: true}, uefiPaths, BootOptions{}, Capabilities{
+		QEMUBinary: "/usr/bin/qemu-system-x86_64",
+	}); err == nil || !strings.Contains(err.Error(), "OVMF") {
+		t.Fatalf("expected clear OVMF error when UEFI=true without OVMF firmware, got %v", err)
+	}
+
+	// parseDefaultQ35Machine extracts concrete versioned pc-q35-X.Y machine type
+	helpOut := "Supported machines are:\npc-q35-11.2          Standard PC (Q35 + ICH9, 2009)\nq35                  Standard PC (Q35 + ICH9, 2009) (alias of pc-q35-11.2)\n"
+	if got := parseDefaultQ35Machine(helpOut); got != "pc-q35-11.2" {
+		t.Fatalf("parseDefaultQ35Machine = %q, want pc-q35-11.2", got)
+	}
+	if got := parseDefaultQ35Machine("no q35 here"); got != "q35" {
+		t.Fatalf("parseDefaultQ35Machine fallback = %q, want q35", got)
 	}
 
 	// EnsureOVMFVars copies raw fallback cleanly when qemu-img is absent
@@ -682,7 +834,7 @@ func TestTailscaleDetectionIPsTagsAndProvisioning(t *testing.T) {
 		"/var/lib/omamox-tailscale-joined",
 		"pacman -S --needed --noconfirm tailscale",
 		"tailscaled.service",
-		`--auth-key="$VM_TS_AUTHKEY" --hostname="$VM_HOST" --operator="$VM_USER" --accept-routes`,
+		`--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_HOST" --operator="$VM_USER" --accept-routes`,
 		`TS_ARGS+=(--ssh)`,
 		`TS_ARGS+=(--advertise-tags="$VM_TS_TAGS")`,
 	} {
