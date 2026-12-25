@@ -2533,8 +2533,9 @@
                 </thead>
                 <tbody>
                   ${snaps
-                    .map(
-                      (s) => `
+                    .map((s) => {
+                      const canBranch = vm.state === 'stopped' || vm.state === 'error';
+                      return `
                         <tr>
                           <td class="mono" style="font-weight:600;color:var(--text-strong)">${esc(s.name)}</td>
                           <td>
@@ -2546,14 +2547,14 @@
                           <td class="mono" style="color:var(--text-secondary)">${formatTimestamp(s.created_at)}</td>
                           <td style="text-align:right">
                             <div style="display:inline-flex;gap:6px">
-                              <button class="btn btn-sm" data-snap-clone="${esc(s.name)}" title="Branch a new VM from this snapshot">Clone</button>
+                              <button class="btn btn-sm" data-snap-clone="${esc(s.name)}" ${canBranch ? '' : 'disabled'} title="${canBranch ? 'Branch a new VM from this snapshot' : 'Stop instance before branching from a snapshot'}">Clone</button>
                               <button class="btn btn-sm" data-snap-restore="${esc(s.name)}">Restore</button>
                               <button class="btn btn-danger btn-sm" data-snap-delete="${esc(s.name)}">Delete</button>
                             </div>
                           </td>
                         </tr>
-                      `
-                    )
+                      `;
+                    })
                     .join('')}
                 </tbody>
               </table></div>
@@ -2581,6 +2582,7 @@
 
     body.querySelectorAll('[data-snap-clone]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.disabled) return;
         openCloneModal(vm.name, btn.dataset.snapClone);
       });
     });
@@ -3842,7 +3844,7 @@ gliff omarchy@${prefix ? `${esc(prefix)}-` : ''}dev1${hostTailnet ? `.${esc(host
       bodyHTML: `
         <div class="field">
           <label for="nv-name">Instance Name</label>
-          <input class="input mono" id="nv-name" name="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" placeholder="e.g. omarchy-dev, worker-1" autocomplete="off">
+          <input class="input mono" id="nv-name" name="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9._\\-]*" placeholder="e.g. omarchy-dev, worker-1" autocomplete="off">
         </div>
 
         <div class="field">
@@ -4244,7 +4246,7 @@ gliff omarchy@${prefix ? `${esc(prefix)}-` : ''}dev1${hostTailnet ? `.${esc(host
       sizeClass: 'modal-sm',
       bodyHTML: `
         ${isSnap ? `<div class="hint-text">Creates a fresh independent VM branched from snapshot <code class="mono" style="color:var(--cyan)">${esc(snapshotName)}</code> with its own machine-id, MAC, and SSH config.</div>` : ''}
-        <div class="field"><label>New Instance Name</label><input class="input mono" name="target_name" required pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" value="${esc(defaultTarget)}"></div>
+        <div class="field"><label>New Instance Name</label><input class="input mono" name="target_name" required pattern="[a-zA-Z0-9][a-zA-Z0-9._\\-]*" value="${esc(defaultTarget)}"></div>
         ${toggleRow({ name: 'start_now', title: 'Start Cloned Instance', desc: 'Boot immediately after cloning', checked: true })}
       `,
       onSubmit: async (form, fd) => {
@@ -4278,7 +4280,7 @@ gliff omarchy@${prefix ? `${esc(prefix)}-` : ''}dev1${hostTailnet ? `.${esc(host
         </div>
         <div class="field">
           <label for="imp-vm-name">Instance Name (optional)</label>
-          <input class="input mono" id="imp-vm-name" name="name" pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" placeholder="Keep original name from archive">
+          <input class="input mono" id="imp-vm-name" name="name" pattern="[a-zA-Z0-9][a-zA-Z0-9._\\-]*" placeholder="Keep original name from archive">
           <span class="hint-text">Imports disk, UEFI vars, and config with a fresh machine-id and MAC address.</span>
         </div>
       `,

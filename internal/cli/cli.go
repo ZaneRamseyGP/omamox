@@ -2300,10 +2300,18 @@ func cmdSystemd(cfg config.Config, args []string) error {
 		if out, err := exec.Command(sc, "--user", "daemon-reload").CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl --user daemon-reload failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
+		wasActive := exec.Command(sc, "--user", "is-active", "--quiet", "omamox.service").Run() == nil
 		if out, err := exec.Command(sc, "--user", "enable", "--now", "omamox.service", "omamox-shutdown.service").CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl --user enable --now omamox.service omamox-shutdown.service failed: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
-		fmt.Println("Enabled and started omamox.service and omamox-shutdown.service (systemd user units).")
+		if wasActive {
+			if out, err := exec.Command(sc, "--user", "restart", "omamox.service").CombinedOutput(); err != nil {
+				return fmt.Errorf("systemctl --user restart omamox.service failed: %s (%w)", strings.TrimSpace(string(out)), err)
+			}
+			fmt.Println("Updated and restarted omamox.service (running VMs preserved via KillMode=process) and enabled omamox-shutdown.service.")
+		} else {
+			fmt.Println("Enabled and started omamox.service and omamox-shutdown.service (systemd user units).")
+		}
 		warnIfLingerDisabled()
 		return nil
 	default:

@@ -74,8 +74,10 @@ type backendOps struct {
 	guestSetTime           func(sockPath string, timeout time.Duration) error
 	guestTailscaleLogout   func(sockPath string, timeout time.Duration) error
 	mintTailscaleKey       func(clientID, clientSecret, tags string, ephemeral bool) (string, error)
-	tailscaleServeStatus   func() (bool, string)
+	tailscaleServeStatus   func(listenAddr string) (bool, string)
 	setTailscaleServe      func(enable bool, targetURL string) (string, error)
+	availableDiskBytes     func(dir string) (uint64, error)
+	pullDiskSpaceBuffer    *int64
 	lookPathGliff          func() (string, error)
 	spawnGliff             func(bin string, args []string) error
 	ensureSSHInclude       func(sshConfigPath string) error
@@ -108,8 +110,9 @@ func defaultBackendOps() backendOps {
 		guestSetTime:           qemu.GuestSetTime,
 		guestTailscaleLogout:   qemu.GuestTailscaleLogout,
 		mintTailscaleKey:       qemu.MintTailscaleOAuthKey,
-		tailscaleServeStatus:   qemu.TailscaleServeStatus,
+		tailscaleServeStatus:   qemu.TailscaleServeStatusForTarget,
 		setTailscaleServe:      qemu.SetTailscaleServe,
+		availableDiskBytes:     statfsAvailableBytes,
 		lookPathGliff:          func() (string, error) { return exec.LookPath("gliff") },
 		spawnGliff:             spawnGliffDetached,
 		ensureSSHInclude:       sshkeys.EnsureUserSSHInclude,
@@ -659,10 +662,14 @@ func (m *Manager) detectHostTailscale() qemu.HostTailscaleStatus {
 }
 
 func (m *Manager) tailscaleServeStatus() (bool, string) {
-	if m.ops.tailscaleServeStatus != nil {
-		return m.ops.tailscaleServeStatus()
+	addr := strings.TrimSpace(m.cfg.ListenAddr)
+	if addr == "" {
+		addr = config.DefaultListenAddr
 	}
-	return qemu.TailscaleServeStatus()
+	if m.ops.tailscaleServeStatus != nil {
+		return m.ops.tailscaleServeStatus(addr)
+	}
+	return qemu.TailscaleServeStatusForTarget(addr)
 }
 
 func (m *Manager) setTailscaleServe(enable bool, targetURL string) (string, error) {

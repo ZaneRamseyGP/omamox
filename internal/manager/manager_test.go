@@ -48,7 +48,10 @@ type mockEnv struct {
 	mintTailscaleKeyFn     func(clientID, clientSecret, tags string, ephemeral bool) (string, error)
 	serveEnabled           bool
 	serveURL               string
+	serveStatusFn          func(listenAddr string) (bool, string)
+	lastServeStatusAddr    string
 	setServeCalls          []string
+	availableDiskBytesFn   func(dir string) (uint64, error)
 	convertSnapshotCalls   [][3]string
 	readProcSampleFn       func(pid int) (qemu.ProcSample, error)
 	hostTailscale          qemu.HostTailscaleStatus
@@ -274,10 +277,16 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 			}
 			return "tskey-auth-minted-ephemeral-1234", nil
 		},
-		tailscaleServeStatus: func() (bool, string) {
+		tailscaleServeStatus: func(listenAddr string) (bool, string) {
 			env.mu.Lock()
-			defer env.mu.Unlock()
-			return env.serveEnabled, env.serveURL
+			env.lastServeStatusAddr = listenAddr
+			fn := env.serveStatusFn
+			en, u := env.serveEnabled, env.serveURL
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(listenAddr)
+			}
+			return en, u
 		},
 		setTailscaleServe: func(enable bool, targetURL string) (string, error) {
 			env.mu.Lock()
@@ -291,6 +300,15 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 			u := env.serveURL
 			env.mu.Unlock()
 			return u, nil
+		},
+		availableDiskBytes: func(dir string) (uint64, error) {
+			env.mu.Lock()
+			fn := env.availableDiskBytesFn
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(dir)
+			}
+			return statfsAvailableBytes(dir)
 		},
 		lookPathGliff: func() (string, error) {
 			if env.gliffBin == "" {

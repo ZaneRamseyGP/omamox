@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,15 +41,10 @@ func TestBuildAndWriteCIDATAISO(t *testing.T) {
 		t.Fatalf("invalid terminator descriptor")
 	}
 
-	// Verify root "." record carries SUSP "SP" header so Linux isofs enables Rock Ridge
+	// Parse root directory at sector 20 and verify SUSP + RRIP 1.12 records and file extents
 	rootDir := data[20*sectorSize : 21*sectorSize]
-	dotLen := int(rootDir[0])
-	if dotLen < 34+7 || !bytes.Contains(rootDir[:dotLen], []byte{'S', 'P', 7, 1, 0xBE, 0xEF, 0}) {
-		t.Fatalf("root '.' directory record missing SUSP SP header")
-	}
-
-	// Parse root directory at sector 20 and verify Rock Ridge NM entries and file extents
 	found := make(map[string][]byte)
+	sawDot, sawDotDot := false, false
 	offset := 0
 	for offset < len(rootDir) {
 		recLen := int(rootDir[offset])
@@ -60,22 +56,60 @@ func TestBuildAndWriteCIDATAISO(t *testing.T) {
 		size := binary.LittleEndian.Uint32(rec[10:14])
 		flags := rec[25]
 		nameLen := int(rec[32])
+		rawName := rec[33 : 33+nameLen]
 
-		if flags&0x02 == 0 { // regular file
-			sysUseOffset := 33 + nameLen
-			if nameLen%2 == 0 {
-				sysUseOffset++
+		sysUseOffset := 33 + nameLen
+		if nameLen%2 == 0 {
+			sysUseOffset++
+		}
+		entries := parseSUSPEntries(t, rec[sysUseOffset:])
+
+		switch {
+		case flags&0x02 != 0 && nameLen == 1 && rawName[0] == 0x00:
+			sawDot = true
+			if recLen > 255 {
+				t.Fatalf("root '.' record length %d exceeds 255", recLen)
 			}
-			sysUse := rec[sysUseOffset:]
-			if len(sysUse) < 5 || sysUse[0] != 'N' || sysUse[1] != 'M' {
-				t.Fatalf("missing Rock Ridge NM entry in record at offset %d", offset)
+			for _, sig := range []string{"SP", "RR", "PX", "ER"} {
+				if _, ok := entries[sig]; !ok {
+					t.Fatalf("root '.' directory record missing SUSP/RRIP %s entry", sig)
+				}
 			}
-			nmLen := int(sysUse[2])
-			rrName := string(sysUse[5:nmLen])
+			if mode := binary.LittleEndian.Uint32(entries["PX"][4:8]); mode != 0o040555 {
+				t.Fatalf("root '.' PX mode = %#o, want 040555", mode)
+			}
+			if !bytes.Contains(entries["ER"], []byte("RRIP_1991A")) {
+				t.Fatalf("root '.' ER record missing RRIP_1991A identifier")
+			}
+		case flags&0x02 != 0 && nameLen == 1 && rawName[0] == 0x01:
+			sawDotDot = true
+			px, ok := entries["PX"]
+			if !ok {
+				t.Fatalf("root '..' directory record missing PX entry")
+			}
+			if mode := binary.LittleEndian.Uint32(px[4:8]); mode != 0o040555 {
+				t.Fatalf("root '..' PX mode = %#o, want 040555", mode)
+			}
+		case flags&0x02 == 0:
+			px, ok := entries["PX"]
+			if !ok {
+				t.Fatalf("file record at offset %d missing Rock Ridge PX entry", offset)
+			}
+			if mode := binary.LittleEndian.Uint32(px[4:8]); mode != 0o100444 {
+				t.Fatalf("file PX mode = %#o, want 0100444", mode)
+			}
+			nm, ok := entries["NM"]
+			if !ok || len(nm) < 5 {
+				t.Fatalf("file record at offset %d missing Rock Ridge NM entry", offset)
+			}
+			rrName := string(nm[5:])
 			start := int(extent) * sectorSize
 			found[rrName] = data[start : start+int(size)]
 		}
 		offset += recLen
+	}
+	if !sawDot || !sawDotDot {
+		t.Fatalf("expected both '.' and '..' entries in root directory (dot=%v dotdot=%v)", sawDot, sawDotDot)
 	}
 
 	for _, f := range files {
@@ -107,6 +141,48 @@ func TestBuildAndWriteCIDATAISO(t *testing.T) {
 	if len(onDisk) != len(data) {
 		t.Fatalf("on-disk ISO size %d != built size %d", len(onDisk), len(data))
 	}
+
+	// Verify libarchive/bsdtar reads Rock Ridge filenames cleanly with zero warnings
+	if bsdtarBin, err := exec.LookPath("bsdtar"); err == nil {
+		var stdout, stderr bytes.Buffer
+		cmd := exec.Command(bsdtarBin, "tf", outPath)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("bsdtar tf seed.iso failed: %v (stderr=%q)", err, stderr.String())
+		}
+		if strings.TrimSpace(stderr.String()) != "" {
+			t.Fatalf("bsdtar tf seed.iso emitted warnings on stderr: %q", stderr.String())
+		}
+		lines := strings.Fields(stdout.String())
+		gotNames := make(map[string]bool, len(lines))
+		for _, line := range lines {
+			gotNames[strings.TrimPrefix(line, "./")] = true
+		}
+		for _, f := range files {
+			if !gotNames[f.Name] {
+				t.Fatalf("bsdtar tf missing %q; got %v", f.Name, lines)
+			}
+		}
+	}
+}
+
+func parseSUSPEntries(t *testing.T, sysUse []byte) map[string][]byte {
+	t.Helper()
+	out := make(map[string][]byte)
+	for pos := 0; pos+4 <= len(sysUse); {
+		if sysUse[pos] == 0 && sysUse[pos+1] == 0 {
+			break // trailing even-alignment padding byte(s)
+		}
+		sig := string(sysUse[pos : pos+2])
+		entryLen := int(sysUse[pos+2])
+		if entryLen < 4 || pos+entryLen > len(sysUse) {
+			t.Fatalf("invalid SUSP entry %q len=%d at offset %d (remaining=%d)", sig, entryLen, pos, len(sysUse)-pos)
+		}
+		out[sig] = sysUse[pos : pos+entryLen]
+		pos += entryLen
+	}
+	return out
 }
 
 func TestBuildRejectsOversizedFilename(t *testing.T) {

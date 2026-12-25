@@ -49,8 +49,9 @@ color8 = "#585b70"
 		}
 	}
 
-	// Light theme should also render cleanly without errors
-	lightPath := filepath.Join(dir, "light.toml")
+	// Light theme should darken surfaces/borders slightly rather than washing out
+	lightDir := t.TempDir()
+	lightPath := filepath.Join(lightDir, "colors.toml")
 	lightTOML := `
 background = '#eff1f5'
 foreground = '#4c4f69'
@@ -62,6 +63,96 @@ accent = '#1e66f5'
 	lightCSS := RenderCSSFromFile(lightPath)
 	if !strings.Contains(lightCSS, `--bg: #eff1f5;`) || !strings.Contains(lightCSS, `--accent: #1e66f5;`) {
 		t.Fatalf("unexpected light theme CSS:\n%s", lightCSS)
+	}
+	bgLum := relativeLuminance(parseHex("#eff1f5"))
+	for _, prop := range []string{"--bg-surface:", "--bg-elevated:", "--border:", "--border-strong:"} {
+		idx := strings.Index(lightCSS, prop)
+		if idx < 0 {
+			t.Fatalf("light CSS missing %s:\n%s", prop, lightCSS)
+		}
+		rest := strings.TrimSpace(lightCSS[idx+len(prop):])
+		hexVal := strings.TrimSuffix(strings.Fields(rest)[0], ";")
+		if gotLum := relativeLuminance(parseHex(hexVal)); gotLum >= bgLum {
+			t.Fatalf("expected light theme %s (%s, lum=%.3f) to darken relative to background (lum=%.3f)", prop, hexVal, gotLum, bgLum)
+		}
+	}
+
+	// light.mode file beside colors.toml triggers light blending even for mid-tone background
+	markerDir := t.TempDir()
+	markerPath := filepath.Join(markerDir, "colors.toml")
+	midTOML := `
+background = "#787c82"
+foreground = "#f5f5f7"
+`
+	if err := os.WriteFile(markerPath, []byte(midTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	darkBlended := RenderCSSFromFile(markerPath)
+	if err := os.WriteFile(filepath.Join(markerDir, "light.mode"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lightBlended := RenderCSSFromFile(markerPath)
+	if darkBlended == lightBlended {
+		t.Fatalf("expected light.mode marker beside colors.toml to change surface/border blending")
+	}
+}
+
+func TestRenderCSSPrefersXDGStateOverConfig(t *testing.T) {
+	stateRoot := t.TempDir()
+	cfgRoot := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("XDG_CONFIG_HOME", cfgRoot)
+
+	stateThemeDir := filepath.Join(stateRoot, "omarchy", "current", "theme")
+	cfgThemeDir := filepath.Join(cfgRoot, "omarchy", "current", "theme")
+	if err := os.MkdirAll(stateThemeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfgThemeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgTOML := "background = \"#111111\"\nforeground = \"#eeeeee\"\naccent = \"#2222ff\"\n"
+	if err := os.WriteFile(filepath.Join(cfgThemeDir, "colors.toml"), []byte(cfgTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Falls back to XDG_CONFIG_HOME when state colors.toml does not exist
+	css := RenderCSS()
+	if !strings.Contains(css, "--bg: #111111;") || !strings.Contains(css, "--accent: #2222ff;") {
+		t.Fatalf("expected fallback to XDG_CONFIG_HOME theme, got:\n%s", css)
+	}
+
+	// Prefers XDG_STATE_HOME once present (and supports Omarchy semantic color keys)
+	stateTOML := `mode = "dark"
+background = "#1c1c1e"
+foreground = "#f5f5f7"
+accent = "#ff9f0a"
+muted = "#8e8e93"
+red = "#ff5f4a"
+green = "#30d158"
+yellow = "#ffc27a"
+cyan = "#a6dcef"
+magenta = "#ff8fa3"
+`
+	if err := os.WriteFile(filepath.Join(stateThemeDir, "colors.toml"), []byte(stateTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	css = RenderCSS()
+	for _, want := range []string{
+		"--bg: #1c1c1e;",
+		"--text: #f5f5f7;",
+		"--accent: #ff9f0a;",
+		"--text-muted: #8e8e93;",
+		"--red: #ff5f4a;",
+		"--green: #30d158;",
+		"--amber: #ffc27a;",
+		"--cyan: #a6dcef;",
+		"--purple: #ff8fa3;",
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("RenderCSS() from XDG_STATE_HOME missing %q:\n%s", want, css)
+		}
 	}
 }
 
@@ -107,5 +198,20 @@ color1 = "#zz0000"
 	}
 	if !strings.Contains(partialCSS, `--accent: #7aa2f7;`) {
 		t.Fatalf("expected safe default accent fallback:\n%s", partialCSS)
+	}
+}
+
+func TestRenderCSSResolvesHostOmarchyThemeIfPresent(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no user home directory")
+	}
+	hostPath := filepath.Join(home, ".local", "state", "omarchy", "current", "theme", "colors.toml")
+	if _, err := os.Stat(hostPath); err != nil {
+		t.Skipf("host Omarchy theme not present at %s", hostPath)
+	}
+	css := RenderCSS()
+	if !strings.Contains(css, `:root[data-theme="omarchy"] {`) {
+		t.Fatalf("expected RenderCSS() to resolve host theme %s, got:\n%s", hostPath, css)
 	}
 }

@@ -342,6 +342,87 @@ func TestSystemdUnitKillModeProcess(t *testing.T) {
 	}
 }
 
+func TestSystemdInstallRestartsActiveServiceOnly(t *testing.T) {
+	fakeBinDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "systemctl.log")
+	fakeSystemctl := filepath.Join(fakeBinDir, "systemctl")
+	script := `#!/bin/sh
+echo "$@" >> "$FAKE_SYSTEMCTL_LOG"
+if [ "$2" = "is-active" ]; then
+  if [ "$FAKE_OMAMOX_ACTIVE" = "1" ]; then
+    exit 0
+  fi
+  exit 3
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeSystemctl, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Provide a stub loginctl too so warnIfLingerDisabled does not touch host loginctl
+	fakeLoginctl := filepath.Join(fakeBinDir, "loginctl")
+	if err := os.WriteFile(fakeLoginctl, []byte("#!/bin/sh\necho yes\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", fakeBinDir)
+	t.Setenv("FAKE_SYSTEMCTL_LOG", logPath)
+
+	// 1. Fresh install (inactive): daemon-reload + enable --now, NO restart
+	t.Setenv("FAKE_OMAMOX_ACTIVE", "0")
+	out, err := captureStdout(t, func() error {
+		return cmdSystemd(config.Config{}, []string{"install"})
+	})
+	if err != nil {
+		t.Fatalf("cmdSystemd install (fresh): %v", err)
+	}
+	if !strings.Contains(out, "Enabled and started") {
+		t.Fatalf("unexpected fresh install output: %q", out)
+	}
+	logRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(logRaw)
+	if !strings.Contains(logStr, "--user daemon-reload") || !strings.Contains(logStr, "--user enable --now omamox.service omamox-shutdown.service") {
+		t.Fatalf("missing expected systemctl calls on fresh install:\n%s", logStr)
+	}
+	if strings.Contains(logStr, "restart omamox.service") {
+		t.Fatalf("did not expect restart on fresh install:\n%s", logStr)
+	}
+
+	// 2. Upgrade install (already active): daemon-reload + enable --now + restart omamox.service
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_OMAMOX_ACTIVE", "1")
+	out, err = captureStdout(t, func() error {
+		return cmdSystemd(config.Config{}, []string{"install"})
+	})
+	if err != nil {
+		t.Fatalf("cmdSystemd install (upgrade): %v", err)
+	}
+	if !strings.Contains(out, "restarted omamox.service") {
+		t.Fatalf("unexpected upgrade install output: %q", out)
+	}
+	logRaw, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr = string(logRaw)
+	for _, want := range []string{
+		"--user daemon-reload",
+		"--user is-active --quiet omamox.service",
+		"--user enable --now omamox.service omamox-shutdown.service",
+		"--user restart omamox.service",
+	} {
+		if !strings.Contains(logStr, want) {
+			t.Fatalf("missing expected systemctl call %q on upgrade:\n%s", want, logStr)
+		}
+	}
+}
+
 func TestTokenCommand(t *testing.T) {
 	t.Setenv("OMAMOX_TOKEN", "")
 	tmp := t.TempDir()

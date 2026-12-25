@@ -14,14 +14,33 @@ var strictHexRe = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 
 const fallbackComment = "/* Omarchy theme unavailable; using default Tokyo Night palette */\n"
 
-// RenderCSS reads the host's active Omarchy theme (~/.config/omarchy/current/theme/colors.toml)
-// and emits a :root[data-theme="omarchy"] CSS variable override stylesheet.
+// RenderCSS reads the host's active Omarchy theme colors.toml (checking
+// $XDG_STATE_HOME/omarchy/current/theme/colors.toml first, then falling back
+// to $XDG_CONFIG_HOME/omarchy/current/theme/colors.toml) and emits a
+// :root[data-theme="omarchy"] CSS variable override stylesheet.
 func RenderCSS() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return fallbackComment
+	for _, path := range candidateThemePaths() {
+		if css := RenderCSSFromFile(path); css != fallbackComment {
+			return css
+		}
 	}
-	return RenderCSSFromFile(filepath.Join(home, ".config", "omarchy", "current", "theme", "colors.toml"))
+	return fallbackComment
+}
+
+func candidateThemePaths() []string {
+	home, _ := os.UserHomeDir()
+	var paths []string
+	if stateHome := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); stateHome != "" {
+		paths = append(paths, filepath.Join(stateHome, "omarchy", "current", "theme", "colors.toml"))
+	} else if home != "" {
+		paths = append(paths, filepath.Join(home, ".local", "state", "omarchy", "current", "theme", "colors.toml"))
+	}
+	if cfgHome := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); cfgHome != "" {
+		paths = append(paths, filepath.Join(cfgHome, "omarchy", "current", "theme", "colors.toml"))
+	} else if home != "" {
+		paths = append(paths, filepath.Join(home, ".config", "omarchy", "current", "theme", "colors.toml"))
+	}
+	return paths
 }
 
 // RenderCSSFromFile reads an Omarchy colors.toml file and emits a CSS override stylesheet.
@@ -31,7 +50,7 @@ func RenderCSSFromFile(path string) string {
 	if err != nil {
 		return fallbackComment
 	}
-	colors := parseColorsTOML(string(raw))
+	colors, mode := parseColorsTOML(string(raw))
 	bg, hasBG := colors["background"]
 	fg, hasFG := colors["foreground"]
 	if !hasBG || !hasFG {
@@ -40,17 +59,26 @@ func RenderCSSFromFile(path string) string {
 
 	bgRGB := parseHex(bg)
 	fgRGB := parseHex(fg)
-	isLight := relativeLuminance(bgRGB) > 0.45
+	_, lightModeFileErr := os.Stat(filepath.Join(filepath.Dir(path), "light.mode"))
+	isLight := lightModeFileErr == nil || mode == "light" || relativeLuminance(bgRGB) > 0.5
 
-	bgInset := mixRGB(bgRGB, rgb{0, 0, 0}, 0.20)
+	var bgInset, bgSurface, bgElevated, bgHover, border, borderStrong rgb
 	if isLight {
-		bgInset = mixRGB(bgRGB, rgb{0, 0, 0}, 0.06)
+		// On light themes, darken surfaces and borders gently toward black so panels remain crisp.
+		bgInset = mixRGB(bgRGB, rgb{0, 0, 0}, 0.08)
+		bgSurface = mixRGB(bgRGB, rgb{0, 0, 0}, 0.035)
+		bgElevated = mixRGB(bgRGB, rgb{0, 0, 0}, 0.065)
+		bgHover = mixRGB(bgRGB, rgb{0, 0, 0}, 0.10)
+		border = mixRGB(bgRGB, rgb{0, 0, 0}, 0.15)
+		borderStrong = mixRGB(bgRGB, rgb{0, 0, 0}, 0.26)
+	} else {
+		bgInset = mixRGB(bgRGB, rgb{0, 0, 0}, 0.20)
+		bgSurface = mixRGB(bgRGB, fgRGB, 0.045)
+		bgElevated = mixRGB(bgRGB, fgRGB, 0.085)
+		bgHover = mixRGB(bgRGB, fgRGB, 0.13)
+		border = mixRGB(bgRGB, fgRGB, 0.15)
+		borderStrong = mixRGB(bgRGB, fgRGB, 0.26)
 	}
-	bgSurface := mixRGB(bgRGB, fgRGB, 0.045)
-	bgElevated := mixRGB(bgRGB, fgRGB, 0.085)
-	bgHover := mixRGB(bgRGB, fgRGB, 0.13)
-	border := mixRGB(bgRGB, fgRGB, 0.15)
-	borderStrong := mixRGB(bgRGB, fgRGB, 0.26)
 
 	strongTarget := rgb{255, 255, 255}
 	if isLight {
@@ -59,19 +87,22 @@ func RenderCSSFromFile(path string) string {
 	textStrong := mixRGB(fgRGB, strongTarget, 0.25)
 	textSecondary := mixRGB(fgRGB, bgRGB, 0.28)
 	textMuted := mixRGB(fgRGB, bgRGB, 0.48)
-	if c8, ok := colors["color8"]; ok {
-		c8RGB := parseHex(c8)
-		if math.Abs(relativeLuminance(c8RGB)-relativeLuminance(bgRGB)) > 0.04 {
-			textMuted = c8RGB
+	for _, key := range []string{"muted", "color8"} {
+		if c, ok := colors[key]; ok {
+			cRGB := parseHex(c)
+			if math.Abs(relativeLuminance(cRGB)-relativeLuminance(bgRGB)) > 0.04 {
+				textMuted = cRGB
+				break
+			}
 		}
 	}
 
-	accent := pickColor(colors, []string{"accent", "color4", "color12"}, "#7aa2f7")
-	cyan := pickColor(colors, []string{"color6", "color14"}, "#2ac3de")
-	green := pickColor(colors, []string{"color2", "color10"}, "#9ece6a")
-	amber := pickColor(colors, []string{"color3", "color11"}, "#e0af68")
-	red := pickColor(colors, []string{"color1", "color9"}, "#f7768e")
-	purple := pickColor(colors, []string{"color5", "color13"}, "#bb9af7")
+	accent := pickColor(colors, []string{"accent", "blue", "color4", "color12"}, "#7aa2f7")
+	cyan := pickColor(colors, []string{"cyan", "color6", "color14"}, "#2ac3de")
+	green := pickColor(colors, []string{"green", "color2", "color10"}, "#9ece6a")
+	amber := pickColor(colors, []string{"yellow", "orange", "color3", "color11"}, "#e0af68")
+	red := pickColor(colors, []string{"red", "color1", "color9"}, "#f7768e")
+	purple := pickColor(colors, []string{"magenta", "color5", "color13"}, "#bb9af7")
 
 	accentRGB := parseHex(accent)
 	cyanRGB := parseHex(cyan)
@@ -114,8 +145,9 @@ func RenderCSSFromFile(path string) string {
 	return b.String()
 }
 
-func parseColorsTOML(content string) map[string]string {
+func parseColorsTOML(content string) (map[string]string, string) {
 	out := make(map[string]string)
+	var mode string
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
@@ -137,11 +169,17 @@ func parseColorsTOML(content string) map[string]string {
 		} else if idx := strings.IndexByte(val, '#'); idx > 0 {
 			val = strings.TrimSpace(val[:idx])
 		}
+		if key == "mode" {
+			if m := strings.ToLower(val); m == "light" || m == "dark" {
+				mode = m
+			}
+			continue
+		}
 		if strictHexRe.MatchString(val) {
 			out[key] = strings.ToLower(val)
 		}
 	}
-	return out
+	return out, mode
 }
 
 func pickColor(colors map[string]string, keys []string, fallback string) string {

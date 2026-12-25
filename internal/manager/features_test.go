@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +169,66 @@ func TestStartImagePullSHA256GzipAndValidation(t *testing.T) {
 	}
 }
 
+func TestStartImagePullDiskSpaceGuard(t *testing.T) {
+	m, env := newTestManager(t)
+
+	payload := bytes.Repeat([]byte("A"), 4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	// 1. Default 512 MiB headroom rejects when only 100 MiB is available
+	env.mu.Lock()
+	env.availableDiskBytesFn = func(dir string) (uint64, error) {
+		return 100 * 1024 * 1024, nil
+	}
+	env.mu.Unlock()
+
+	job, err := m.StartImagePull(model.PullImageRequest{
+		URL:  srv.URL + "/tiny.iso",
+		Name: "low-space",
+	})
+	if err != nil {
+		t.Fatalf("StartImagePull low-space: %v", err)
+	}
+	done := waitPullJobDone(t, m, job.ID)
+	if done.Status != "error" || !strings.Contains(done.Error, "insufficient disk space") {
+		t.Fatalf("expected insufficient disk space error, got %+v", done)
+	}
+	if _, err := m.store.GetImage("low-space"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected failed pull not registered in store, got %v", err)
+	}
+	// No leftover temp files in ImagesDir
+	entries, _ := os.ReadDir(m.Config().ImagesDir())
+	if len(entries) != 0 {
+		t.Fatalf("expected no temp files created when disk space guard triggers, got %d entries", len(entries))
+	}
+
+	// 2. Injectable zero-buffer hook allows pull when available >= Content-Length
+	zeroBuf := int64(0)
+	m.ops.pullDiskSpaceBuffer = &zeroBuf
+	env.mu.Lock()
+	env.availableDiskBytesFn = func(dir string) (uint64, error) {
+		return uint64(len(payload)), nil
+	}
+	env.mu.Unlock()
+
+	okJob, err := m.StartImagePull(model.PullImageRequest{
+		URL:  srv.URL + "/tiny.iso",
+		Name: "low-space", // pending reservation was cleanly released
+	})
+	if err != nil {
+		t.Fatalf("StartImagePull retry after disk guard failure: %v", err)
+	}
+	okDone := waitPullJobDone(t, m, okJob.ID)
+	if okDone.Status != "done" {
+		t.Fatalf("expected retry pull with sufficient space to succeed, got %+v", okDone)
+	}
+}
+
 func TestTailscaleOAuthPrefixServeAndLogoutOnDelete(t *testing.T) {
 	t.Setenv("OMAMOX_TAILSCALE_AUTHKEY", "")
 	m, env := newTestManager(t)
@@ -239,6 +300,28 @@ func TestTailscaleOAuthPrefixServeAndLogoutOnDelete(t *testing.T) {
 	env.mu.Unlock()
 	if len(serveCalls) != 1 || serveCalls[0] != "true:http://127.0.0.1:8090" {
 		t.Fatalf("unexpected setServeCalls: %v", serveCalls)
+	}
+
+	// TailscaleStatus passes the manager's configured ListenAddr to Serve target matching
+	m.cfg.ListenAddr = "127.0.0.1:18090"
+	env.mu.Lock()
+	env.serveStatusFn = func(listenAddr string) (bool, string) {
+		if listenAddr == "127.0.0.1:8090" {
+			return true, "https://host.tail32f559.ts.net/"
+		}
+		return false, ""
+	}
+	env.mu.Unlock()
+	otherPortSt := m.TailscaleStatus()
+	if otherPortSt.ServeEnabled || otherPortSt.ServeURL != "" {
+		t.Fatalf("expected ServeEnabled=false for non-matching daemon port 18090, got %+v", otherPortSt)
+	}
+	env.mu.Lock()
+	gotAddr := env.lastServeStatusAddr
+	env.serveStatusFn = nil
+	env.mu.Unlock()
+	if gotAddr != "127.0.0.1:18090" {
+		t.Fatalf("expected tailscaleServeStatus called with 127.0.0.1:18090, got %q", gotAddr)
 	}
 
 	// CreateVM auto-mints ephemeral OAuth key and sets prefixed TailscaleHostname in seed.iso
@@ -454,7 +537,14 @@ func TestCloneVMFromSnapshot(t *testing.T) {
 	env.mu.Lock()
 	calls := append([][3]string(nil), env.convertSnapshotCalls...)
 	env.mu.Unlock()
-	if len(calls) == 0 || calls[0][1] != "clean-base" || calls[0][2] != m.VMPaths(branch.Name).Disk {
+	foundDiskConvert := false
+	for _, c := range calls {
+		if c[1] == "clean-base" && c[2] == m.VMPaths(branch.Name).Disk {
+			foundDiskConvert = true
+			break
+		}
+	}
+	if !foundDiskConvert {
 		t.Fatalf("expected convertSnapshot called for clean-base -> branch disk, got %v", calls)
 	}
 }

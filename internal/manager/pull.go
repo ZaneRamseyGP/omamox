@@ -20,16 +20,77 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"omamox/internal/model"
 )
 
 const (
-	defaultOmarchyISOURL  = "https://iso.omarchy.org/omarchy-4.6.3-x86.iso"
-	defaultOmarchyISOName = "omarchy-4.6.3"
-	defaultOmarchyISODesc = "Official Omarchy 4.6.3 installer ISO"
+	defaultOmarchyISOURL       = "https://iso.omarchy.org/omarchy-4.6.3-x86.iso"
+	defaultOmarchyISOName      = "omarchy-4.6.3"
+	defaultOmarchyISODesc      = "Official Omarchy 4.6.3 installer ISO"
+	defaultPullDiskSpaceBuffer = int64(512 * 1024 * 1024) // 512 MiB headroom
 )
+
+func statfsAvailableBytes(dir string) (uint64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return st.Bavail * uint64(st.Bsize), nil
+}
+
+func (m *Manager) checkPullDiskSpace(dir string, contentLength int64) error {
+	if contentLength <= 0 {
+		return nil
+	}
+	availFn := m.ops.availableDiskBytes
+	if availFn == nil {
+		availFn = statfsAvailableBytes
+	}
+	avail, err := availFn(dir)
+	if err != nil {
+		return fmt.Errorf("check free disk space in %s: %w", dir, err)
+	}
+	buf := defaultPullDiskSpaceBuffer
+	if m.ops.pullDiskSpaceBuffer != nil {
+		buf = *m.ops.pullDiskSpaceBuffer
+		if buf < 0 {
+			buf = 0
+		}
+	}
+	need := uint64(contentLength) + uint64(buf)
+	if avail < need {
+		return fmt.Errorf(
+			"insufficient disk space in %s: need %s (%s image + %s safety headroom), only %s available",
+			dir,
+			formatHumanBytes(need),
+			formatHumanBytes(uint64(contentLength)),
+			formatHumanBytes(uint64(buf)),
+			formatHumanBytes(avail),
+		)
+	}
+	return nil
+}
+
+func formatHumanBytes(n uint64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case n >= gib:
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(gib))
+	case n >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(n)/float64(mib))
+	case n >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
 
 // StartImagePull validates a pull request and asynchronously downloads an image
 // or ISO into ImagesDir, verifying optional SHA256, decompressing .gz/.zst if
@@ -238,6 +299,17 @@ func (m *Manager) runImagePull(
 		return
 	}
 
+	total := resp.ContentLength
+	if total < 0 {
+		total = 0
+	}
+	if total > 0 {
+		if err := m.checkPullDiskSpace(m.cfg.ImagesDir(), total); err != nil {
+			failJob(err)
+			return
+		}
+	}
+
 	tmpFile, err := os.CreateTemp(m.cfg.ImagesDir(), ".pull-*.tmp")
 	if err != nil {
 		failJob(fmt.Errorf("create temp file: %w", err))
@@ -256,10 +328,6 @@ func (m *Manager) runImagePull(
 		return
 	}
 
-	total := resp.ContentLength
-	if total < 0 {
-		total = 0
-	}
 	m.pullMu.Lock()
 	m.pullJobs[jobID].BytesTotal = total
 	m.pullMu.Unlock()

@@ -1245,17 +1245,43 @@ func TestMintTailscaleOAuthKeyAndServeStatus(t *testing.T) {
 		t.Fatalf("expected error for invalid tags")
 	}
 
-	// parseTailscaleServeStatusJSON
-	enabled, u := parseTailscaleServeStatusJSON([]byte(`{
+	// parseTailscaleServeStatusJSON & target port matching
+	serveJSON := []byte(`{
 		"TCP": {"443": {"HTTPS": true}},
 		"Web": {
 			"mbu-a2.tail32f559.ts.net:443": {
 				"Handlers": {"/": {"Proxy": "http://127.0.0.1:8090"}}
 			}
 		}
-	}`))
+	}`)
+	enabled, u := parseTailscaleServeStatusJSON(serveJSON)
 	if !enabled || u != "https://mbu-a2.tail32f559.ts.net/" {
 		t.Fatalf("parseTailscaleServeStatusJSON = (%v, %q), want (true, https://mbu-a2.tail32f559.ts.net/)", enabled, u)
+	}
+	for _, matchAddr := range []string{"127.0.0.1:8090", "0.0.0.0:8090", ":8090", "localhost:8090", "[::]:8090", "http://127.0.0.1:8090"} {
+		if en, got := parseTailscaleServeStatusJSONForTarget(serveJSON, matchAddr); !en || got != "https://mbu-a2.tail32f559.ts.net/" {
+			t.Fatalf("parseTailscaleServeStatusJSONForTarget(%q) = (%v, %q), want match", matchAddr, en, got)
+		}
+	}
+	for _, mismatchAddr := range []string{"127.0.0.1:18090", ":9090", "0.0.0.0:8091", "localhost:8080", "10.0.0.5:8090"} {
+		if en, got := parseTailscaleServeStatusJSONForTarget(serveJSON, mismatchAddr); en || got != "" {
+			t.Fatalf("parseTailscaleServeStatusJSONForTarget(%q) = (%v, %q), want no match", mismatchAddr, en, got)
+		}
+	}
+	// Static/non-proxy Serve handler must not match a target daemon listenAddr
+	staticJSON := []byte(`{
+		"Web": {
+			"mbu-a2.tail32f559.ts.net:443": {
+				"Handlers": {"/": {"Path": "/srv/www"}}
+			}
+		}
+	}`)
+	if en, got := parseTailscaleServeStatusJSONForTarget(staticJSON, "127.0.0.1:8090"); en || got != "" {
+		t.Fatalf("expected non-proxy Serve handler not to match target, got (%v, %q)", en, got)
+	}
+	// Empty target passed to TailscaleServeStatusForTarget fails closed
+	if en, got := TailscaleServeStatusForTarget(""); en || got != "" {
+		t.Fatalf("TailscaleServeStatusForTarget(\"\") = (%v, %q), want (false, \"\")", en, got)
 	}
 	if en, u := parseTailscaleServeStatusJSON([]byte(`{}`)); en || u != "" {
 		t.Fatalf("expected disabled serve status for {}, got (%v, %q)", en, u)

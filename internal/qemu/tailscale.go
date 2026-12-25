@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -126,6 +127,20 @@ func MintTailscaleOAuthKey(clientID, clientSecret, tags string, ephemeral bool) 
 // TailscaleServeStatus checks whether `tailscale serve` is currently exposing HTTPS on this host
 // and returns the active `https://<dnsname>/` URL if enabled.
 func TailscaleServeStatus() (enabled bool, serveURL string) {
+	return tailscaleServeStatusForTarget("")
+}
+
+// TailscaleServeStatusForTarget checks whether `tailscale serve` is currently proxying HTTPS
+// specifically to this daemon's local listenAddr (normalizing 0.0.0.0:P, :P, 127.0.0.1:P,
+// localhost:P, [::]:P, [::1]:P) and returns the active `https://<dnsname>/` URL only on match.
+func TailscaleServeStatusForTarget(listenAddr string) (enabled bool, serveURL string) {
+	if strings.TrimSpace(listenAddr) == "" {
+		return false, ""
+	}
+	return tailscaleServeStatusForTarget(listenAddr)
+}
+
+func tailscaleServeStatusForTarget(listenAddr string) (enabled bool, serveURL string) {
 	bin, err := exec.LookPath("tailscale")
 	if err != nil {
 		return false, ""
@@ -136,21 +151,52 @@ func TailscaleServeStatus() (enabled bool, serveURL string) {
 	if err != nil || len(out) == 0 {
 		return false, ""
 	}
-	return parseTailscaleServeStatusJSON(out)
+	return parseTailscaleServeStatusJSONForTarget(out, listenAddr)
 }
 
 func parseTailscaleServeStatusJSON(data []byte) (bool, string) {
+	return parseTailscaleServeStatusJSONForTarget(data, "")
+}
+
+func parseTailscaleServeStatusJSONForTarget(data []byte, listenAddr string) (bool, string) {
 	var raw struct {
 		Web map[string]struct {
-			Handlers map[string]json.RawMessage `json:"Handlers"`
+			Handlers map[string]struct {
+				Proxy string `json:"Proxy"`
+			} `json:"Handlers"`
 		} `json:"Web"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil || len(raw.Web) == 0 {
 		return false, ""
 	}
+
+	filterTarget := strings.TrimSpace(listenAddr) != ""
+	var targetHost, targetPort string
+	if filterTarget {
+		var ok bool
+		targetHost, targetPort, ok = parseServeHostPort(listenAddr)
+		if !ok || targetPort == "" {
+			return false, ""
+		}
+	}
+
 	hosts := make([]string, 0, len(raw.Web))
 	for hostPort, cfg := range raw.Web {
-		if len(cfg.Handlers) > 0 {
+		if len(cfg.Handlers) == 0 {
+			continue
+		}
+		if !filterTarget {
+			hosts = append(hosts, hostPort)
+			continue
+		}
+		matched := false
+		for _, h := range cfg.Handlers {
+			if serveProxyMatchesTarget(h.Proxy, targetHost, targetPort) {
+				matched = true
+				break
+			}
+		}
+		if matched {
 			hosts = append(hosts, hostPort)
 		}
 	}
@@ -165,6 +211,65 @@ func parseTailscaleServeStatusJSON(data []byte) (bool, string) {
 		return false, ""
 	}
 	return true, "https://" + host + "/"
+}
+
+func parseServeHostPort(raw string) (host, port string, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", false
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", "", false
+		}
+		h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		p := strings.TrimSpace(u.Port())
+		if p == "" {
+			switch strings.ToLower(u.Scheme) {
+			case "http", "http+insecure":
+				p = "80"
+			case "https":
+				p = "443"
+			}
+		}
+		if p == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	if strings.HasPrefix(s, ":") {
+		p := strings.TrimSpace(s[1:])
+		if p == "" {
+			return "", "", false
+		}
+		return "", p, true
+	}
+	h, p, err := net.SplitHostPort(s)
+	if err != nil || strings.TrimSpace(p) == "" {
+		return "", "", false
+	}
+	return strings.ToLower(strings.TrimSpace(h)), strings.TrimSpace(p), true
+}
+
+func isLocalServeHost(h string) bool {
+	switch strings.ToLower(strings.TrimSpace(h)) {
+	case "", "127.0.0.1", "localhost", "::1", "0.0.0.0", "::":
+		return true
+	default:
+		return false
+	}
+}
+
+func serveProxyMatchesTarget(proxyURL, targetHost, targetPort string) bool {
+	proxyHost, proxyPort, ok := parseServeHostPort(proxyURL)
+	if !ok || proxyPort != targetPort {
+		return false
+	}
+	if proxyHost == targetHost {
+		return true
+	}
+	return isLocalServeHost(targetHost) && isLocalServeHost(proxyHost)
 }
 
 // SetTailscaleServe enables (`tailscale serve --bg <targetURL>`) or disables
@@ -203,7 +308,7 @@ func SetTailscaleServe(enable bool, targetURL string) (string, error) {
 	if !enable {
 		return "", nil
 	}
-	if _, serveURL := TailscaleServeStatus(); serveURL != "" {
+	if _, serveURL := TailscaleServeStatusForTarget(targetURL); serveURL != "" {
 		return serveURL, nil
 	}
 	return "", nil

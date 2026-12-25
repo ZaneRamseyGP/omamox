@@ -74,30 +74,41 @@ func Build(volumeID string, files []File) ([]byte, error) {
 	}
 	totalSectors := nextSector
 
-	// Build root directory entries
+	// Build root directory entries with full SUSP + RRIP 1.12 records.
 	var rootBuf bytes.Buffer
-	// SUSP "SP" System Use Sharing Protocol indicator on root "." entry so Linux isofs enables Rock Ridge NM parsing.
-	suspSP := []byte{'S', 'P', 7, 1, 0xBE, 0xEF, 0}
-	dotRec, err := makeDirRecord([]byte{0x00}, rootDirSector, sectorSize, true, now, suspSP)
+	var dotSysUse bytes.Buffer
+	dotSysUse.Write(makeSUSPSP())
+	dotSysUse.Write(makeRockRidgeRR(rrFlagPX))
+	dotSysUse.Write(makeRockRidgePX(0o040555, 2, 0, 0, 1))
+	dotSysUse.Write(makeRockRidgeER())
+	dotRec, err := makeDirRecord([]byte{0x00}, rootDirSector, sectorSize, true, now, dotSysUse.Bytes())
 	if err != nil {
 		return nil, err
 	}
 	rootBuf.Write(dotRec)
-	// ".." entry
-	dotDotRec, err := makeDirRecord([]byte{0x01}, rootDirSector, sectorSize, true, now, nil)
+
+	// ".." entry with POSIX directory attributes
+	var dotDotSysUse bytes.Buffer
+	dotDotSysUse.Write(makeRockRidgeRR(rrFlagPX))
+	dotDotSysUse.Write(makeRockRidgePX(0o040555, 2, 0, 0, 1))
+	dotDotRec, err := makeDirRecord([]byte{0x01}, rootDirSector, sectorSize, true, now, dotDotSysUse.Bytes())
 	if err != nil {
 		return nil, err
 	}
 	rootBuf.Write(dotDotRec)
 
-	for _, pf := range placed {
+	for i, pf := range placed {
 		isoName := toISOName(pf.file.Name)
-		// Rock Ridge NM (Alternate Name) entry preserves exact lowercase/hyphen names like "user-data"
-		rr, err := makeRockRidgeNM(pf.file.Name)
+		// Rock Ridge RR + PX + NM preserves POSIX file mode and exact lowercase/hyphen names like "user-data"
+		nm, err := makeRockRidgeNM(pf.file.Name)
 		if err != nil {
 			return nil, err
 		}
-		rec, err := makeDirRecord([]byte(isoName), pf.sector, uint32(len(pf.file.Data)), false, now, rr)
+		var fileSysUse bytes.Buffer
+		fileSysUse.Write(makeRockRidgeRR(rrFlagPX | rrFlagNM))
+		fileSysUse.Write(makeRockRidgePX(0o100444, 1, 0, 0, uint32(i+2)))
+		fileSysUse.Write(nm)
+		rec, err := makeDirRecord([]byte(isoName), pf.sector, uint32(len(pf.file.Data)), false, now, fileSysUse.Bytes())
 		if err != nil {
 			return nil, err
 		}
@@ -210,6 +221,56 @@ func makeDirRecord(name []byte, extent, size uint32, isDir bool, ts time.Time, s
 	copy(rec[33:], name)
 	copy(rec[baseLen:], sysUse)
 	return rec, nil
+}
+
+const (
+	rrFlagPX byte = 0x01
+	rrFlagNM byte = 0x08
+)
+
+func makeSUSPSP() []byte {
+	return []byte{'S', 'P', 7, 1, 0xBE, 0xEF, 0}
+}
+
+func makeRockRidgeRR(flags byte) []byte {
+	return []byte{'R', 'R', 5, 1, flags}
+}
+
+func makeRockRidgePX(mode, nlink, uid, gid, ino uint32) []byte {
+	b := make([]byte, 44)
+	b[0] = 'P'
+	b[1] = 'X'
+	b[2] = 44
+	b[3] = 1
+	putBoth32(b[4:12], mode)
+	putBoth32(b[12:20], nlink)
+	putBoth32(b[20:28], uid)
+	putBoth32(b[28:36], gid)
+	putBoth32(b[36:44], ino)
+	return b
+}
+
+func makeRockRidgeER() []byte {
+	const (
+		extID  = "RRIP_1991A"
+		extDes = "THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS"
+		extSrc = "IEEE P1282"
+	)
+	total := 8 + len(extID) + len(extDes) + len(extSrc)
+	b := make([]byte, total)
+	b[0] = 'E'
+	b[1] = 'R'
+	b[2] = byte(total)
+	b[3] = 1
+	b[4] = byte(len(extID))
+	b[5] = byte(len(extDes))
+	b[6] = byte(len(extSrc))
+	b[7] = 1 // extension version
+	off := 8
+	off += copy(b[off:], extID)
+	off += copy(b[off:], extDes)
+	copy(b[off:], extSrc)
+	return b
 }
 
 func makeRockRidgeNM(name string) ([]byte, error) {
