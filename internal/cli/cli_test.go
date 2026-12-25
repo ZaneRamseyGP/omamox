@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -892,5 +894,96 @@ func TestNewCLICommands(t *testing.T) {
 	})
 	if err != nil || !lastCreateReq.Ephemeral || !lastCreateReq.GPUAccel || !strings.Contains(out, "Launched Gliff -> omamox-scratch-run") {
 		t.Fatalf("cmdRun --rm --gliff: out=%q req=%+v err=%v", out, lastCreateReq, err)
+	}
+}
+
+func TestRunEphemeralCleanupOnCancelAndError(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		forceStops []string
+		deletes    []string
+		failGliff  bool
+		sshReady   bool
+		vmExists   bool
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+			var req model.CreateVMRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			vmExists = true
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(model.VM{Name: req.Name, State: model.StateRunning, Ephemeral: req.Ephemeral, Mode: req.Mode, Preset: req.Preset})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/vms/") && strings.HasSuffix(r.URL.Path, "/ssh-ready"):
+			_ = json.NewEncoder(w).Encode(api.SSHReadyStatus{Ready: sshReady})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/vms/"):
+			if !vmExists {
+				http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+				return
+			}
+			name := strings.TrimPrefix(r.URL.Path, "/api/v1/vms/")
+			_ = json.NewEncoder(w).Encode(model.VM{Name: name, State: model.StateRunning, Ephemeral: true})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/stop"):
+			name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/vms/"), "/stop")
+			if r.URL.Query().Get("force") == "true" {
+				forceStops = append(forceStops, name)
+			}
+			_ = json.NewEncoder(w).Encode(model.VM{Name: name, State: model.StateStopped})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/vms/"):
+			name := strings.TrimPrefix(r.URL.Path, "/api/v1/vms/")
+			vmExists = false
+			deletes = append(deletes, name)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/gliff"):
+			if failGliff {
+				http.Error(w, `{"error":"gliff crashed"}`, http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(model.GliffInfo{GliffAvailable: true, Launched: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := config.Config{ListenAddr: ts.URL}
+	client := api.NewClient(cfg, ts.URL)
+
+	// 1. Ctrl+C (canceled context) during waitForVMSSH cleans up ephemeral VM immediately via force stop + delete.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+	}()
+	err := cmdRunWithContext(ctx, "", client, []string{"scratch-ctrlc", "--rm", "--wait-timeout", "5s"})
+	if ec, ok := err.(exitCodeError); !ok || ec.code != 130 {
+		t.Fatalf("expected exitCodeError{130} on cancel, got %T %v", err, err)
+	}
+	mu.Lock()
+	gotStops := append([]string(nil), forceStops...)
+	gotDeletes := append([]string(nil), deletes...)
+	mu.Unlock()
+	if len(gotStops) != 1 || gotStops[0] != "scratch-ctrlc" || len(gotDeletes) != 1 || gotDeletes[0] != "scratch-ctrlc" {
+		t.Fatalf("expected force stop & delete of scratch-ctrlc, got stops=%v deletes=%v", gotStops, gotDeletes)
+	}
+
+	// 2. Gliff launch error with --rm cleans up ephemeral VM immediately via force stop + delete.
+	mu.Lock()
+	forceStops, deletes = nil, nil
+	sshReady, failGliff = true, true
+	mu.Unlock()
+	if err := cmdRunWithContext(context.Background(), "", client, []string{"scratch-gliff-err", "--rm", "--gliff"}); err == nil {
+		t.Fatal("expected error when LaunchGliff fails")
+	}
+	mu.Lock()
+	gotStops = append([]string(nil), forceStops...)
+	gotDeletes = append([]string(nil), deletes...)
+	mu.Unlock()
+	if len(gotStops) != 1 || gotStops[0] != "scratch-gliff-err" || len(gotDeletes) != 1 || gotDeletes[0] != "scratch-gliff-err" {
+		t.Fatalf("expected force stop & delete of scratch-gliff-err, got stops=%v deletes=%v", gotStops, gotDeletes)
 	}
 }

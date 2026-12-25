@@ -2,6 +2,7 @@ package qr
 
 import (
 	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -308,4 +309,48 @@ func decodeMatrixAndVerifyRS(t *testing.T, m *matrix, mask int) string {
 		out[i] = byte(readBits(4+countBits+i*8, 8))
 	}
 	return string(out)
+}
+
+func TestRenderSVGDecodesWithZBar(t *testing.T) {
+	rsvgBin, err1 := exec.LookPath("rsvg-convert")
+	zbarBin, err2 := exec.LookPath("zbarimg")
+	if err1 != nil || err2 != nil {
+		t.Skip("rsvg-convert and zbarimg not both available in PATH")
+	}
+
+	urls := []struct {
+		name string
+		text string
+	}{
+		{"short", "https://a.co"},
+		{"medium_unlock", "https://mbu-a2.tail32f559.ts.net/#unlock=" + strings.Repeat("a1b2c3d4", 8)},
+		{"long_180b", "https://omamox-workstation-01.tail32f559.ts.net/dashboard/instances/dev-box-alpha/#unlock=" + strings.Repeat("0123456789", 9)},
+		{"v10_210b", "https://omamox-workstation-01.tail32f559.ts.net/#unlock=" + strings.Repeat("abcdef0123456789", 9) + "&mode=tiny"},
+	}
+
+	for _, tc := range urls {
+		t.Run(tc.name, func(t *testing.T) {
+			svg, err := RenderSVG(tc.text)
+			if err != nil {
+				t.Fatalf("RenderSVG(%q): %v", tc.text, err)
+			}
+			rsvg := exec.Command(rsvgBin, "-w", "420", "-f", "png")
+			rsvg.Stdin = strings.NewReader(svg)
+			pngBytes, err := rsvg.Output()
+			if err != nil {
+				t.Fatalf("rsvg-convert failed: %v", err)
+			}
+
+			zbar := exec.Command(zbarBin, "--raw", "-q", "-")
+			zbar.Stdin = strings.NewReader(string(pngBytes))
+			decodedRaw, err := zbar.Output()
+			if err != nil {
+				t.Fatalf("zbarimg failed to decode rendered QR (%d bytes): %v", len(tc.text), err)
+			}
+			got := strings.TrimRight(string(decodedRaw), "\r\n")
+			if got != tc.text {
+				t.Fatalf("zbarimg decode mismatch:\ngot:  %q\nwant: %q", got, tc.text)
+			}
+		})
+	}
 }

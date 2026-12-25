@@ -99,7 +99,7 @@ func RenderCSSFromFile(path string) string {
 
 	accent := pickColor(colors, []string{"accent", "blue", "color4", "color12"}, "#7aa2f7")
 	cyan := pickColor(colors, []string{"cyan", "color6", "color14"}, "#2ac3de")
-	green := pickColor(colors, []string{"green", "color2", "color10"}, "#9ece6a")
+	green := pickGreenColor(colors, accent)
 	amber := pickColor(colors, []string{"yellow", "orange", "color3", "color11"}, "#e0af68")
 	red := pickColor(colors, []string{"red", "color1", "color9"}, "#f7768e")
 	purple := pickColor(colors, []string{"magenta", "color5", "color13"}, "#bb9af7")
@@ -189,6 +189,55 @@ func pickColor(colors map[string]string, keys []string, fallback string) string 
 		}
 	}
 	return fallback
+}
+
+// pickGreenColor selects a legible green status color from the theme palette,
+// falling back to a crisp green whenever the theme's green/color2 matches accent
+// or has a non-green hue (e.g. amber/monochrome themes where green = #ff9f0a).
+func pickGreenColor(colors map[string]string, accent string) string {
+	for _, k := range []string{"green", "color2", "bright_green", "color10"} {
+		if v, ok := colors[k]; ok && isDistinctGreen(v, accent) {
+			return v
+		}
+	}
+	if !strings.EqualFold("#34c759", accent) {
+		return "#34c759"
+	}
+	return "#9ece6a"
+}
+
+func isDistinctGreen(hex, accent string) bool {
+	if strings.EqualFold(hex, accent) {
+		return false
+	}
+	h, s, _ := rgbToHSL(parseHex(hex))
+	return s >= 0.15 && h >= 80 && h <= 170
+}
+
+func rgbToHSL(c rgb) (h, s, l float64) {
+	r := float64(c.r) / 255.0
+	g := float64(c.g) / 255.0
+	b := float64(c.b) / 255.0
+	maxC := max(r, max(g, b))
+	minC := min(r, min(g, b))
+	l = (maxC + minC) / 2.0
+	d := maxC - minC
+	if d == 0 {
+		return 0, 0, l
+	}
+	s = d / (1 - math.Abs(2*l-1))
+	switch maxC {
+	case r:
+		h = 60 * math.Mod((g-b)/d, 6)
+	case g:
+		h = 60 * ((b-r)/d + 2)
+	default:
+		h = 60 * ((r-g)/d + 4)
+	}
+	if h < 0 {
+		h += 360
+	}
+	return h, s, l
 }
 
 type rgb struct {

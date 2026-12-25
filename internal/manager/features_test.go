@@ -229,6 +229,113 @@ func TestStartImagePullDiskSpaceGuard(t *testing.T) {
 	}
 }
 
+func TestCancelPullJobAndCloseCleanup(t *testing.T) {
+	m, _ := newTestManager(t)
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(1024*1024))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("X"), 4096))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	// 1. CancelPullJob interrupts an active pull, cleans up temp files, and releases pending name.
+	job, err := m.StartImagePull(model.PullImageRequest{
+		URL:  srv.URL + "/slow.iso",
+		Name: "cancel-me",
+	})
+	if err != nil {
+		t.Fatalf("StartImagePull: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pull stream to start")
+	}
+
+	if err := m.CancelPullJob(job.ID); err != nil {
+		t.Fatalf("CancelPullJob: %v", err)
+	}
+	if err := m.CancelPullJob(job.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict canceling already-canceled pull, got %v", err)
+	}
+	if err := m.CancelPullJob("nonexistent"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown pull job, got %v", err)
+	}
+
+	got, err := m.GetPullJob(job.ID)
+	if err != nil || got.Status != "canceled" {
+		t.Fatalf("expected canceled job status, got %+v err=%v", got, err)
+	}
+
+	// Wait briefly for goroutine cleanup of temp file and pendingImages entry.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, _ := os.ReadDir(m.Config().ImagesDir())
+		m.catMu.Lock()
+		_, stillPending := m.pendingImages["cancel-me"]
+		m.catMu.Unlock()
+		if len(entries) == 0 && !stillPending {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if entries, _ := os.ReadDir(m.Config().ImagesDir()); len(entries) != 0 {
+		t.Fatalf("expected temp files removed after CancelPullJob, got %d entries", len(entries))
+	}
+	if _, err := m.store.GetImage("cancel-me"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("canceled pull must not register image, got err=%v", err)
+	}
+
+	// 2. Manager.Close() cancels all active pulls cleanly without leaking temp files.
+	job2, err := m.StartImagePull(model.PullImageRequest{
+		URL:  srv.URL + "/slow2.iso",
+		Name: "close-me",
+	})
+	if err != nil {
+		t.Fatalf("StartImagePull 2: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second pull stream to start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- m.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Manager.Close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Manager.Close hung waiting on active image pull")
+	}
+	if j2, err := m.GetPullJob(job2.ID); err != nil || j2.Status != "canceled" {
+		t.Fatalf("expected job2 canceled on Close(), got %+v err=%v", j2, err)
+	}
+	if entries, _ := os.ReadDir(m.Config().ImagesDir()); len(entries) != 0 {
+		t.Fatalf("expected no leftover temp files after Close(), got %d entries", len(entries))
+	}
+}
+
 func TestTailscaleOAuthPrefixServeAndLogoutOnDelete(t *testing.T) {
 	t.Setenv("OMAMOX_TAILSCALE_AUTHKEY", "")
 	m, env := newTestManager(t)
@@ -537,15 +644,18 @@ func TestCloneVMFromSnapshot(t *testing.T) {
 	env.mu.Lock()
 	calls := append([][3]string(nil), env.convertSnapshotCalls...)
 	env.mu.Unlock()
-	foundDiskConvert := false
+	foundDiskConvert, foundVarsConvert := false, false
+	branchPaths := m.VMPaths(branch.Name)
 	for _, c := range calls {
-		if c[1] == "clean-base" && c[2] == m.VMPaths(branch.Name).Disk {
+		if c[1] == "clean-base" && c[2] == branchPaths.Disk {
 			foundDiskConvert = true
-			break
+		}
+		if c[1] == "clean-base" && c[2] == branchPaths.OVMFVarsQCOW2 {
+			foundVarsConvert = true
 		}
 	}
-	if !foundDiskConvert {
-		t.Fatalf("expected convertSnapshot called for clean-base -> branch disk, got %v", calls)
+	if !foundDiskConvert || !foundVarsConvert {
+		t.Fatalf("expected convertSnapshot called for BOTH disk and OVMF_VARS.qcow2 (disk=%v vars=%v), got %v", foundDiskConvert, foundVarsConvert, calls)
 	}
 }
 
@@ -683,6 +793,11 @@ func TestExportImportRoundTripAndTraversalRejection(t *testing.T) {
 			hdr:   &tar.Header{Name: "unexpected.sh", Mode: 0o600, Size: 4, Typeflag: tar.TypeReg},
 			body:  []byte("evil"),
 		},
+		{
+			label: "huge-meta",
+			hdr:   &tar.Header{Name: "vm.json", Mode: 0o600, Size: maxExportMetaBytes + 64, Typeflag: tar.TypeReg},
+			body:  bytes.Repeat([]byte("{"), maxExportMetaBytes+64),
+		},
 	}
 	for _, tc := range badCases {
 		badPath := filepath.Join(t.TempDir(), tc.label+".tar.gz")
@@ -690,6 +805,11 @@ func TestExportImportRoundTripAndTraversalRejection(t *testing.T) {
 		if _, err := m.ImportVM(badPath, "bad-"+tc.label); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("case %s: expected ErrInvalid, got %v", tc.label, err)
 		}
+	}
+
+	// Reject invalid VM name in ExportVM before creating any temp file
+	if _, err := m.ExportVM("../escape", ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for unsafe ExportVM name, got %v", err)
 	}
 }
 

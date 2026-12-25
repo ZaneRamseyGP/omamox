@@ -1237,13 +1237,31 @@ func TestMintTailscaleOAuthKeyAndServeStatus(t *testing.T) {
 		t.Fatalf("unexpected key tags: %v", gotTags)
 	}
 
-	// Reject invalid tags or empty credentials
+	// Reject invalid tags, empty tags (required by Tailscale OAuth), or empty credentials
 	if _, err := MintTailscaleOAuthKey("", "sec", "tag:ok", true); err == nil {
 		t.Fatalf("expected error for missing client_id")
 	}
 	if _, err := MintTailscaleOAuthKey("cid", "sec", "invalid-tag", true); err == nil {
 		t.Fatalf("expected error for invalid tags")
 	}
+	if _, err := MintTailscaleOAuthKey("cid", "sec", "", true); err == nil || !strings.Contains(err.Error(), "ACL tag") {
+		t.Fatalf("expected clear ACL tag error when OAuth tags are empty, got: %v", err)
+	}
+
+	// 403 from key creation surfaces actionable scope/tag hint
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/oauth/token" {
+			_, _ = w.Write([]byte(`{"access_token":"tok"}`))
+			return
+		}
+		http.Error(w, `{"message":"tag:unowned is not permitted"}`, http.StatusForbidden)
+	}))
+	defer errSrv.Close()
+	tailscaleAPIBase = errSrv.URL
+	if _, err := MintTailscaleOAuthKey("cid", "sec", "tag:unowned", true); err == nil || !strings.Contains(err.Error(), "Auth Keys write scope") {
+		t.Fatalf("expected scope/tag guidance on HTTP 403, got: %v", err)
+	}
+	tailscaleAPIBase = srv.URL
 
 	// parseTailscaleServeStatusJSON & target port matching
 	serveJSON := []byte(`{

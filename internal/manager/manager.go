@@ -145,8 +145,10 @@ type Manager struct {
 	procMu      sync.Mutex // guards procSamples map
 	procSamples map[int]qemu.ProcSample
 
-	pullMu   sync.Mutex // guards pullJobs map
-	pullJobs map[string]*model.PullJob
+	pullMu      sync.Mutex // guards pullJobs, pullCancels, and pullClosed
+	pullJobs    map[string]*model.PullJob
+	pullCancels map[string]context.CancelFunc
+	pullClosed  bool
 
 	poolMu           sync.Mutex // serializes pool config, error, backoff, and warm trackers
 	poolCfg          model.PoolConfig
@@ -202,6 +204,7 @@ func newWithOps(cfg config.Config, ops backendOps) (*Manager, error) {
 		vmLocks:          make(map[string]*sync.Mutex),
 		procSamples:      make(map[int]qemu.ProcSample),
 		pullJobs:         make(map[string]*model.PullJob),
+		pullCancels:      make(map[string]context.CancelFunc),
 		subs:             make(map[int]chan model.Event),
 		stopCh:           make(chan struct{}),
 		poolWarming:      make(map[string]context.CancelFunc),
@@ -307,10 +310,11 @@ func (m *Manager) StartAutoStartVMs() {
 	}()
 }
 
-// Close shuts down background reconciliation and auto-start tasks cleanly.
+// Close shuts down background reconciliation, active image pulls, and auto-start tasks cleanly.
 func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
 		close(m.stopCh)
+		m.cancelAllPulls()
 		m.wg.Wait()
 		m.subMu.Lock()
 		for id, ch := range m.subs {
@@ -2109,17 +2113,22 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 			if snapName != "" && srcPaths.OVMFVarsQCOW2 != "" {
 				if _, err := os.Stat(srcPaths.OVMFVarsQCOW2); err == nil {
 					if m.diskHasSnapshot(srcPaths.OVMFVarsQCOW2, snapName) {
-						if cerr := m.convertSnapshot(srcPaths.OVMFVarsQCOW2, snapName, dstPaths.OVMFVarsQCOW2); cerr == nil {
-							return nil
+						if cerr := m.convertSnapshot(srcPaths.OVMFVarsQCOW2, snapName, dstPaths.OVMFVarsQCOW2); cerr != nil {
+							return fmt.Errorf("branch OVMF_VARS from snapshot %q: %w", snapName, cerr)
 						}
+						return nil
 					}
-					_ = qemu.CopyFile(srcPaths.OVMFVarsQCOW2, dstPaths.OVMFVarsQCOW2)
+					if cerr := qemu.CopyFile(srcPaths.OVMFVarsQCOW2, dstPaths.OVMFVarsQCOW2); cerr != nil {
+						return fmt.Errorf("copy OVMF_VARS.qcow2: %w", cerr)
+					}
 					return nil
 				}
 			}
 			for _, pair := range [][2]string{{srcPaths.OVMFVarsQCOW2, dstPaths.OVMFVarsQCOW2}, {srcPaths.OVMFVars, dstPaths.OVMFVars}} {
 				if _, err := os.Stat(pair[0]); err == nil {
-					_ = qemu.CopyFile(pair[0], pair[1])
+					if cerr := qemu.CopyFile(pair[0], pair[1]); cerr != nil {
+						return fmt.Errorf("copy %s: %w", filepath.Base(pair[0]), cerr)
+					}
 				}
 			}
 			return nil

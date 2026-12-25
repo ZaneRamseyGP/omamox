@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -454,7 +455,9 @@ func cmdNew(client *api.Client, args []string) error {
 	elapsed := time.Since(startedAt)
 	if *asJSON {
 		if *wait && !*noStart {
-			if err := waitForVMSSH(client, vm, *waitTimeout, true); err != nil {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := waitForVMSSH(ctx, client, vm, *waitTimeout, true); err != nil {
 				return err
 			}
 			if latest, err := client.GetVM(vm.Name); err == nil {
@@ -492,7 +495,9 @@ func cmdNew(client *api.Client, args []string) error {
 	fmt.Printf("  Web UI: %s/#vm/%s/terminal\n", client.WebURL(), url.PathEscape(vm.Name))
 
 	if *wait && !*noStart {
-		return waitForVMSSH(client, vm, *waitTimeout, false)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return waitForVMSSH(ctx, client, vm, *waitTimeout, false)
 	}
 	return nil
 }
@@ -515,6 +520,12 @@ func splitDoubleDash(args []string) (before, after []string, hasDash bool) {
 }
 
 func cmdRun(addrOverride string, client *api.Client, args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return cmdRunWithContext(ctx, addrOverride, client, args)
+}
+
+func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Client, args []string) error {
 	before, extraCmd, _ := splitDoubleDash(args)
 
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
@@ -574,28 +585,40 @@ func cmdRun(addrOverride string, client *api.Client, args []string) error {
 		fmt.Fprintf(os.Stderr, "Started %s (%s, %s) in %s\n", vm.Name, vmMode(vm), vm.Preset, formatDuration(elapsed))
 	}
 
-	cleanup := func() {
+	var cleanupOnce sync.Once
+	cleanup := func(forceFirst bool) {
 		if !*rm {
 			return
 		}
-		_, _ = client.StopVM(vm.Name, false)
-		// If still present (e.g. force-needed or non-ephemeral backend), ensure clean removal.
-		if _, err := client.GetVM(vm.Name); err == nil {
-			_, _ = client.StopVM(vm.Name, true)
-			_ = client.DeleteVM(vm.Name)
-		}
-		fmt.Fprintf(os.Stderr, "Cleaned up ephemeral instance %s\n", vm.Name)
+		cleanupOnce.Do(func() {
+			if forceFirst {
+				_, _ = client.StopVM(vm.Name, true)
+			} else {
+				_, _ = client.StopVM(vm.Name, false)
+			}
+			// If still present (e.g. graceful timed out or backend didn't auto-delete), ensure clean removal.
+			if _, err := client.GetVM(vm.Name); err == nil {
+				if !forceFirst {
+					_, _ = client.StopVM(vm.Name, true)
+				}
+				_ = client.DeleteVM(vm.Name)
+			}
+			fmt.Fprintf(os.Stderr, "Cleaned up ephemeral instance %s\n", vm.Name)
+		})
 	}
 
-	if err := waitForVMSSH(client, vm, *waitTimeout, true); err != nil {
-		cleanup()
+	if err := waitForVMSSH(ctx, client, vm, *waitTimeout, true); err != nil {
+		cleanup(true)
+		if errors.Is(err, context.Canceled) {
+			return exitCodeError{code: 130}
+		}
 		return err
 	}
 
 	if *gliff {
 		info, err := client.LaunchGliff(vm.Name, false)
 		if err != nil {
-			cleanup()
+			cleanup(true)
 			return err
 		}
 		if info.Launched {
@@ -611,8 +634,12 @@ func cmdRun(addrOverride string, client *api.Client, args []string) error {
 		return nil
 	}
 
-	defer cleanup()
-	return runVMSSH(client, vm, extraCmd)
+	runErr := runVMSSH(ctx, client, vm, extraCmd)
+	cleanup(ctx.Err() != nil || runErr != nil)
+	if ctx.Err() != nil {
+		return exitCodeError{code: 130}
+	}
+	return runErr
 }
 
 func cmdList(client *api.Client, args []string) error {
@@ -774,7 +801,9 @@ func cmdStart(client *api.Client, args []string) error {
 	}
 	fmt.Printf("Started %s in %s (%s)\n", vm.Name, formatDuration(time.Since(startedAt)), vm.State)
 	if *wait {
-		return waitForVMSSH(client, vm, *waitTimeout, false)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return waitForVMSSH(ctx, client, vm, *waitTimeout, false)
 	}
 	return nil
 }
@@ -869,10 +898,10 @@ func cmdSSH(addrOverride string, client *api.Client, args []string) error {
 	if vm.NetworkMode == "bridge" && len(vm.GuestIPs) == 0 {
 		return fmt.Errorf("guest IP for bridge-mode instance %q not yet reported by qemu-guest-agent (wait a few seconds or run 'omamox console %s')", vm.Name, vm.Name)
 	}
-	return runVMSSH(client, vm, extra)
+	return runVMSSH(context.Background(), client, vm, extra)
 }
 
-func runVMSSH(client *api.Client, vm *model.VM, extra []string) error {
+func runVMSSH(ctx context.Context, client *api.Client, vm *model.VM, extra []string) error {
 	keyInfo, err := client.SSHKeyInfo()
 	if err != nil {
 		return err
@@ -889,7 +918,7 @@ func runVMSSH(client *api.Client, vm *model.VM, extra []string) error {
 	sshArgs = append(sshArgs, "omamox-"+vm.Name)
 	sshArgs = append(sshArgs, extra...)
 
-	cmd := exec.Command(sshBin, sshArgs...)
+	cmd := exec.CommandContext(ctx, sshBin, sshArgs...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
@@ -1312,29 +1341,34 @@ func cmdExport(client *api.Client, args []string) error {
 	}
 
 	dest = expandHome(dest)
-	if dir := filepath.Dir(dest); dir != "" && dir != "." {
+	dir := filepath.Dir(dest)
+	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	tmpPath := dest + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, ".export-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmpPath := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	if err := client.ExportVMToWriter(vmName, f); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := os.Rename(tmpPath, dest); err != nil {
-		_ = os.Remove(tmpPath)
 		return err
 	}
+	renamed = true
 	sizeStr := ""
 	if st, err := os.Stat(dest); err == nil {
 		sizeStr = fmt.Sprintf(" (%s)", formatBytes(uint64(st.Size())))
@@ -1583,10 +1617,24 @@ func cmdImagePull(client *api.Client, args []string) error {
 		}
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	cur := job
 	for cur.Status == "running" || cur.Status == "" {
 		printProgress(cur)
-		time.Sleep(250 * time.Millisecond)
+		timer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = client.CancelPullJob(cur.ID)
+			if isTTY {
+				fmt.Fprint(os.Stdout, "\r\x1b[2K")
+			}
+			fmt.Fprintf(os.Stderr, "Canceled image pull %q\n", cur.Name)
+			return exitCodeError{code: 130}
+		case <-timer.C:
+		}
 		next, err := client.GetPullJob(cur.ID)
 		if err != nil {
 			if isTTY {
@@ -1600,7 +1648,10 @@ func cmdImagePull(client *api.Client, args []string) error {
 	if isTTY {
 		fmt.Fprint(os.Stdout, "\r\x1b[2K")
 	}
-	if cur.Status == "error" {
+	if cur.Status == "canceled" {
+		return fmt.Errorf("pull image %q was canceled", cur.Name)
+	}
+	if cur.Status != "done" {
 		msg := cur.Error
 		if msg == "" {
 			msg = "unknown error"
@@ -1817,26 +1868,8 @@ func cmdTailscale(client *api.Client, args []string) error {
 			return errors.New("usage: omamox tailscale set-key <auth-key> [--tags tag:omarchy] [--prefix host1] [--no-ssh]")
 		}
 
-		setFlags := map[string]bool{}
-		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
-
-		req := model.UpdateTailscaleRequest{
-			AuthKey:     strings.TrimSpace(fs.Arg(0)),
-			DefaultTags: strings.TrimSpace(*tags),
-		}
-		if !setFlags["tags"] {
-			if cur, err := client.TailscaleStatus(); err == nil {
-				req.DefaultTags = cur.DefaultTags
-			}
-		}
-		if setFlags["prefix"] {
-			p := strings.TrimSpace(*prefix)
-			req.HostnamePrefix = &p
-		}
-		if setFlags["no-ssh"] {
-			v := !*noSSH
-			req.TailscaleSSH = &v
-		}
+		req := model.UpdateTailscaleRequest{AuthKey: strings.TrimSpace(fs.Arg(0))}
+		applyTailscaleOptionFlags(client, fs, &req, *tags, *prefix, *noSSH)
 
 		st, err := client.SetTailscaleConfig(req)
 		if err != nil {
@@ -1880,27 +1913,11 @@ func cmdTailscale(client *api.Client, args []string) error {
 			return errors.New("OAuth client secret required: set OMAMOX_TAILSCALE_OAUTH_SECRET, pipe via stdin, or pass as second argument")
 		}
 
-		setFlags := map[string]bool{}
-		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
-
 		req := model.UpdateTailscaleRequest{
 			OAuthClientID:     clientID,
 			OAuthClientSecret: clientSecret,
-			DefaultTags:       strings.TrimSpace(*tags),
 		}
-		if !setFlags["tags"] {
-			if cur, err := client.TailscaleStatus(); err == nil {
-				req.DefaultTags = cur.DefaultTags
-			}
-		}
-		if setFlags["prefix"] {
-			p := strings.TrimSpace(*prefix)
-			req.HostnamePrefix = &p
-		}
-		if setFlags["no-ssh"] {
-			v := !*noSSH
-			req.TailscaleSSH = &v
-		}
+		applyTailscaleOptionFlags(client, fs, &req, *tags, *prefix, *noSSH)
 
 		st, err := client.SetTailscaleConfig(req)
 		if err != nil {
@@ -2005,6 +2022,25 @@ func cmdTailscale(client *api.Client, args []string) error {
 
 	default:
 		return fmt.Errorf("unknown tailscale subcommand %q (expected status, set-oauth, set-key, set-prefix, serve, clear-key)", sub)
+	}
+}
+
+func applyTailscaleOptionFlags(client *api.Client, fs *flag.FlagSet, req *model.UpdateTailscaleRequest, tags, prefix string, noSSH bool) {
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	if setFlags["tags"] {
+		req.DefaultTags = strings.TrimSpace(tags)
+	} else if cur, err := client.TailscaleStatus(); err == nil {
+		req.DefaultTags = cur.DefaultTags
+	}
+	if setFlags["prefix"] {
+		p := strings.TrimSpace(prefix)
+		req.HostnamePrefix = &p
+	}
+	if setFlags["no-ssh"] {
+		v := !noSSH
+		req.TailscaleSSH = &v
 	}
 }
 
@@ -2654,13 +2690,16 @@ func normalizeWebURL(listenAddr string) string {
 	if strings.HasPrefix(listenAddr, "0.0.0.0:") {
 		return "http://127.0.0.1:" + strings.TrimPrefix(listenAddr, "0.0.0.0:")
 	}
+	if strings.HasPrefix(listenAddr, "[::]:") {
+		return "http://127.0.0.1:" + strings.TrimPrefix(listenAddr, "[::]:")
+	}
 	if strings.HasPrefix(listenAddr, ":") {
 		return "http://127.0.0.1" + listenAddr
 	}
 	return "http://" + listenAddr
 }
 
-func waitForVMSSH(client *api.Client, vm *model.VM, timeout time.Duration, quiet bool) error {
+func waitForVMSSH(ctx context.Context, client *api.Client, vm *model.VM, timeout time.Duration, quiet bool) error {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -2669,6 +2708,9 @@ func waitForVMSSH(client *api.Client, vm *model.VM, timeout time.Duration, quiet
 	cur := vm
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if latest, err := client.GetVM(cur.Name); err == nil {
 			cur = latest
 		}
@@ -2685,7 +2727,13 @@ func waitForVMSSH(client *api.Client, vm *model.VM, timeout time.Duration, quiet
 			return fmt.Errorf("timed out after %s waiting for %s SSH (try 'omamox console %s' or 'omamox logs %s')",
 				formatDuration(timeout), cur.Name, cur.Name, cur.Name)
 		}
-		time.Sleep(200 * time.Millisecond)
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 

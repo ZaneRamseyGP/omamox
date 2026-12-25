@@ -146,6 +146,12 @@ func TestRealQEMULifecycleSnapshotsCloneExport(t *testing.T) {
 	if info, err := qemu.InspectDisk(branchPaths.Disk); err != nil || info.Format != "qcow2" {
 		t.Fatalf("expected valid qcow2 disk on branched VM, got info=%+v err=%v", info, err)
 	}
+	if info, err := qemu.InspectDisk(branchPaths.OVMFVarsQCOW2); err != nil || info.Format != "qcow2" {
+		t.Fatalf("expected valid branched qcow2 OVMF_VARS on branched VM, got info=%+v err=%v", info, err)
+	}
+	if varsSnaps, err := qemu.ListDiskSnapshots(branchPaths.OVMFVarsQCOW2); err != nil || len(varsSnaps) != 0 {
+		t.Fatalf("expected clean branched OVMF_VARS.qcow2 with 0 leftover snapshots, got %+v err=%v", varsSnaps, err)
+	}
 	verifySeedISOWithBSDTar(t, branchPaths.SeedISO)
 
 	// 7. Portable ExportVM + ImportVM round-trip.

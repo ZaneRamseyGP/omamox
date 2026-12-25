@@ -20,6 +20,8 @@ var tailscaleAPIBase = "https://api.tailscale.com"
 
 var tailscaleHTTPClient = &http.Client{Timeout: 15 * time.Second}
 
+const maxTailscaleResponseBytes = 64 * 1024
+
 // MintTailscaleOAuthKey exchanges Tailscale OAuth client credentials for an access token
 // and mints a single-use, preauthorized auth key (optionally ephemeral and ACL-tagged).
 func MintTailscaleOAuthKey(clientID, clientSecret, tags string, ephemeral bool) (string, error) {
@@ -29,14 +31,14 @@ func MintTailscaleOAuthKey(clientID, clientSecret, tags string, ephemeral bool) 
 		return "", fmt.Errorf("tailscale OAuth client_id and client_secret are required")
 	}
 
-	var tagList []string
-	if strings.TrimSpace(tags) != "" {
-		validated, err := ValidateTailscaleTags(tags)
-		if err != nil {
-			return "", err
-		}
-		tagList = strings.Split(validated, ",")
+	validated, err := ValidateTailscaleTags(tags)
+	if err != nil {
+		return "", err
 	}
+	if validated == "" {
+		return "", fmt.Errorf("tailscale OAuth requires at least one ACL tag (e.g. tag:omamox); configure with 'omamox tailscale set-oauth <id> --tags tag:omamox' or pass --tailscale-tags")
+	}
+	tagList := strings.Split(validated, ",")
 
 	base := strings.TrimRight(tailscaleAPIBase, "/")
 
@@ -56,8 +58,11 @@ func MintTailscaleOAuthKey(clientID, clientSecret, tags string, ephemeral bool) 
 	if err != nil {
 		return "", fmt.Errorf("tailscale oauth token request failed: %w", err)
 	}
-	tokenBody, _ := io.ReadAll(io.LimitReader(tokenResp.Body, 64*1024))
+	tokenBody, readErr := io.ReadAll(io.LimitReader(tokenResp.Body, maxTailscaleResponseBytes))
 	tokenResp.Body.Close()
+	if readErr != nil {
+		return "", fmt.Errorf("read tailscale oauth token response: %w", readErr)
+	}
 	if tokenResp.StatusCode < 200 || tokenResp.StatusCode >= 300 {
 		return "", fmt.Errorf("tailscale oauth token failed (HTTP %d): %s", tokenResp.StatusCode, strings.TrimSpace(string(tokenBody)))
 	}
@@ -109,10 +114,17 @@ func MintTailscaleOAuthKey(clientID, clientSecret, tags string, ephemeral bool) 
 	if err != nil {
 		return "", fmt.Errorf("tailscale create key request failed: %w", err)
 	}
-	keyBody, _ := io.ReadAll(io.LimitReader(keyResp.Body, 64*1024))
+	keyBody, readErr := io.ReadAll(io.LimitReader(keyResp.Body, maxTailscaleResponseBytes))
 	keyResp.Body.Close()
+	if readErr != nil {
+		return "", fmt.Errorf("read tailscale create key response: %w", readErr)
+	}
 	if keyResp.StatusCode < 200 || keyResp.StatusCode >= 300 {
-		return "", fmt.Errorf("tailscale create key failed (HTTP %d): %s", keyResp.StatusCode, strings.TrimSpace(string(keyBody)))
+		detail := strings.TrimSpace(string(keyBody))
+		if keyResp.StatusCode == http.StatusBadRequest || keyResp.StatusCode == http.StatusForbidden {
+			return "", fmt.Errorf("tailscale create key failed (HTTP %d): %s (ensure the OAuth client has Auth Keys write scope and owns %s)", keyResp.StatusCode, detail, validated)
+		}
+		return "", fmt.Errorf("tailscale create key failed (HTTP %d): %s", keyResp.StatusCode, detail)
 	}
 
 	var keyData struct {

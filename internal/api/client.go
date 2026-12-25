@@ -102,16 +102,8 @@ func (c *Client) WebURL() string { return c.webURL }
 
 func normalizeHTTPURL(addr string) string {
 	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		addr = config.DefaultListenAddr
-	}
 	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
-		if strings.HasPrefix(addr, "0.0.0.0:") {
-			addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
-		} else if strings.HasPrefix(addr, ":") {
-			addr = "127.0.0.1" + addr
-		}
-		addr = "http://" + addr
+		addr = "http://" + localListenHostPort(addr)
 	}
 	return strings.TrimRight(addr, "/")
 }
@@ -409,6 +401,10 @@ func (c *Client) ListPullJobs() ([]*model.PullJob, error) {
 
 func (c *Client) GetPullJob(id string) (*model.PullJob, error) {
 	return doPtr[model.PullJob](c, false, http.MethodGet, "/api/v1/images/pulls/"+url.PathEscape(id), nil)
+}
+
+func (c *Client) CancelPullJob(id string) error {
+	return c.doWithClient(c.httpClient, http.MethodDelete, "/api/v1/images/pulls/"+url.PathEscape(id), nil, nil)
 }
 
 func (c *Client) DeleteImage(name string) error {

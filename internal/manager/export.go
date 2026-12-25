@@ -71,6 +71,13 @@ func (m *Manager) ExportVMToWriter(name string, w io.Writer) error {
 
 	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = tw.Close()
+			_ = gz.Close()
+		}
+	}()
 
 	now := time.Now().UTC()
 	if err := tw.WriteHeader(&tar.Header{
@@ -80,32 +87,25 @@ func (m *Manager) ExportVMToWriter(name string, w io.Writer) error {
 		ModTime:  now,
 		Typeflag: tar.TypeReg,
 	}); err != nil {
-		_ = tw.Close()
-		_ = gz.Close()
 		return fmt.Errorf("write vm.json header: %w", err)
 	}
 	if _, err := tw.Write(metaBytes); err != nil {
-		_ = tw.Close()
-		_ = gz.Close()
 		return fmt.Errorf("write vm.json: %w", err)
 	}
 
 	if err := writeTarFile(tw, paths.Disk, "disk.qcow2"); err != nil {
-		_ = tw.Close()
-		_ = gz.Close()
 		return fmt.Errorf("write disk.qcow2: %w", err)
 	}
 
 	if paths.OVMFVarsQCOW2 != "" {
 		if fi, err := os.Stat(paths.OVMFVarsQCOW2); err == nil && fi.Mode().IsRegular() {
 			if err := writeTarFile(tw, paths.OVMFVarsQCOW2, "OVMF_VARS.qcow2"); err != nil {
-				_ = tw.Close()
-				_ = gz.Close()
 				return fmt.Errorf("write OVMF_VARS.qcow2: %w", err)
 			}
 		}
 	}
 
+	closed = true
 	if err := tw.Close(); err != nil {
 		_ = gz.Close()
 		return fmt.Errorf("close tar writer: %w", err)
@@ -119,6 +119,9 @@ func (m *Manager) ExportVMToWriter(name string, w io.Writer) error {
 // ExportVM exports a stopped VM to a .tar.gz file on disk (defaulting into cfg.ExportsDir())
 // and returns the final archive path.
 func (m *Manager) ExportVM(name, destPath string) (string, error) {
+	if err := validateName(name, "vm name"); err != nil {
+		return "", err
+	}
 	target := strings.TrimSpace(destPath)
 	if target == "" {
 		if err := os.MkdirAll(m.cfg.ExportsDir(), 0o700); err != nil {
@@ -468,8 +471,16 @@ func validateArchiveEntry(hdr *tar.Header) (string, error) {
 	if hdr.Typeflag != tar.TypeReg {
 		return "", fmt.Errorf("%w: unsupported archive entry type %d for %q", ErrInvalid, hdr.Typeflag, raw)
 	}
+	if hdr.Size < 0 {
+		return "", fmt.Errorf("%w: negative size for archive entry %q", ErrInvalid, raw)
+	}
 	switch raw {
-	case "vm.json", "disk.qcow2", "OVMF_VARS.qcow2":
+	case "vm.json":
+		if hdr.Size > maxExportMetaBytes {
+			return "", fmt.Errorf("%w: vm.json exceeds maximum size", ErrInvalid)
+		}
+		return raw, nil
+	case "disk.qcow2", "OVMF_VARS.qcow2":
 		return raw, nil
 	default:
 		return "", fmt.Errorf("%w: unexpected archive entry %q", ErrInvalid, raw)
@@ -518,5 +529,9 @@ func extractRegularFile(r io.Reader, dstPath string) error {
 		_ = os.Remove(dstPath)
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return nil
 }

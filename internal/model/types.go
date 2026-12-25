@@ -366,7 +366,7 @@ type PullJob struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
 	URL        string     `json:"url"`
-	Status     string     `json:"status"` // "running", "done", "error"
+	Status     string     `json:"status"` // "running", "done", "error", "canceled"
 	BytesDone  int64      `json:"bytes_done"`
 	BytesTotal int64      `json:"bytes_total"`
 	Percent    float64    `json:"percent"`

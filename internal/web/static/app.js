@@ -552,6 +552,8 @@
     if (prevStatus !== 'done' && job.status === 'done') {
       toast(`Downloaded image "${job.name}"`, 'success');
       refreshImages();
+    } else if (prevStatus !== 'canceled' && job.status === 'canceled') {
+      toast(`Canceled download "${job.name}"`, 'info');
     } else if (prevStatus !== 'error' && job.status === 'error') {
       toast(`Image pull "${job.name}" failed: ${job.error || 'unknown error'}`, 'error', 5000);
     }
@@ -723,6 +725,15 @@
     enterLockedState();
   }
 
+  function bindPasswordToggle(inputEl, btnEl) {
+    if (!inputEl || !btnEl) return;
+    btnEl.addEventListener('click', () => {
+      const showing = inputEl.type === 'text';
+      inputEl.type = showing ? 'password' : 'text';
+      btnEl.textContent = showing ? 'Show' : 'Hide';
+    });
+  }
+
   function bindAuthUI() {
     const form = document.getElementById('auth-unlock-form');
     const input = document.getElementById('auth-token-input');
@@ -731,13 +742,7 @@
     const unlockBtn = document.getElementById('auth-unlock-btn');
     const lockBtn = document.getElementById('sidebar-lock-btn');
 
-    if (eyeBtn && input) {
-      eyeBtn.addEventListener('click', () => {
-        const showing = input.type === 'text';
-        input.type = showing ? 'password' : 'text';
-        eyeBtn.textContent = showing ? 'Show' : 'Hide';
-      });
-    }
+    bindPasswordToggle(input, eyeBtn);
 
     if (form && input && unlockBtn) {
       form.addEventListener('submit', async (e) => {
@@ -2905,9 +2910,27 @@
               const pct = status === 'done'
                 ? 100
                 : Math.min(100, Math.max(0, typeof job.percent === 'number' ? job.percent : 0));
-              const badgeCls = status === 'done' ? 'badge-green' : status === 'error' ? 'badge-rose' : 'badge-cyan';
-              const badgeTxt = status === 'done' ? 'Complete' : status === 'error' ? 'Failed' : 'Downloading';
-              const fillCls = status === 'done' ? 'green' : status === 'error' ? 'danger' : 'cyan';
+              const badgeCls = status === 'done'
+                ? 'badge-green'
+                : status === 'canceled'
+                  ? 'badge-amber'
+                  : status === 'error'
+                    ? 'badge-rose'
+                    : 'badge-cyan';
+              const badgeTxt = status === 'done'
+                ? 'Complete'
+                : status === 'canceled'
+                  ? 'Canceled'
+                  : status === 'error'
+                    ? 'Failed'
+                    : 'Downloading';
+              const fillCls = status === 'done'
+                ? 'green'
+                : status === 'canceled'
+                  ? 'warn'
+                  : status === 'error'
+                    ? 'danger'
+                    : 'cyan';
               const bytesText = job.bytes_total > 0
                 ? `${formatBytes(job.bytes_done || 0)} / ${formatBytes(job.bytes_total)}`
                 : `${formatBytes(job.bytes_done || 0)}`;
@@ -2920,9 +2943,9 @@
                     </div>
                     <div style="display:flex;align-items:center;gap:8px">
                       <span class="mono" style="font-size:12px;color:var(--text-strong)">${pct.toFixed(1)}%</span>
-                      ${status !== 'running'
-                        ? `<button type="button" class="btn btn-ghost btn-xs" data-dismiss-pull="${esc(key)}" title="Dismiss">✕</button>`
-                        : ''}
+                      ${status === 'running' && job.id
+                        ? `<button type="button" class="btn btn-danger btn-xs" data-cancel-pull="${esc(job.id)}" title="Cancel download">Cancel</button>`
+                        : `<button type="button" class="btn btn-ghost btn-xs" data-dismiss-pull="${esc(key)}" title="Dismiss">✕</button>`}
                     </div>
                   </div>
                   <div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${pct.toFixed(1)}%"></div></div>
@@ -2930,7 +2953,7 @@
                     <span>${esc(bytesText)}</span>
                     ${job.url ? `<span class="pull-job-url" title="${esc(job.url)}">${esc(job.url)}</span>` : ''}
                   </div>
-                  ${job.error ? `<div class="vm-error-banner">${esc(job.error)}</div>` : ''}
+                  ${job.error && status !== 'canceled' ? `<div class="vm-error-banner">${esc(job.error)}</div>` : ''}
                 </div>
               `;
             })
@@ -2942,6 +2965,16 @@
 
   function bindPullJobsEvents(root) {
     if (!root) return;
+    root.querySelectorAll('[data-cancel-pull]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.cancelPull;
+        if (!id) return;
+        withBusyButton(btn, 'Canceling...', async () => {
+          await api('DELETE', `/api/v1/images/pulls/${encodeURIComponent(id)}`);
+          await refreshImages();
+        }, 'Cancel failed');
+      });
+    });
     root.querySelectorAll('[data-dismiss-pull]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.dismissedPullIds.add(btn.dataset.dismissPull);
@@ -3655,18 +3688,10 @@ gliff omarchy@${prefix ? `${esc(prefix)}-` : ''}dev1${hostTailnet ? `.${esc(host
     }
 
     const oauthSecretInput = ws.querySelector('#ts-oauth-secret');
-    ws.querySelector('#ts-oauth-eye')?.addEventListener('click', (e) => {
-      const showing = oauthSecretInput.type === 'text';
-      oauthSecretInput.type = showing ? 'password' : 'text';
-      e.target.textContent = showing ? 'Show' : 'Hide';
-    });
+    bindPasswordToggle(oauthSecretInput, ws.querySelector('#ts-oauth-eye'));
 
     const keyInput = ws.querySelector('#ts-auth-key');
-    ws.querySelector('#ts-key-eye')?.addEventListener('click', (e) => {
-      const showing = keyInput.type === 'text';
-      keyInput.type = showing ? 'password' : 'text';
-      e.target.textContent = showing ? 'Show' : 'Hide';
-    });
+    bindPasswordToggle(keyInput, ws.querySelector('#ts-key-eye'));
 
     ws.querySelector('#ts-config-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -4108,11 +4133,7 @@ gliff omarchy@${prefix ? `${esc(prefix)}-` : ''}dev1${hostTailnet ? `.${esc(host
     });
 
     const passInput = card.querySelector('#nv-pass');
-    card.querySelector('#nv-pass-eye').addEventListener('click', (e) => {
-      const showing = passInput.type === 'text';
-      passInput.type = showing ? 'password' : 'text';
-      e.target.textContent = showing ? 'Show' : 'Hide';
-    });
+    bindPasswordToggle(passInput, card.querySelector('#nv-pass-eye'));
     card.querySelector('#nv-pass-gen').addEventListener('click', () => {
       const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       const arr = new Uint8Array(14);

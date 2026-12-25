@@ -201,6 +201,62 @@ color1 = "#zz0000"
 	}
 }
 
+func TestRenderCSSGreenFallbackForAmberAndNonGreenThemes(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Amber theme (like host Omarchy theme) where green == accent == #ff9f0a:
+	// --accent stays #ff9f0a, while --green falls back to a legible green (#34c759).
+	amberPath := filepath.Join(dir, "amber.toml")
+	amberTOML := `mode = "dark"
+background = "#1c1c1e"
+foreground = "#f5f5f7"
+accent = "#ff9f0a"
+green = "#ff9f0a"
+bright_green = "#ffb340"
+`
+	if err := os.WriteFile(amberPath, []byte(amberTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	amberCSS := RenderCSSFromFile(amberPath)
+	if !strings.Contains(amberCSS, "--accent: #ff9f0a;") {
+		t.Fatalf("expected --accent preserved as #ff9f0a:\n%s", amberCSS)
+	}
+	if !strings.Contains(amberCSS, "--green: #34c759;") {
+		t.Fatalf("expected --green fallback to #34c759 on amber theme:\n%s", amberCSS)
+	}
+
+	// 2. Non-green hue in color2 (orange/red or gray) even when different from accent -> fallback green.
+	nonGreenPath := filepath.Join(dir, "nongreen.toml")
+	nonGreenTOML := `background = "#111111"
+foreground = "#eeeeee"
+accent = "#7aa2f7"
+color2 = "#ff6a3d"
+color10 = "#8e8e93"
+`
+	if err := os.WriteFile(nonGreenPath, []byte(nonGreenTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nonGreenCSS := RenderCSSFromFile(nonGreenPath)
+	if !strings.Contains(nonGreenCSS, "--green: #34c759;") {
+		t.Fatalf("expected --green fallback for non-green/gray color2/color10:\n%s", nonGreenCSS)
+	}
+
+	// 3. Theme whose accent happens to be #34c759 itself falls back to #9ece6a so --green stays distinct.
+	sameFallbackPath := filepath.Join(dir, "samefallback.toml")
+	sameFallbackTOML := `background = "#111111"
+foreground = "#eeeeee"
+accent = "#34c759"
+green = "#34c759"
+`
+	if err := os.WriteFile(sameFallbackPath, []byte(sameFallbackTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sameFallbackCSS := RenderCSSFromFile(sameFallbackPath)
+	if !strings.Contains(sameFallbackCSS, "--accent: #34c759;") || !strings.Contains(sameFallbackCSS, "--green: #9ece6a;") {
+		t.Fatalf("expected distinct --green fallback #9ece6a when accent is #34c759:\n%s", sameFallbackCSS)
+	}
+}
+
 func TestRenderCSSResolvesHostOmarchyThemeIfPresent(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -213,5 +269,19 @@ func TestRenderCSSResolvesHostOmarchyThemeIfPresent(t *testing.T) {
 	css := RenderCSS()
 	if !strings.Contains(css, `:root[data-theme="omarchy"] {`) {
 		t.Fatalf("expected RenderCSS() to resolve host theme %s, got:\n%s", hostPath, css)
+	}
+	// Verify --green is always a genuine green distinct from --accent on the live host theme.
+	extract := func(prop string) string {
+		idx := strings.Index(css, prop)
+		if idx < 0 {
+			return ""
+		}
+		rest := strings.TrimSpace(css[idx+len(prop):])
+		return strings.TrimSuffix(strings.Fields(rest)[0], ";")
+	}
+	accentHex := extract("--accent:")
+	greenHex := extract("--green:")
+	if !isDistinctGreen(greenHex, accentHex) {
+		t.Fatalf("expected host theme --green (%s) to be a distinct green from --accent (%s):\n%s", greenHex, accentHex, css)
 	}
 }

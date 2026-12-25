@@ -149,6 +149,7 @@ type Backend interface {
 	StartImagePull(req model.PullImageRequest) (*model.PullJob, error)
 	ListPullJobs() []*model.PullJob
 	GetPullJob(id string) (*model.PullJob, error)
+	CancelPullJob(id string) error
 	DeleteImage(name string) error
 	PrepScript() string
 }
@@ -565,6 +566,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/images/pulls/{id}", func(w http.ResponseWriter, r *http.Request) {
 		job, err := s.mgr.GetPullJob(r.PathValue("id"))
 		writeResult(w, http.StatusOK, job, err)
+	})
+	s.mux.HandleFunc("DELETE /api/v1/images/pulls/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		writeResult(w, http.StatusOK, map[string]any{"ok": true, "canceled": id}, s.mgr.CancelPullJob(id))
 	})
 	s.mux.HandleFunc("DELETE /api/v1/images/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")

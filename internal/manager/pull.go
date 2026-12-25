@@ -169,8 +169,19 @@ func (m *Manager) StartImagePull(req model.PullImageRequest) (*model.PullJob, er
 		StartedAt: time.Now().UTC(),
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	m.pullMu.Lock()
+	if m.pullClosed {
+		m.pullMu.Unlock()
+		cancel()
+		m.catMu.Lock()
+		delete(m.pendingImages, name)
+		m.catMu.Unlock()
+		return nil, fmt.Errorf("%w: manager is shutting down", ErrConflict)
+	}
 	m.pullJobs[job.ID] = job
+	m.pullCancels[job.ID] = cancel
 	snap := clonePullJob(job)
 	m.pullMu.Unlock()
 
@@ -179,7 +190,7 @@ func (m *Manager) StartImagePull(req model.PullImageRequest) (*model.PullJob, er
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.runImagePull(job.ID, parsedURL.String(), name, kind, desc, req.TinyReady, wantSHA, uncompExt, compression)
+		m.runImagePull(ctx, cancel, job.ID, parsedURL.String(), name, kind, desc, req.TinyReady, wantSHA, uncompExt, compression)
 	}()
 
 	return snap, nil
@@ -222,13 +233,72 @@ func (m *Manager) GetPullJob(id string) (*model.PullJob, error) {
 	return snap, nil
 }
 
+// CancelPullJob cancels an active image download job, interrupting its HTTP
+// request / decompression and triggering temp file cleanup.
+func (m *Manager) CancelPullJob(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("%w: pull job id is required", ErrInvalid)
+	}
+	m.pullMu.Lock()
+	j, ok := m.pullJobs[id]
+	if !ok {
+		m.pullMu.Unlock()
+		return fmt.Errorf("%w: pull job %q not found", ErrNotFound, id)
+	}
+	if j.Status != "running" {
+		status := j.Status
+		m.pullMu.Unlock()
+		return fmt.Errorf("%w: pull job %q is not running (status=%s)", ErrConflict, id, status)
+	}
+	cancel := m.pullCancels[id]
+	delete(m.pullCancels, id)
+	now := time.Now().UTC()
+	j.Status = "canceled"
+	j.Error = "canceled by user"
+	j.FinishedAt = &now
+	snap := clonePullJob(j)
+	m.pullMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	m.emit("image.pull", "", snap)
+	return nil
+}
+
+func (m *Manager) cancelAllPulls() {
+	m.pullMu.Lock()
+	m.pullClosed = true
+	cancels := make([]context.CancelFunc, 0, len(m.pullCancels))
+	for id, c := range m.pullCancels {
+		if c != nil {
+			cancels = append(cancels, c)
+		}
+		delete(m.pullCancels, id)
+	}
+	m.pullMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
 func (m *Manager) runImagePull(
+	ctx context.Context,
+	cancel context.CancelFunc,
 	jobID, targetURL, name string,
 	kind model.ImageKind,
 	desc string,
 	tinyReady bool,
 	wantSHA, uncompExt, compression string,
 ) {
+	defer func() {
+		m.pullMu.Lock()
+		delete(m.pullCancels, jobID)
+		m.pullMu.Unlock()
+		cancel()
+	}()
+
 	released := false
 	releasePending := func() {
 		if released {
@@ -245,23 +315,23 @@ func (m *Manager) runImagePull(
 		now := time.Now().UTC()
 		m.pullMu.Lock()
 		j := m.pullJobs[jobID]
-		j.Status = "error"
-		j.Error = err.Error()
+		delete(m.pullCancels, jobID)
+		if j.Status == "canceled" {
+			m.pullMu.Unlock()
+			return
+		}
+		if ctx.Err() != nil {
+			j.Status = "canceled"
+			j.Error = "canceled"
+		} else {
+			j.Status = "error"
+			j.Error = err.Error()
+		}
 		j.FinishedAt = &now
 		snap := clonePullJob(j)
 		m.pullMu.Unlock()
 		m.emit("image.pull", "", snap)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		select {
-		case <-m.stopCh:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	if err := os.MkdirAll(m.cfg.ImagesDir(), 0o700); err != nil {
 		failJob(fmt.Errorf("create images dir: %w", err))
@@ -364,12 +434,17 @@ func (m *Manager) runImagePull(
 			if now.Sub(lastEmit) >= 250*time.Millisecond || (total > 0 && pct-lastPct >= 1.0) {
 				m.pullMu.Lock()
 				j := m.pullJobs[jobID]
-				j.BytesDone = done
-				j.BytesTotal = total
-				j.Percent = pct
-				snap := clonePullJob(j)
+				var snap *model.PullJob
+				if j.Status == "running" {
+					j.BytesDone = done
+					j.BytesTotal = total
+					j.Percent = pct
+					snap = clonePullJob(j)
+				}
 				m.pullMu.Unlock()
-				m.emit("image.pull", "", snap)
+				if snap != nil {
+					m.emit("image.pull", "", snap)
+				}
 				lastEmit = now
 				lastPct = pct
 			}
@@ -405,7 +480,7 @@ func (m *Manager) runImagePull(
 	finalTmp := tmpPath
 	switch compression {
 	case ".gz":
-		decompPath, err := decompressGzipFile(m.cfg.ImagesDir(), tmpPath)
+		decompPath, err := decompressGzipFile(ctx, m.cfg.ImagesDir(), tmpPath)
 		if err != nil {
 			failJob(fmt.Errorf("decompress gzip image: %w", err))
 			return
@@ -422,6 +497,11 @@ func (m *Manager) runImagePull(
 		_ = os.Remove(tmpPath)
 		tmpPath = decompPath
 		finalTmp = decompPath
+	}
+
+	if err := ctx.Err(); err != nil {
+		failJob(err)
+		return
 	}
 
 	st, err := os.Stat(finalTmp)
@@ -455,6 +535,11 @@ func (m *Manager) runImagePull(
 		destExt = "." + format
 	}
 	destPath := filepath.Join(m.cfg.ImagesDir(), name+destExt)
+
+	if err := ctx.Err(); err != nil {
+		failJob(err)
+		return
+	}
 
 	_ = os.Chmod(finalTmp, 0o600)
 	if err := os.Rename(finalTmp, destPath); err != nil {
@@ -549,20 +634,20 @@ func derivePullImageName(uncompBase string) string {
 	return strings.TrimSpace(name)
 }
 
-func decompressGzipFile(dir, srcPath string) (string, error) {
-	in, err := os.Open(srcPath)
-	if err != nil {
-		return "", err
-	}
-	defer in.Close()
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
 
-	gz, err := gzip.NewReader(in)
-	if err != nil {
-		return "", err
+func (cr ctxReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
 	}
-	defer gz.Close()
+	return cr.r.Read(p)
+}
 
-	out, err := os.CreateTemp(dir, ".pull-gz-*.tmp")
+func writeTempFile(dir, pattern string, writeFn func(*os.File) error) (string, error) {
+	out, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -577,7 +662,7 @@ func decompressGzipFile(dir, srcPath string) (string, error) {
 		_ = out.Close()
 		return "", err
 	}
-	if _, err := io.Copy(out, gz); err != nil {
+	if err := writeFn(out); err != nil {
 		_ = out.Close()
 		return "", err
 	}
@@ -592,48 +677,44 @@ func decompressGzipFile(dir, srcPath string) (string, error) {
 	return outPath, nil
 }
 
+func decompressGzipFile(ctx context.Context, dir, srcPath string) (string, error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	gz, err := gzip.NewReader(ctxReader{ctx: ctx, r: in})
+	if err != nil {
+		return "", err
+	}
+	defer gz.Close()
+
+	return writeTempFile(dir, ".pull-gz-*.tmp", func(out *os.File) error {
+		_, err := io.Copy(out, ctxReader{ctx: ctx, r: gz})
+		return err
+	})
+}
+
 func decompressZstdFile(ctx context.Context, dir, srcPath string) (string, error) {
 	zstdBin, err := exec.LookPath("zstd")
 	if err != nil {
 		return "", errors.New("zstd not installed (install zstd to decompress .zst images)")
 	}
-	out, err := os.CreateTemp(dir, ".pull-zst-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	outPath := out.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(outPath)
+	return writeTempFile(dir, ".pull-zst-*.tmp", func(out *os.File) error {
+		var stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, zstdBin, "-dc", srcPath)
+		cmd.Stdout = out
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			detail := strings.TrimSpace(stderr.String())
+			if detail != "" {
+				return fmt.Errorf("zstd -dc failed: %v: %s", err, detail)
+			}
+			return fmt.Errorf("zstd -dc failed: %w", err)
 		}
-	}()
-	if err := os.Chmod(outPath, 0o600); err != nil {
-		_ = out.Close()
-		return "", err
-	}
-
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, zstdBin, "-dc", srcPath)
-	cmd.Stdout = out
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		_ = out.Close()
-		detail := strings.TrimSpace(stderr.String())
-		if detail != "" {
-			return "", fmt.Errorf("zstd -dc failed: %v: %s", err, detail)
-		}
-		return "", fmt.Errorf("zstd -dc failed: %w", err)
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return "", err
-	}
-	if err := out.Close(); err != nil {
-		return "", err
-	}
-	ok = true
-	return outPath, nil
+		return nil
+	})
 }
 
 func generatePullJobID() string {

@@ -534,6 +534,23 @@ func (m *mockBackend) GetPullJob(id string) (*model.PullJob, error) {
 	return &cp, nil
 }
 
+func (m *mockBackend) CancelPullJob(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.pullJobs[id]
+	if !ok {
+		return fmt.Errorf("%w: pull job %q not found", manager.ErrNotFound, id)
+	}
+	if j.Status != "running" {
+		return fmt.Errorf("%w: pull job %q is not running", manager.ErrConflict, id)
+	}
+	now := time.Now().UTC()
+	j.Status = "canceled"
+	j.Error = "canceled by user"
+	j.FinishedAt = &now
+	return nil
+}
+
 func (m *mockBackend) SealVM(name string, req model.SealVMRequest) (*model.Image, error) {
 	if _, err := m.GetVM(name); err != nil {
 		return nil, err
@@ -1740,6 +1757,23 @@ func TestNewEndpointsThemeQRPullServeExecExportImportShutdown(t *testing.T) {
 	}
 	if _, err := client.GetPullJob("missing-job"); err == nil {
 		t.Fatal("expected 404 for unknown pull job")
+	}
+	// Cancel non-running pull job -> 409 Conflict; cancel running pull job -> 200 OK
+	if err := client.CancelPullJob(job.ID); err == nil {
+		t.Fatal("expected 409 canceling already-finished pull job")
+	}
+	mb.mu.Lock()
+	mb.pullJobs["pull-running"] = &model.PullJob{ID: "pull-running", Name: "live-iso", Status: "running"}
+	mb.mu.Unlock()
+	if err := client.CancelPullJob("pull-running"); err != nil {
+		t.Fatalf("CancelPullJob(running): %v", err)
+	}
+	canceledJob, err := client.GetPullJob("pull-running")
+	if err != nil || canceledJob.Status != "canceled" {
+		t.Fatalf("expected canceled pull job, got %+v err=%v", canceledJob, err)
+	}
+	if err := client.CancelPullJob("missing-job"); err == nil {
+		t.Fatal("expected 404 canceling unknown pull job")
 	}
 
 	// 5. Exec endpoint
