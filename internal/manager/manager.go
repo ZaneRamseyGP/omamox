@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -39,10 +40,11 @@ var (
 )
 
 var (
-	validNameRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
-	validSnapRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-	validUsernameRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
-	validBridgeRe   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,15}$`)
+	validNameRe           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
+	validSnapRe           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validUsernameRe       = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	validBridgeRe         = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,15}$`)
+	validHostnamePrefixRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,31}$`)
 )
 
 // backendOps abstracts external QEMU / OS execution calls so Manager can be
@@ -54,6 +56,7 @@ type backendOps struct {
 	createOverlayDisk      func(destPath, basePath, baseFormat string, sizeGB int) error
 	resizeDisk             func(diskPath string, sizeGB int) error
 	convertToBase          func(srcPath, destPath string) error
+	convertSnapshot        func(srcPath, snapName, destPath string) error
 	inspectDisk            func(path string) (*qemu.DiskInfo, error)
 	listDiskSnapshots      func(diskPath string) ([]model.Snapshot, error)
 	createOfflineSnapshot  func(diskPath, name string) error
@@ -62,12 +65,17 @@ type backendOps struct {
 	ensureOVMFVars         func(paths qemu.VMPaths, caps qemu.Capabilities, cacheDir string) error
 	launchVM               func(vm *model.VM, paths qemu.VMPaths, boot qemu.BootOptions, caps qemu.Capabilities) (int, error)
 	processAlive           func(pid int, vmName string) bool
+	readProcSample         func(pid int) (qemu.ProcSample, error)
 	killProcess            func(pid int, sig syscall.Signal) error
 	queryGuestIPs          func(sockPath string, timeout time.Duration) []string
 	guestPing              func(sockPath string, timeout time.Duration) error
 	guestExec              func(sockPath, path string, args []string, stdin []byte, timeout time.Duration) (int, string, string, error)
 	guestShutdown          func(sockPath, mode string, timeout time.Duration) error
 	guestSetTime           func(sockPath string, timeout time.Duration) error
+	guestTailscaleLogout   func(sockPath string, timeout time.Duration) error
+	mintTailscaleKey       func(clientID, clientSecret, tags string, ephemeral bool) (string, error)
+	tailscaleServeStatus   func() (bool, string)
+	setTailscaleServe      func(enable bool, targetURL string) (string, error)
 	lookPathGliff          func() (string, error)
 	spawnGliff             func(bin string, args []string) error
 	ensureSSHInclude       func(sshConfigPath string) error
@@ -82,6 +90,7 @@ func defaultBackendOps() backendOps {
 		createOverlayDisk:      qemu.CreateOverlayDisk,
 		resizeDisk:             qemu.ResizeDisk,
 		convertToBase:          qemu.ConvertToBase,
+		convertSnapshot:        qemu.ConvertSnapshot,
 		inspectDisk:            qemu.InspectDisk,
 		listDiskSnapshots:      qemu.ListDiskSnapshots,
 		createOfflineSnapshot:  qemu.CreateOfflineSnapshot,
@@ -90,12 +99,17 @@ func defaultBackendOps() backendOps {
 		ensureOVMFVars:         qemu.EnsureOVMFVars,
 		launchVM:               qemu.LaunchWithBoot,
 		processAlive:           qemu.VMProcessAlive,
+		readProcSample:         qemu.ReadProcSample,
 		killProcess:            syscall.Kill,
 		queryGuestIPs:          qemu.QueryGuestIPs,
 		guestPing:              qemu.GuestPing,
 		guestExec:              qemu.GuestExec,
 		guestShutdown:          qemu.GuestShutdown,
 		guestSetTime:           qemu.GuestSetTime,
+		guestTailscaleLogout:   qemu.GuestTailscaleLogout,
+		mintTailscaleKey:       qemu.MintTailscaleOAuthKey,
+		tailscaleServeStatus:   qemu.TailscaleServeStatus,
+		setTailscaleServe:      qemu.SetTailscaleServe,
 		lookPathGliff:          func() (string, error) { return exec.LookPath("gliff") },
 		spawnGliff:             spawnGliffDetached,
 		ensureSSHInclude:       sshkeys.EnsureUserSSHInclude,
@@ -124,6 +138,12 @@ type Manager struct {
 	authKeysMu sync.Mutex // serializes authorized_keys.json read/write operations
 	authKeys   []model.AuthorizedSSHKey
 	tsMu       sync.Mutex // serializes Tailscale key & config file operations
+
+	procMu      sync.Mutex // guards procSamples map
+	procSamples map[int]qemu.ProcSample
+
+	pullMu   sync.Mutex // guards pullJobs map
+	pullJobs map[string]*model.PullJob
 
 	poolMu           sync.Mutex // serializes pool config, error, backoff, and warm trackers
 	poolCfg          model.PoolConfig
@@ -177,6 +197,8 @@ func newWithOps(cfg config.Config, ops backendOps) (*Manager, error) {
 		pendingMACs:      make(map[string]struct{}),
 		pendingImages:    make(map[string]struct{}),
 		vmLocks:          make(map[string]*sync.Mutex),
+		procSamples:      make(map[int]qemu.ProcSample),
+		pullJobs:         make(map[string]*model.PullJob),
 		subs:             make(map[int]chan model.Event),
 		stopCh:           make(chan struct{}),
 		poolWarming:      make(map[string]context.CancelFunc),
@@ -619,8 +641,14 @@ func shortSSHKeyType(keyType string) string {
 func (m *Manager) PrepScript() string { return qemu.GoldenImagePrepScript() }
 
 type tailscaleDiskConfig struct {
-	DefaultTags  string `json:"default_tags,omitempty"`
-	TailscaleSSH *bool  `json:"tailscale_ssh,omitempty"`
+	DefaultTags    string `json:"default_tags,omitempty"`
+	TailscaleSSH   *bool  `json:"tailscale_ssh,omitempty"`
+	HostnamePrefix string `json:"hostname_prefix,omitempty"`
+}
+
+type tailscaleOAuthConfig struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
 }
 
 func (m *Manager) detectHostTailscale() qemu.HostTailscaleStatus {
@@ -630,15 +658,66 @@ func (m *Manager) detectHostTailscale() qemu.HostTailscaleStatus {
 	return qemu.DetectHostTailscale()
 }
 
-func (m *Manager) loadTailscaleDiskConfigLocked() (defaultTags string, tsSSH bool) {
+func (m *Manager) tailscaleServeStatus() (bool, string) {
+	if m.ops.tailscaleServeStatus != nil {
+		return m.ops.tailscaleServeStatus()
+	}
+	return qemu.TailscaleServeStatus()
+}
+
+func (m *Manager) setTailscaleServe(enable bool, targetURL string) (string, error) {
+	if m.ops.setTailscaleServe != nil {
+		return m.ops.setTailscaleServe(enable, targetURL)
+	}
+	return qemu.SetTailscaleServe(enable, targetURL)
+}
+
+func (m *Manager) mintTailscaleKey(clientID, clientSecret, tags string, ephemeral bool) (string, error) {
+	if m.ops.mintTailscaleKey != nil {
+		return m.ops.mintTailscaleKey(clientID, clientSecret, tags, ephemeral)
+	}
+	return qemu.MintTailscaleOAuthKey(clientID, clientSecret, tags, ephemeral)
+}
+
+func (m *Manager) guestTailscaleLogout(sockPath string, timeout time.Duration) error {
+	if m.ops.guestTailscaleLogout != nil {
+		return m.ops.guestTailscaleLogout(sockPath, timeout)
+	}
+	return qemu.GuestTailscaleLogout(sockPath, timeout)
+}
+
+func (m *Manager) convertSnapshot(srcPath, snapName, destPath string) error {
+	if m.ops.convertSnapshot != nil {
+		return m.ops.convertSnapshot(srcPath, snapName, destPath)
+	}
+	return qemu.ConvertSnapshot(srcPath, snapName, destPath)
+}
+
+func (m *Manager) readProcSample(pid int) (qemu.ProcSample, error) {
+	if m.ops.readProcSample != nil {
+		return m.ops.readProcSample(pid)
+	}
+	return qemu.ReadProcSample(pid)
+}
+
+func (m *Manager) deleteProcSample(pid int) {
+	if pid <= 0 {
+		return
+	}
+	m.procMu.Lock()
+	delete(m.procSamples, pid)
+	m.procMu.Unlock()
+}
+
+func (m *Manager) loadTailscaleDiskConfigLocked() (defaultTags string, tsSSH bool, hostnamePrefix string) {
 	tsSSH = true
 	b, err := os.ReadFile(m.cfg.TailscaleConfigPath())
 	if err != nil {
-		return "", tsSSH
+		return "", tsSSH, ""
 	}
 	var dc tailscaleDiskConfig
 	if err := json.Unmarshal(b, &dc); err != nil {
-		return "", tsSSH
+		return "", tsSSH, ""
 	}
 	if validated, err := qemu.ValidateTailscaleTags(dc.DefaultTags); err == nil {
 		defaultTags = validated
@@ -646,7 +725,27 @@ func (m *Manager) loadTailscaleDiskConfigLocked() (defaultTags string, tsSSH boo
 	if dc.TailscaleSSH != nil {
 		tsSSH = *dc.TailscaleSSH
 	}
-	return defaultTags, tsSSH
+	if p := strings.TrimSpace(dc.HostnamePrefix); p != "" && validHostnamePrefixRe.MatchString(p) {
+		hostnamePrefix = p
+	}
+	return defaultTags, tsSSH, hostnamePrefix
+}
+
+func (m *Manager) loadTailscaleOAuthLocked() (clientID, clientSecret string) {
+	b, err := os.ReadFile(m.cfg.TailscaleOAuthPath())
+	if err != nil {
+		return "", ""
+	}
+	var oc tailscaleOAuthConfig
+	if err := json.Unmarshal(b, &oc); err != nil {
+		return "", ""
+	}
+	id := strings.TrimSpace(oc.ClientID)
+	sec := strings.TrimSpace(oc.ClientSecret)
+	if id == "" || sec == "" {
+		return "", ""
+	}
+	return id, sec
 }
 
 func (m *Manager) activeTailscaleAuthKeyLocked() (key string, envOverride bool) {
@@ -661,28 +760,48 @@ func (m *Manager) activeTailscaleAuthKeyLocked() (key string, envOverride bool) 
 	return "", false
 }
 
-// TailscaleStatus returns Omamox's Tailnet enrollment configuration (with masked key hint)
-// alongside live host Tailscale status.
+func (m *Manager) tailscaleHostname(vmName string) string {
+	m.tsMu.Lock()
+	_, _, prefix := m.loadTailscaleDiskConfigLocked()
+	m.tsMu.Unlock()
+	if prefix != "" {
+		return prefix + "-" + vmName
+	}
+	return vmName
+}
+
+// TailscaleStatus returns Omamox's Tailnet enrollment configuration (with masked key/OAuth hints)
+// alongside live host Tailscale and Serve status.
 func (m *Manager) TailscaleStatus() model.TailscaleConfig {
 	m.tsMu.Lock()
-	defaultTags, tsSSH := m.loadTailscaleDiskConfigLocked()
+	defaultTags, tsSSH, prefix := m.loadTailscaleDiskConfigLocked()
 	key, envOverride := m.activeTailscaleAuthKeyLocked()
+	oauthID, oauthSecret := m.loadTailscaleOAuthLocked()
 	m.tsMu.Unlock()
 
+	oauthConfigured := oauthID != "" && oauthSecret != ""
 	hostTS := m.detectHostTailscale()
+	serveEnabled, serveURL := m.tailscaleServeStatus()
+
 	return model.TailscaleConfig{
-		Configured:      key != "",
-		KeyHint:         maskTailscaleKey(key),
-		EnvOverride:     envOverride,
-		DefaultTags:     defaultTags,
-		TailscaleSSH:    tsSSH,
-		HostTailnet:     hostTS.Tailnet,
-		HostTailscaleIP: hostTS.IP,
-		HostConnected:   hostTS.Connected,
+		Configured:        key != "" || oauthConfigured,
+		KeyHint:           maskTailscaleKey(key),
+		EnvOverride:       envOverride,
+		DefaultTags:       defaultTags,
+		TailscaleSSH:      tsSSH,
+		HostTailnet:       hostTS.Tailnet,
+		HostTailscaleIP:   hostTS.IP,
+		HostConnected:     hostTS.Connected,
+		OAuthConfigured:   oauthConfigured,
+		OAuthClientIDHint: maskOAuthClientID(oauthID),
+		HostnamePrefix:    prefix,
+		ServeEnabled:      serveEnabled,
+		ServeURL:          serveURL,
 	}
 }
 
-// SetTailscaleConfig validates and persists Omamox's Tailscale auth key (0600) and default options.
+// SetTailscaleConfig validates and persists Omamox's Tailscale auth key (0600),
+// OAuth client credentials (0600), hostname prefix, and default options.
 func (m *Manager) SetTailscaleConfig(req model.UpdateTailscaleRequest) (model.TailscaleConfig, error) {
 	tags, err := qemu.ValidateTailscaleTags(req.DefaultTags)
 	if err != nil {
@@ -695,28 +814,78 @@ func (m *Manager) SetTailscaleConfig(req model.UpdateTailscaleRequest) (model.Ta
 		}
 	}
 
+	oauthID := strings.TrimSpace(req.OAuthClientID)
+	oauthSecret := strings.TrimSpace(req.OAuthClientSecret)
+	if (oauthID != "") != (oauthSecret != "") {
+		return model.TailscaleConfig{}, fmt.Errorf("%w: both oauth_client_id and oauth_client_secret are required", ErrInvalid)
+	}
+	if oauthID != "" {
+		if err := validateTailscaleOAuthCred(oauthID, "oauth_client_id"); err != nil {
+			return model.TailscaleConfig{}, err
+		}
+		if err := validateTailscaleOAuthCred(oauthSecret, "oauth_client_secret"); err != nil {
+			return model.TailscaleConfig{}, err
+		}
+	}
+
+	var prefixVal string
+	if req.HostnamePrefix != nil {
+		prefixVal = strings.TrimSpace(*req.HostnamePrefix)
+		if prefixVal != "" && !validHostnamePrefixRe.MatchString(prefixVal) {
+			return model.TailscaleConfig{}, fmt.Errorf("%w: invalid hostname_prefix %q (must match ^[a-zA-Z0-9][a-zA-Z0-9-]{0,31}$)", ErrInvalid, prefixVal)
+		}
+	}
+
 	m.tsMu.Lock()
-	_, curSSH := m.loadTailscaleDiskConfigLocked()
+	curTags, curSSH, curPrefix := m.loadTailscaleDiskConfigLocked()
 	newSSH := curSSH
 	if req.TailscaleSSH != nil {
 		newSSH = *req.TailscaleSSH
 	}
+	newPrefix := curPrefix
+	if req.HostnamePrefix != nil {
+		newPrefix = prefixVal
+	}
+	newTags := tags
+	// Preserve existing tags when caller only updates hostname_prefix (e.g. `tailscale set-prefix`).
+	if req.DefaultTags == "" && authKey == "" && oauthID == "" && req.TailscaleSSH == nil && req.HostnamePrefix != nil {
+		newTags = curTags
+	}
 
-	if authKey != "" {
+	if authKey != "" || oauthID != "" {
 		if err := os.MkdirAll(m.cfg.KeysDir(), 0o700); err != nil {
 			m.tsMu.Unlock()
 			return model.TailscaleConfig{}, fmt.Errorf("create keys dir: %w", err)
 		}
 		_ = os.Chmod(m.cfg.KeysDir(), 0o700)
+	}
+
+	if authKey != "" {
 		if err := config.WriteFileAtomic(m.cfg.TailscaleKeyPath(), []byte(authKey+"\n"), 0o600); err != nil {
 			m.tsMu.Unlock()
 			return model.TailscaleConfig{}, fmt.Errorf("write tailscale key: %w", err)
 		}
 	}
+	if oauthID != "" {
+		rawOAuth, err := json.MarshalIndent(tailscaleOAuthConfig{
+			ClientID:     oauthID,
+			ClientSecret: oauthSecret,
+		}, "", "  ")
+		if err != nil {
+			m.tsMu.Unlock()
+			return model.TailscaleConfig{}, err
+		}
+		rawOAuth = append(rawOAuth, '\n')
+		if err := config.WriteFileAtomic(m.cfg.TailscaleOAuthPath(), rawOAuth, 0o600); err != nil {
+			m.tsMu.Unlock()
+			return model.TailscaleConfig{}, fmt.Errorf("write tailscale oauth config: %w", err)
+		}
+	}
 
 	diskCfg := tailscaleDiskConfig{
-		DefaultTags:  tags,
-		TailscaleSSH: &newSSH,
+		DefaultTags:    newTags,
+		TailscaleSSH:   &newSSH,
+		HostnamePrefix: newPrefix,
 	}
 	raw, err := json.MarshalIndent(diskCfg, "", "  ")
 	if err != nil {
@@ -735,16 +904,62 @@ func (m *Manager) SetTailscaleConfig(req model.UpdateTailscaleRequest) (model.Ta
 	return status, nil
 }
 
-// ClearTailscaleKey deletes Omamox's saved Tailscale auth key file.
+// SetTailscaleServe enables or disables Tailscale Serve HTTPS exposure for listenAddr
+// and returns the refreshed TailscaleStatus.
+func (m *Manager) SetTailscaleServe(enable bool, listenAddr string) (model.TailscaleConfig, error) {
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		addr = m.cfg.ListenAddr
+	}
+	targetURL := addr
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		if strings.HasPrefix(targetURL, ":") {
+			targetURL = "127.0.0.1" + targetURL
+		} else if strings.HasPrefix(targetURL, "0.0.0.0:") {
+			targetURL = "127.0.0.1:" + strings.TrimPrefix(targetURL, "0.0.0.0:")
+		} else if strings.HasPrefix(targetURL, "[::]:") {
+			targetURL = "127.0.0.1:" + strings.TrimPrefix(targetURL, "[::]:")
+		}
+		targetURL = "http://" + targetURL
+	}
+	if _, err := m.setTailscaleServe(enable, targetURL); err != nil {
+		return model.TailscaleConfig{}, err
+	}
+	status := m.TailscaleStatus()
+	m.emit("tailscale.updated", "", status)
+	return status, nil
+}
+
+// ClearTailscaleKey deletes Omamox's saved Tailscale auth key and OAuth client files.
 func (m *Manager) ClearTailscaleKey() error {
 	m.tsMu.Lock()
-	err := os.Remove(m.cfg.TailscaleKeyPath())
+	errKey := os.Remove(m.cfg.TailscaleKeyPath())
+	errOAuth := os.Remove(m.cfg.TailscaleOAuthPath())
 	m.tsMu.Unlock()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove tailscale key: %w", err)
+	if errKey != nil && !errors.Is(errKey, os.ErrNotExist) {
+		return fmt.Errorf("remove tailscale key: %w", errKey)
+	}
+	if errOAuth != nil && !errors.Is(errOAuth, os.ErrNotExist) {
+		return fmt.Errorf("remove tailscale oauth config: %w", errOAuth)
 	}
 	m.emit("tailscale.updated", "", m.TailscaleStatus())
 	return nil
+}
+
+func (m *Manager) resolveTailscaleKeyForVM(tags string) (string, error) {
+	m.tsMu.Lock()
+	oauthID, oauthSecret := m.loadTailscaleOAuthLocked()
+	savedKey, _ := m.activeTailscaleAuthKeyLocked()
+	m.tsMu.Unlock()
+
+	if oauthID != "" && oauthSecret != "" {
+		minted, err := m.mintTailscaleKey(oauthID, oauthSecret, tags, true)
+		if err != nil {
+			return "", fmt.Errorf("mint tailscale oauth key: %w", err)
+		}
+		return minted, nil
+	}
+	return savedKey, nil
 }
 
 func (m *Manager) resolveTailscaleForCreate(req model.CreateVMRequest) (enabled, tsSSH bool, tags, authKey string, err error) {
@@ -754,29 +969,22 @@ func (m *Manager) resolveTailscaleForCreate(req model.CreateVMRequest) (enabled,
 	}
 
 	m.tsMu.Lock()
-	defTags, defSSH := m.loadTailscaleDiskConfigLocked()
+	defTags, defSSH, _ := m.loadTailscaleDiskConfigLocked()
 	savedKey, _ := m.activeTailscaleAuthKeyLocked()
+	oauthID, oauthSecret := m.loadTailscaleOAuthLocked()
 	m.tsMu.Unlock()
 
-	authKey = strings.TrimSpace(req.TailscaleAuthKey)
-	if authKey == "" {
-		authKey = savedKey
-	}
+	perVMKey := strings.TrimSpace(req.TailscaleAuthKey)
+	oauthConfigured := oauthID != "" && oauthSecret != ""
+	hasAnyAuth := perVMKey != "" || oauthConfigured || savedKey != ""
 
 	if req.Tailscale != nil {
 		enabled = *req.Tailscale
 	} else {
-		enabled = authKey != ""
+		enabled = hasAnyAuth
 	}
 	if !enabled {
 		return false, false, "", "", nil
-	}
-
-	if authKey == "" {
-		return false, false, "", "", fmt.Errorf("%w: tailscale enabled but no auth key configured (run 'omamox tailscale set-key <key>' or pass --tailscale-key)", ErrInvalid)
-	}
-	if err := validateTailscaleAuthKey(authKey); err != nil {
-		return false, false, "", "", err
 	}
 
 	tsSSH = defSSH
@@ -786,6 +994,25 @@ func (m *Manager) resolveTailscaleForCreate(req model.CreateVMRequest) (enabled,
 	tags = reqTags
 	if tags == "" {
 		tags = defTags
+	}
+
+	if perVMKey != "" {
+		authKey = perVMKey
+	} else if oauthConfigured {
+		minted, mintErr := m.mintTailscaleKey(oauthID, oauthSecret, tags, true)
+		if mintErr != nil {
+			return false, false, "", "", fmt.Errorf("mint tailscale oauth key: %w", mintErr)
+		}
+		authKey = strings.TrimSpace(minted)
+	} else {
+		authKey = savedKey
+	}
+
+	if authKey == "" {
+		return false, false, "", "", fmt.Errorf("%w: tailscale enabled but no auth key configured (run 'omamox tailscale set-key <key>', 'omamox tailscale set-oauth', or pass --tailscale-key)", ErrInvalid)
+	}
+	if err := validateTailscaleAuthKey(authKey); err != nil {
+		return false, false, "", "", err
 	}
 	return true, tsSSH, tags, authKey, nil
 }
@@ -799,6 +1026,28 @@ func validateTailscaleAuthKey(key string) error {
 		return fmt.Errorf("%w: invalid tailscale auth key (must not contain whitespace or control characters)", ErrInvalid)
 	}
 	return nil
+}
+
+func validateTailscaleOAuthCred(val, label string) error {
+	v := strings.TrimSpace(val)
+	if len(v) < 1 || len(v) > 512 {
+		return fmt.Errorf("%w: invalid %s length", ErrInvalid, label)
+	}
+	if strings.ContainsAny(v, " \t\r\n\x00") {
+		return fmt.Errorf("%w: invalid %s (must not contain whitespace or control characters)", ErrInvalid, label)
+	}
+	return nil
+}
+
+func maskOAuthClientID(id string) string {
+	v := strings.TrimSpace(id)
+	if v == "" {
+		return ""
+	}
+	if len(v) <= 8 {
+		return "****"
+	}
+	return v[:4] + "..." + v[len(v)-4:]
 }
 
 func maskTailscaleKey(key string) string {
@@ -860,7 +1109,13 @@ func (m *Manager) GetVM(name string) (*model.VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.reconcileAndPublishLocked(vm), nil
+	updated := m.reconcileAndPublishLocked(vm)
+	if updated.Ephemeral && updated.State == model.StateStopped {
+		if _, err := m.store.GetVM(name); err != nil {
+			return nil, err
+		}
+	}
+	return updated, nil
 }
 
 // CreateVM creates a new Omarchy Tiny or Full Omarchy VM instance, allocates
@@ -1004,6 +1259,9 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 		DiskGB:            diskGB,
 		TinyMode:          spec.tinyMode,
 		UEFI:              spec.uefi,
+		Ephemeral:         spec.ephemeral,
+		GPUAccel:          spec.gpuAccel,
+		Arch:              runtime.GOARCH,
 		MachineType:       machineType,
 		NetworkMode:       spec.netMode,
 		BridgeName:        spec.bridgeName,
@@ -1104,7 +1362,7 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 
 	needsStopped := req.VCPUs != nil || req.MemoryMB != nil || req.DiskGB != nil ||
 		req.Mode != nil || req.TinyMode != nil || req.PasswordlessLogin != nil ||
-		req.ISO != nil || req.PortForwards != nil || req.Shares != nil
+		req.ISO != nil || req.PortForwards != nil || req.Shares != nil || req.GPUAccel != nil
 
 	if needsStopped && vm.State != model.StateStopped && vm.State != model.StateError {
 		return nil, fmt.Errorf("%w: stop VM %q before modifying hardware or boot settings", ErrConflict, name)
@@ -1180,6 +1438,12 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 		if req.AutoStart != nil {
 			v.AutoStart = *req.AutoStart
 		}
+		if req.Ephemeral != nil {
+			v.Ephemeral = *req.Ephemeral
+		}
+		if req.GPUAccel != nil {
+			v.GPUAccel = *req.GPUAccel
+		}
 		if req.ISO != nil {
 			v.ISO = strings.TrimSpace(*req.ISO)
 		}
@@ -1217,6 +1481,7 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 }
 
 // DeleteVM stops (if running) and permanently removes a VM and its files.
+// If the VM is running with Tailscale enabled, it performs a best-effort guest Tailscale logout first.
 func (m *Manager) DeleteVM(name string) error {
 	unlock := m.lockVM(name)
 	defer unlock()
@@ -1227,14 +1492,25 @@ func (m *Manager) DeleteVM(name string) error {
 	}
 	paths := m.vmPathsFor(vm)
 	isStandby := vm.PoolStandby
+	oldPID := vm.PID
 	vm, _ = m.reconcileVMLocked(vm)
+	if vm.State == model.StateRunning && vm.Tailscale {
+		_ = m.guestTailscaleLogout(paths.QGASock, 3*time.Second)
+	}
 	if vm.State == model.StateRunning || vm.State == model.StatePaused || vm.State == model.StateStarting || (vm.PID > 0 && m.ops.processAlive(vm.PID, vm.EffectiveRuntimeName())) {
-		if _, err := m.stopVMLocked(name, true); err != nil {
+		if _, err := m.stopVMLocked(name, true, false); err != nil {
 			return fmt.Errorf("stop vm before delete: %w", err)
 		}
 	}
+	m.deleteProcSample(oldPID)
+	m.deleteProcSample(vm.PID)
 
 	if err := m.store.DeleteVM(name); err != nil {
+		if errors.Is(err, ErrNotFound) && vm.Ephemeral {
+			_ = os.RemoveAll(paths.DataDir)
+			_ = os.RemoveAll(paths.RunDir)
+			return nil
+		}
 		return err
 	}
 	_ = os.RemoveAll(paths.DataDir)
@@ -1342,13 +1618,14 @@ func (m *Manager) startVMLocked(name string) (*model.VM, error) {
 
 // StopVM gracefully shuts down a VM via QGA guest-shutdown (falling back to ACPI powerdown),
 // or immediately terminates it via QMP quit / SIGTERM / SIGKILL when force is true.
+// Disposable/ephemeral VMs are automatically deleted once stopped cleanly.
 func (m *Manager) StopVM(name string, force bool) (*model.VM, error) {
 	unlock := m.lockVM(name)
 	defer unlock()
-	return m.stopVMLocked(name, force)
+	return m.stopVMLocked(name, force, true)
 }
 
-func (m *Manager) stopVMLocked(name string, force bool) (*model.VM, error) {
+func (m *Manager) stopVMLocked(name string, force, autoDeleteEphemeral bool) (*model.VM, error) {
 	vm, err := m.store.GetVM(name)
 	if err != nil {
 		return nil, err
@@ -1382,10 +1659,10 @@ func (m *Manager) stopVMLocked(name string, force bool) (*model.VM, error) {
 		}
 
 		if shutdownSent && m.waitProcessExit(vm.PID, runtimeName, m.stopGraceDuration()) {
-			return m.markStoppedLocked(name, paths)
+			return m.markStoppedLocked(name, paths, vm.PID, autoDeleteEphemeral)
 		}
 		if vm.PID == 0 || !m.ops.processAlive(vm.PID, runtimeName) {
-			return m.markStoppedLocked(name, paths)
+			return m.markStoppedLocked(name, paths, vm.PID, autoDeleteEphemeral)
 		}
 		return nil, fmt.Errorf("%w: guest did not shut down gracefully within timeout; retry with --force", ErrConflict)
 	}
@@ -1395,7 +1672,7 @@ func (m *Manager) stopVMLocked(name string, force bool) (*model.VM, error) {
 		_ = qmp.Quit()
 		qmp.Close()
 		if m.waitProcessExit(vm.PID, runtimeName, forceWait) {
-			return m.markStoppedLocked(name, paths)
+			return m.markStoppedLocked(name, paths, vm.PID, autoDeleteEphemeral)
 		}
 	}
 
@@ -1411,13 +1688,15 @@ func (m *Manager) stopVMLocked(name string, force bool) (*model.VM, error) {
 		return nil, fmt.Errorf("failed to stop VM %q: qemu process %d is still alive", name, vm.PID)
 	}
 
-	return m.markStoppedLocked(name, paths)
+	return m.markStoppedLocked(name, paths, vm.PID, autoDeleteEphemeral)
 }
 
-func (m *Manager) markStoppedLocked(name string, paths qemu.VMPaths) (*model.VM, error) {
+func (m *Manager) markStoppedLocked(name string, paths qemu.VMPaths, oldPID int, autoDeleteEphemeral bool) (*model.VM, error) {
 	for _, s := range []string{paths.QMPSock, paths.VNCSock, paths.SerialSock, paths.QGASock, paths.PIDFile} {
 		_ = os.Remove(s)
 	}
+	m.deleteProcSample(oldPID)
+
 	updated, err := m.store.UpdateVM(name, func(v *model.VM) error {
 		v.State = model.StateStopped
 		v.PoolReady = false
@@ -1426,17 +1705,116 @@ func (m *Manager) markStoppedLocked(name string, paths qemu.VMPaths) (*model.VM,
 		v.GuestIPs = nil
 		v.TailscaleIP = ""
 		v.TailscaleDNS = ""
+		v.CPUPercent = 0
+		v.MemRSSBytes = 0
 		v.LastError = ""
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	if autoDeleteEphemeral && updated.Ephemeral && !updated.PoolStandby {
+		_ = m.store.DeleteVM(name)
+		_ = os.RemoveAll(paths.DataDir)
+		_ = os.RemoveAll(paths.RunDir)
+		_ = m.syncSSHConfig()
+		m.emit("vm.deleted", updated.Name, nil)
+		return updated, nil
+	}
 	if !updated.PoolStandby {
 		_ = m.syncSSHConfig()
 		m.emit("vm.updated", updated.Name, updated)
 	}
 	return updated, nil
+}
+
+// StopAllVMs gracefully stops all running/paused non-standby VMs in parallel
+// and drains all active standby pool VMs (preserving the saved pool target config).
+func (m *Manager) StopAllVMs() []error {
+	m.cancelAllStandbyWarms()
+
+	all := m.store.ListVMs()
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	for _, vm := range all {
+		if vm.PoolStandby {
+			wg.Add(1)
+			go func(standbyName string) {
+				defer wg.Done()
+				unlock := m.lockVM(standbyName)
+				err := m.deleteStandbyLocked(standbyName)
+				unlock()
+				if err != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("standby %s: %w", standbyName, err))
+					mu.Unlock()
+				}
+			}(vm.Name)
+			continue
+		}
+		if vm.State != model.StateRunning && vm.State != model.StatePaused && vm.State != model.StateStarting {
+			continue
+		}
+		wg.Add(1)
+		go func(vmName string) {
+			defer wg.Done()
+			if _, err := m.StopVM(vmName, false); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("vm %s: %w", vmName, err))
+				mu.Unlock()
+			}
+		}(vm.Name)
+	}
+	wg.Wait()
+	m.emit("pool.updated", "", m.PoolStatus())
+	return errs
+}
+
+// ExecVM executes a command inside a running VM via qemu-guest-agent.
+func (m *Manager) ExecVM(name string, req model.ExecRequest) (*model.ExecResult, error) {
+	if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
+		return nil, fmt.Errorf("%w: command is required", ErrInvalid)
+	}
+
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	} else if timeoutSec > 300 {
+		timeoutSec = 300
+	}
+
+	unlock := m.lockVM(name)
+	vm, err := m.store.GetVM(name)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	vm = m.reconcileAndPublishLocked(vm)
+	if vm.State != model.StateRunning {
+		unlock()
+		return nil, fmt.Errorf("%w: vm %q is not running (state=%s)", ErrConflict, name, vm.State)
+	}
+	paths := m.vmPathsFor(vm)
+	unlock()
+
+	exitCode, stdout, stderr, err := m.guestExec(
+		paths.QGASock,
+		req.Command[0],
+		req.Command[1:],
+		nil,
+		time.Duration(timeoutSec)*time.Second,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &model.ExecResult{
+		ExitCode: exitCode,
+		Stdout:   stdout,
+		Stderr:   stderr,
+	}, nil
 }
 
 // RestartVM gracefully reboots a running VM via QGA guest-shutdown (mode=reboot),
@@ -1481,7 +1859,7 @@ func (m *Manager) RestartVM(name string) (*model.VM, error) {
 				return updated, nil
 			}
 		}
-		if _, err := m.stopVMLocked(name, false); err != nil {
+		if _, err := m.stopVMLocked(name, false, false); err != nil {
 			return nil, err
 		}
 	}
@@ -1570,6 +1948,10 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	if err := validateName(dstName, "target_name"); err != nil {
 		return nil, err
 	}
+	snapName := strings.TrimSpace(req.Snapshot)
+	if snapName != "" && (!validSnapRe.MatchString(snapName) || strings.Contains(snapName, "..")) {
+		return nil, fmt.Errorf("%w: invalid snapshot name %q", ErrInvalid, snapName)
+	}
 
 	unlock := m.lockTwoVMs(src, dstName)
 	defer unlock()
@@ -1584,6 +1966,24 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	}
 	if srcVM.PID > 0 && m.ops.processAlive(srcVM.PID, srcVM.EffectiveRuntimeName()) {
 		return nil, fmt.Errorf("%w: VM %q process is still alive; stop it before cloning", ErrConflict, src)
+	}
+
+	srcPaths := m.vmPathsFor(srcVM)
+	if snapName != "" {
+		snaps, err := m.listVMSnapshots(srcPaths)
+		if err != nil {
+			return nil, err
+		}
+		found := false
+		for _, s := range snaps {
+			if s.Name == snapName {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: snapshot %q not found on VM %q", ErrNotFound, snapName, src)
+		}
 	}
 
 	m.catMu.Lock()
@@ -1622,7 +2022,6 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 		}
 	}()
 
-	srcPaths := m.vmPathsFor(srcVM)
 	dstPaths := qemu.ResolveVMPaths(m.cfg.VMDir(dstName), m.cfg.VMRunDir(dstName))
 	cleanup, err := reserveVMDirs(dstPaths)
 	if err != nil {
@@ -1645,7 +2044,11 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	cloned.PoolStandby = false
 	cloned.PoolReady = false
 	cloned.ClaimedFromPool = false
+	cloned.Ephemeral = false
 	cloned.MachineType = machineType
+	if cloned.Arch == "" {
+		cloned.Arch = runtime.GOARCH
+	}
 	cloned.MACAddress = macAddr
 	cloned.SSHPort = sshPort
 	cloned.PortForwards = nil // avoid host port collisions with source VM
@@ -1654,6 +2057,8 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	cloned.GuestIPs = nil
 	cloned.TailscaleIP = ""
 	cloned.TailscaleDNS = ""
+	cloned.CPUPercent = 0
+	cloned.MemRSSBytes = 0
 	cloned.StartedAt = nil
 	cloned.LastError = ""
 	cloned.CreatedAt = time.Now().UTC()
@@ -1663,14 +2068,22 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 
 	cloneTSKey := ""
 	if cloned.Tailscale {
-		m.tsMu.Lock()
-		cloneTSKey, _ = m.activeTailscaleAuthKeyLocked()
-		m.tsMu.Unlock()
+		cloneTSKey, err = m.resolveTailscaleKeyForVM(cloned.TailscaleTags)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
 	}
 
-	// Run disk reflink copy, seed.iso build, and OVMF_VARS copy concurrently
+	// Run disk copy/snapshot conversion, seed.iso build, and OVMF_VARS copy concurrently
 	if err := runParallel(
 		func() error {
+			if snapName != "" {
+				if err := m.convertSnapshot(srcPaths.Disk, snapName, dstPaths.Disk); err != nil {
+					return fmt.Errorf("branch disk from snapshot %q: %w", snapName, err)
+				}
+				return nil
+			}
 			if err := qemu.CopyFile(srcPaths.Disk, dstPaths.Disk); err != nil {
 				return fmt.Errorf("copy vm disk: %w", err)
 			}
@@ -1686,6 +2099,17 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 			return nil
 		},
 		func() error {
+			if snapName != "" && srcPaths.OVMFVarsQCOW2 != "" {
+				if _, err := os.Stat(srcPaths.OVMFVarsQCOW2); err == nil {
+					if m.diskHasSnapshot(srcPaths.OVMFVarsQCOW2, snapName) {
+						if cerr := m.convertSnapshot(srcPaths.OVMFVarsQCOW2, snapName, dstPaths.OVMFVarsQCOW2); cerr == nil {
+							return nil
+						}
+					}
+					_ = qemu.CopyFile(srcPaths.OVMFVarsQCOW2, dstPaths.OVMFVarsQCOW2)
+					return nil
+				}
+			}
 			for _, pair := range [][2]string{{srcPaths.OVMFVarsQCOW2, dstPaths.OVMFVarsQCOW2}, {srcPaths.OVMFVars, dstPaths.OVMFVars}} {
 				if _, err := os.Stat(pair[0]); err == nil {
 					_ = qemu.CopyFile(pair[0], pair[1])
@@ -1696,6 +2120,13 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	); err != nil {
 		cleanup()
 		return nil, err
+	}
+
+	if info, err := m.ops.inspectDisk(dstPaths.Disk); err == nil && info != nil {
+		cloned.DiskActual = info.ActualSize
+		cloned.DiskVirtual = info.VirtualSize
+	} else if st, err := os.Stat(dstPaths.Disk); err == nil {
+		cloned.DiskActual = st.Size()
 	}
 
 	m.catMu.Lock()
@@ -2371,6 +2802,8 @@ func (m *Manager) reconcileAll() {
 			unlock()
 			continue
 		}
+		prevState := cur.State
+		prevIPs := append([]string(nil), cur.GuestIPs...)
 		updated, changed := m.reconcileVMLocked(cur)
 		unlock()
 
@@ -2381,7 +2814,9 @@ func (m *Manager) reconcileAll() {
 			poolChanged = true
 			continue
 		}
-		_ = m.syncSSHConfig()
+		if updated.State != prevState || !slices.Equal(updated.GuestIPs, prevIPs) {
+			_ = m.syncSSHConfig()
+		}
 		m.emit("vm.updated", updated.Name, updated)
 	}
 
@@ -2392,9 +2827,13 @@ func (m *Manager) reconcileAll() {
 }
 
 func (m *Manager) reconcileAndPublishLocked(vm *model.VM) *model.VM {
+	prevState := vm.State
+	prevIPs := append([]string(nil), vm.GuestIPs...)
 	updated, changed := m.reconcileVMLocked(vm)
 	if changed && !updated.PoolStandby {
-		_ = m.syncSSHConfig()
+		if updated.State != prevState || !slices.Equal(updated.GuestIPs, prevIPs) {
+			_ = m.syncSSHConfig()
+		}
 		m.emit("vm.updated", updated.Name, updated)
 	}
 	return updated
@@ -2409,6 +2848,8 @@ func (m *Manager) reconcileVMLocked(vm *model.VM) (*model.VM, bool) {
 	newTSIP, newTSDNS := vm.TailscaleIP, vm.TailscaleDNS
 	newPoolReady := vm.PoolReady
 	newLastErr := vm.LastError
+	newCPUPercent, newMemRSS := vm.CPUPercent, vm.MemRSSBytes
+	transitionedToStopped := false
 
 	if qmp, err := qemu.DialQMP(paths.QMPSock, 400*time.Millisecond); err == nil {
 		st, err := qmp.Status()
@@ -2439,11 +2880,57 @@ func (m *Manager) reconcileVMLocked(vm *model.VM) (*model.VM, bool) {
 			newState, newPID, newIPs, newStartedAt = model.StateStopped, 0, nil, nil
 			newTSIP, newTSDNS = "", ""
 			newPoolReady = false
+			newCPUPercent, newMemRSS = 0, 0
+			transitionedToStopped = true
 		} else if vm.State == model.StateError && vm.PID > 0 {
 			newPID = 0
 			newStartedAt = nil
 			newIPs = nil
 			newTSIP, newTSDNS = "", ""
+			newCPUPercent, newMemRSS = 0, 0
+		}
+	}
+
+	if newState == model.StateStopped || newPID == 0 {
+		m.deleteProcSample(vm.PID)
+		newCPUPercent = 0
+		newMemRSS = 0
+	}
+
+	// Auto-delete disposable/ephemeral VMs on clean guest self-shutdown.
+	if transitionedToStopped && vm.Ephemeral && !vm.PoolStandby {
+		for _, s := range []string{paths.QMPSock, paths.VNCSock, paths.SerialSock, paths.QGASock, paths.PIDFile} {
+			_ = os.Remove(s)
+		}
+		_ = m.store.DeleteVM(vm.Name)
+		_ = os.RemoveAll(paths.DataDir)
+		_ = os.RemoveAll(paths.RunDir)
+		_ = m.syncSSHConfig()
+		m.emit("vm.deleted", vm.Name, nil)
+		deleted := *vm
+		deleted.State = model.StateStopped
+		deleted.PID = 0
+		deleted.StartedAt = nil
+		deleted.GuestIPs = nil
+		deleted.TailscaleIP = ""
+		deleted.TailscaleDNS = ""
+		deleted.CPUPercent = 0
+		deleted.MemRSSBytes = 0
+		return &deleted, false
+	}
+
+	if newState == model.StateRunning && newPID > 0 {
+		if sample, err := m.readProcSample(newPID); err == nil {
+			m.procMu.Lock()
+			prev, hasPrev := m.procSamples[newPID]
+			m.procSamples[newPID] = sample
+			m.procMu.Unlock()
+			if hasPrev {
+				newCPUPercent = qemu.ComputeCPUPercent(prev, sample)
+			} else {
+				newCPUPercent = 0
+			}
+			newMemRSS = sample.RSSBytes
 		}
 	}
 
@@ -2460,7 +2947,7 @@ func (m *Manager) reconcileVMLocked(vm *model.VM) (*model.VM, bool) {
 				if tsIP := qemu.FindTailscaleIP(validIPs); tsIP != "" {
 					newTSIP = tsIP
 					if hostTS := m.detectHostTailscale(); hostTS.Tailnet != "" {
-						newTSDNS = strings.ToLower(vm.Name) + "." + hostTS.Tailnet
+						newTSDNS = strings.ToLower(m.tailscaleHostname(vm.Name)) + "." + hostTS.Tailnet
 					} else {
 						newTSDNS = ""
 					}
@@ -2475,7 +2962,8 @@ func (m *Manager) reconcileVMLocked(vm *model.VM) (*model.VM, bool) {
 
 	if newState != vm.State || newPID != vm.PID || !slices.Equal(newIPs, vm.GuestIPs) ||
 		newTSIP != vm.TailscaleIP || newTSDNS != vm.TailscaleDNS ||
-		newPoolReady != vm.PoolReady || newLastErr != vm.LastError {
+		newPoolReady != vm.PoolReady || newLastErr != vm.LastError ||
+		newCPUPercent != vm.CPUPercent || newMemRSS != vm.MemRSSBytes {
 		if updated, err := m.store.UpdateVM(vm.Name, func(v *model.VM) error {
 			v.State = newState
 			v.PID = newPID
@@ -2485,6 +2973,8 @@ func (m *Manager) reconcileVMLocked(vm *model.VM) (*model.VM, bool) {
 			v.StartedAt = newStartedAt
 			v.PoolReady = newPoolReady
 			v.LastError = newLastErr
+			v.CPUPercent = newCPUPercent
+			v.MemRSSBytes = newMemRSS
 			return nil
 		}); err == nil {
 			return updated, true
@@ -2548,6 +3038,7 @@ func (m *Manager) writeSeedISO(vm *model.VM, paths qemu.VMPaths, password, tsAut
 	return qemu.WriteSeedISO(paths.SeedISO, qemu.ProvisionOptions{
 		InstanceID:        vm.InstanceID,
 		Hostname:          vm.Name,
+		TailscaleHostname: m.tailscaleHostname(vm.Name),
 		Username:          vm.Username,
 		Password:          password,
 		SSHPublicKeys:     m.authorizedKeysForVM(vm.SSHPublicKey),

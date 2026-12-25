@@ -125,7 +125,9 @@ func (c Config) AuthorizedKeysPath() string  { return filepath.Join(c.KeysDir(),
 func (c Config) APITokenPath() string        { return filepath.Join(c.KeysDir(), "api.token") }
 func (c Config) SSHConfigPath() string       { return filepath.Join(c.DataDir, "ssh_config") }
 func (c Config) TailscaleKeyPath() string    { return filepath.Join(c.KeysDir(), "tailscale.key") }
+func (c Config) TailscaleOAuthPath() string  { return filepath.Join(c.KeysDir(), "tailscale_oauth.json") }
 func (c Config) TailscaleConfigPath() string { return filepath.Join(c.DataDir, "tailscale.json") }
+func (c Config) ExportsDir() string          { return filepath.Join(c.DataDir, "exports") }
 func (c Config) PoolConfigPath() string      { return filepath.Join(c.DataDir, "pool.json") }
 
 // AcquireDaemonLock obtains a non-blocking exclusive flock on <dataDir>/omamoxd.lock
@@ -160,7 +162,7 @@ func (c Config) EnsureDirs() error {
 	if err := verifyOwnedDir(c.RuntimeDir); err != nil {
 		return err
 	}
-	for _, d := range []string{c.ImagesDir(), c.VMsDir(), c.KeysDir(), c.RuntimeDir, filepath.Join(c.RuntimeDir, "vms")} {
+	for _, d := range []string{c.ImagesDir(), c.VMsDir(), c.KeysDir(), c.ExportsDir(), c.RuntimeDir, filepath.Join(c.RuntimeDir, "vms")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}

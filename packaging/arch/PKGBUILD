@@ -3,19 +3,23 @@ pkgname=omamox
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Focused QEMU hypervisor and embedded Web UI for Omarchy Tiny and Full Omarchy"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/omacom/omamox"
 license=('MIT')
 depends=(
   'qemu-base'
+  'openssh'
+)
+depends_x86_64=(
   'qemu-hw-display-virtio-vga'
   'edk2-ovmf'
-  'openssh'
 )
 makedepends=('go')
 optdepends=(
+  'edk2-aarch64: UEFI firmware for ARM64 (aarch64) hosts'
+  'qemu-hw-display-virtio-gpu-gl: 3D GPU acceleration (--gpu / virtio-gpu-gl)'
   'gliff: one-click native Hyprland remote desktop over SSH'
-  'tailscale: automatic Tailnet enrollment for VMs and remote UI access'
+  'tailscale: automatic Tailnet enrollment, OAuth minting, and Tailscale Serve UI'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 # Replace 'SKIP' with the release tarball's SHA-256 checksum (e.g. via updpkgsums) before publishing a tagged release.
@@ -40,6 +44,7 @@ package() {
   cd "${pkgname}-${pkgver}"
   install -Dm755 bin/omamox "${pkgdir}/usr/bin/omamox"
   install -Dm644 packaging/arch/omamox.service "${pkgdir}/usr/lib/systemd/user/omamox.service"
+  install -Dm644 packaging/arch/omamox-shutdown.service "${pkgdir}/usr/lib/systemd/user/omamox-shutdown.service"
   install -Dm644 packaging/arch/Omamox.desktop "${pkgdir}/usr/share/applications/Omamox.desktop"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

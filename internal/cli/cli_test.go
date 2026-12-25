@@ -323,6 +323,23 @@ func TestSystemdUnitKillModeProcess(t *testing.T) {
 	if !strings.Contains(printed, "KillMode=process") || !strings.Contains(printed, "EnvironmentFile=-%h/.config/omamox/daemon.env") {
 		t.Fatalf("cmdSystemd print missing expected directives:\n%s", printed)
 	}
+	for _, want := range []string{
+		"omamox-shutdown.service",
+		"Type=oneshot",
+		"RemainAfterExit=yes",
+		"ExecStart=/bin/true",
+		"shutdown",
+		"TimeoutStopSec=30",
+	} {
+		if !strings.Contains(printed, want) {
+			t.Fatalf("cmdSystemd print missing shutdown unit directive %q:\n%s", want, printed)
+		}
+	}
+
+	shutUnit := renderSystemdShutdownUnit(`/opt/my apps/omamox`)
+	if !strings.Contains(shutUnit, `ExecStop="/opt/my apps/omamox" shutdown`) {
+		t.Fatalf("expected quoted ExecStop in shutdown unit:\n%s", shutUnit)
+	}
 }
 
 func TestTokenCommand(t *testing.T) {
@@ -528,5 +545,271 @@ func TestKeysCLICommands(t *testing.T) {
 	keys, err = client.ListAuthorizedSSHKeys()
 	if err != nil || len(keys) != 0 {
 		t.Fatalf("expected 0 keys after rm, got %+v err=%v", keys, err)
+	}
+}
+
+func TestNewCLICommands(t *testing.T) {
+	var (
+		pullPolls       int
+		lastCloneReq    model.CloneVMRequest
+		lastCreateReq   model.CreateVMRequest
+		lastTailscale   model.UpdateTailscaleRequest
+		lastServeEnable *bool
+		lastExecReq     model.ExecRequest
+		lastImportReq   model.ImportVMRequest
+		shutdownCalled  bool
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/images/pull":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(model.PullJob{
+				ID:         "job-1",
+				Name:       "omarchy-4.6.3",
+				Status:     "running",
+				BytesDone:  512,
+				BytesTotal: 1024,
+				Percent:    50,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images/pulls/job-1":
+			pullPolls++
+			_ = json.NewEncoder(w).Encode(model.PullJob{
+				ID:         "job-1",
+				Name:       "omarchy-4.6.3",
+				Status:     "done",
+				BytesDone:  1024,
+				BytesTotal: 1024,
+				Percent:    100,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tailscale":
+			_ = json.NewEncoder(w).Encode(model.TailscaleConfig{
+				DefaultTags:       "tag:existing",
+				TailscaleSSH:      true,
+				OAuthConfigured:   true,
+				OAuthClientIDHint: "kOAu...",
+				HostnamePrefix:    "nuc1",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/tailscale":
+			_ = json.NewDecoder(r.Body).Decode(&lastTailscale)
+			prefix := ""
+			if lastTailscale.HostnamePrefix != nil {
+				prefix = *lastTailscale.HostnamePrefix
+			}
+			_ = json.NewEncoder(w).Encode(model.TailscaleConfig{
+				OAuthConfigured:   lastTailscale.OAuthClientID != "",
+				OAuthClientIDHint: "kOAu...",
+				DefaultTags:       lastTailscale.DefaultTags,
+				HostnamePrefix:    prefix,
+				TailscaleSSH:      true,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tailscale/serve":
+			var body struct {
+				Enable bool `json:"enable"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastServeEnable = &body.Enable
+			urlVal := ""
+			if body.Enable {
+				urlVal = "https://nuc1.tailnet.ts.net/"
+			}
+			_ = json.NewEncoder(w).Encode(model.TailscaleConfig{
+				ServeEnabled: body.Enable,
+				ServeURL:     urlVal,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+			_ = json.NewDecoder(r.Body).Decode(&lastCreateReq)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(model.VM{
+				Name:      lastCreateReq.Name,
+				Mode:      lastCreateReq.Mode,
+				Preset:    lastCreateReq.Preset,
+				Ephemeral: lastCreateReq.Ephemeral,
+				GPUAccel:  lastCreateReq.GPUAccel,
+				State:     model.StateRunning,
+				VCPUs:     2,
+				MemoryMB:  2048,
+				DiskGB:    30,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+			_ = json.NewEncoder(w).Encode([]*model.VM{
+				{
+					Name:        "scratch-1",
+					Mode:        model.ModeTiny,
+					Preset:      "small",
+					State:       model.StateRunning,
+					VCPUs:       2,
+					MemoryMB:    2048,
+					MemRSSBytes: 380 * 1024 * 1024,
+					CPUPercent:  1.4,
+					Ephemeral:   true,
+					SSHPort:     22201,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run":
+			_ = json.NewEncoder(w).Encode(model.VM{Name: "scratch-run", State: model.StateRunning, Mode: model.ModeTiny})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run/ssh-ready":
+			_ = json.NewEncoder(w).Encode(api.SSHReadyStatus{Ready: true, Host: "127.0.0.1", Port: 22201})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/scratch-run/gliff":
+			_ = json.NewEncoder(w).Encode(model.GliffInfo{GliffAvailable: true, Launched: true, SSHAlias: "omamox-scratch-run"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/dev1/clone":
+			_ = json.NewDecoder(r.Body).Decode(&lastCloneReq)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(model.VM{Name: lastCloneReq.TargetName, State: model.StateRunning})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/dev1/exec":
+			_ = json.NewDecoder(r.Body).Decode(&lastExecReq)
+			code := 0
+			if len(lastExecReq.Command) > 0 && lastExecReq.Command[0] == "false" {
+				code = 7
+			}
+			_ = json.NewEncoder(w).Encode(model.ExecResult{
+				ExitCode: code,
+				Stdout:   "guest-out\n",
+				Stderr:   "",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/dev1/export":
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write([]byte("fake-tar-gz-bytes"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/import":
+			_ = json.NewDecoder(r.Body).Decode(&lastImportReq)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(model.VM{
+				Name:     lastImportReq.Name,
+				Mode:     model.ModeTiny,
+				Preset:   "small",
+				VCPUs:    2,
+				MemoryMB: 2048,
+				DiskGB:   30,
+				State:    model.StateStopped,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/system/shutdown":
+			shutdownCalled = true
+			_ = json.NewEncoder(w).Encode(api.ShutdownResult{Stopped: true, Errors: []string{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := config.Config{ListenAddr: ts.URL}
+	client := api.NewClient(cfg, ts.URL)
+
+	// 1. image pull
+	out, err := captureStdout(t, func() error {
+		return cmdImage(cfg, ts.URL, client, []string{"pull", "omarchy-iso"})
+	})
+	if err != nil || pullPolls < 1 || !strings.Contains(out, `Pulled image "omarchy-4.6.3"`) {
+		t.Fatalf("image pull: out=%q polls=%d err=%v", out, pullPolls, err)
+	}
+
+	// 2. tailscale set-oauth via env var (must not print secret)
+	t.Setenv("OMAMOX_TAILSCALE_OAUTH_SECRET", "tskey-client-super-secret")
+	out, err = captureStdout(t, func() error {
+		return cmdTailscale(client, []string{"set-oauth", "kOAuthClientID", "--tags", "tag:omamox", "--prefix", "nuc1"})
+	})
+	if err != nil || lastTailscale.OAuthClientID != "kOAuthClientID" || lastTailscale.OAuthClientSecret != "tskey-client-super-secret" ||
+		lastTailscale.HostnamePrefix == nil || *lastTailscale.HostnamePrefix != "nuc1" {
+		t.Fatalf("tailscale set-oauth: req=%+v err=%v", lastTailscale, err)
+	}
+	if strings.Contains(out, "super-secret") {
+		t.Fatalf("tailscale set-oauth leaked secret in output: %q", out)
+	}
+
+	// 3. tailscale set-prefix & serve on/off
+	if _, err := captureStdout(t, func() error {
+		return cmdTailscale(client, []string{"set-prefix", "box2"})
+	}); err != nil || lastTailscale.HostnamePrefix == nil || *lastTailscale.HostnamePrefix != "box2" {
+		t.Fatalf("tailscale set-prefix: req=%+v err=%v", lastTailscale, err)
+	}
+	out, err = captureStdout(t, func() error {
+		return cmdTailscale(client, []string{"serve", "on"})
+	})
+	if err != nil || lastServeEnable == nil || !*lastServeEnable || !strings.Contains(out, "https://nuc1.tailnet.ts.net/") {
+		t.Fatalf("tailscale serve on: out=%q enable=%v err=%v", out, lastServeEnable, err)
+	}
+	if _, err := captureStdout(t, func() error {
+		return cmdTailscale(client, []string{"serve", "off"})
+	}); err != nil || lastServeEnable == nil || *lastServeEnable {
+		t.Fatalf("tailscale serve off: enable=%v err=%v", lastServeEnable, err)
+	}
+
+	// 4. new --ephemeral --gpu
+	if _, err := captureStdout(t, func() error {
+		return cmdNew(client, []string{"scratch-gpu", "--ephemeral", "--gpu"})
+	}); err != nil || !lastCreateReq.Ephemeral || !lastCreateReq.GPUAccel {
+		t.Fatalf("cmdNew --ephemeral --gpu: req=%+v err=%v", lastCreateReq, err)
+	}
+
+	// 5. ls shows live RSS / CPU and [scratch]
+	out, err = captureStdout(t, func() error {
+		return cmdList(client, nil)
+	})
+	if err != nil || !strings.Contains(out, "scratch-1 [scratch]") || !strings.Contains(out, "380M / 2G (1.4%)") {
+		t.Fatalf("cmdList live usage: out=%q err=%v", out, err)
+	}
+
+	// 6. clone with @snapshot
+	if _, err := captureStdout(t, func() error {
+		return cmdClone(client, []string{"dev1@before-upgrade", "dev2", "--start"})
+	}); err != nil || lastCloneReq.Snapshot != "before-upgrade" || lastCloneReq.TargetName != "dev2" || !lastCloneReq.StartNow {
+		t.Fatalf("cmdClone @snap: req=%+v err=%v", lastCloneReq, err)
+	}
+
+	// 7. exec propagates stdout and guest exit code
+	out, err = captureStdout(t, func() error {
+		return cmdExec(client, []string{"dev1", "--", "uname", "-a"})
+	})
+	if err != nil || out != "guest-out\n" || !reflect.DeepEqual(lastExecReq.Command, []string{"uname", "-a"}) {
+		t.Fatalf("cmdExec ok: out=%q req=%+v err=%v", out, lastExecReq, err)
+	}
+	if err := cmdExec(client, []string{"dev1", "--", "false"}); err == nil {
+		t.Fatal("expected non-zero exitCodeError from cmdExec")
+	} else if ec, ok := err.(exitCodeError); !ok || ec.code != 7 {
+		t.Fatalf("expected exitCodeError{7}, got %T %v", err, err)
+	}
+
+	// 8. cp rejects remote addr and parses <vm>:<path> specs cleanly
+	if err := cmdCP("http://remote.example:8090", client, []string{"dev1:/tmp/a", "./a"}); err == nil || !strings.Contains(err.Error(), "local access") {
+		t.Fatalf("expected remote addr rejection from cmdCP, got %v", err)
+	}
+	if vm, p, ok := parseVMCopySpec("dev1:/etc/hosts"); !ok || vm != "dev1" || p != "/etc/hosts" {
+		t.Fatalf("parseVMCopySpec remote: vm=%q p=%q ok=%v", vm, p, ok)
+	}
+	if _, _, ok := parseVMCopySpec("./local:file"); ok {
+		t.Fatal("expected local ./ path not parsed as VM spec")
+	}
+
+	// 9. export & import
+	exportDest := filepath.Join(t.TempDir(), "dev1.tar.gz")
+	if _, err := captureStdout(t, func() error {
+		return cmdExport(client, []string{"dev1", exportDest})
+	}); err != nil {
+		t.Fatalf("cmdExport: %v", err)
+	}
+	rawExport, err := os.ReadFile(exportDest)
+	if err != nil || string(rawExport) != "fake-tar-gz-bytes" {
+		t.Fatalf("exported file mismatch: %q err=%v", string(rawExport), err)
+	}
+	if _, err := captureStdout(t, func() error {
+		return cmdImport(client, []string{exportDest, "--name", "dev1-copy"})
+	}); err != nil || lastImportReq.Name != "dev1-copy" || lastImportReq.ArchivePath != exportDest {
+		t.Fatalf("cmdImport: req=%+v err=%v", lastImportReq, err)
+	}
+
+	// 10. shutdown
+	out, err = captureStdout(t, func() error {
+		return cmdShutdown(client, nil)
+	})
+	if err != nil || !shutdownCalled || !strings.Contains(out, "All running instances stopped") {
+		t.Fatalf("cmdShutdown: out=%q called=%v err=%v", out, shutdownCalled, err)
+	}
+
+	// 11. run --rm --gliff
+	out, err = captureStdout(t, func() error {
+		return cmdRun("", client, []string{"scratch-run", "--rm", "--gliff", "--gpu"})
+	})
+	if err != nil || !lastCreateReq.Ephemeral || !lastCreateReq.GPUAccel || !strings.Contains(out, "Launched Gliff -> omamox-scratch-run") {
+		t.Fatalf("cmdRun --rm --gliff: out=%q req=%+v err=%v", out, lastCreateReq, err)
 	}
 }

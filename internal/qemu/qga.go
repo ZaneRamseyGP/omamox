@@ -279,6 +279,26 @@ func GuestExec(sockPath, path string, args []string, stdin []byte, timeout time.
 	}
 }
 
+// GuestTailscaleLogout performs a best-effort `tailscale logout` inside the guest via qemu-guest-agent
+// so ephemeral or deleted VMs cleanly deregister from the Tailnet.
+func GuestTailscaleLogout(sockPath string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	code, _, stderr, err := GuestExec(sockPath, "tailscale", []string{"logout"}, nil, timeout)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			return fmt.Errorf("guest tailscale logout exited with status %d", code)
+		}
+		return fmt.Errorf("guest tailscale logout exited with status %d: %s", code, detail)
+	}
+	return nil
+}
+
 // QueryGuestIPs asks qemu-guest-agent over its virtio-serial Unix socket for non-loopback IPv4 addresses.
 // Uses guest-sync-delimited (0xff sentinel) first so stale unread responses from earlier polls cannot desync framing.
 func QueryGuestIPs(sockPath string, timeout time.Duration) []string {

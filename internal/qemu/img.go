@@ -95,6 +95,25 @@ func ConvertRawToQCOW2(srcPath, destPath string) error {
 	return err
 }
 
+// ConvertSnapshot extracts a named internal qcow2 snapshot from srcPath into a standalone
+// qcow2 image at destPath (mode 0600) for snapshot branching / cloning.
+func ConvertSnapshot(srcPath, snapName, destPath string) error {
+	snapName = strings.TrimSpace(snapName)
+	if snapName == "" {
+		return fmt.Errorf("snapshot name is required")
+	}
+	if strings.ContainsAny(snapName, ",\x00\n\r") {
+		return fmt.Errorf("invalid snapshot name %q", snapName)
+	}
+	if _, err := runQemuImg("convert", "-f", "qcow2", "-O", "qcow2", "-l", "snapshot.name="+snapName, srcPath, destPath); err != nil {
+		return err
+	}
+	if err := os.Chmod(destPath, 0o600); err != nil {
+		return fmt.Errorf("chmod %s: %w", destPath, err)
+	}
+	return nil
+}
+
 // ListDiskSnapshots reads snapshots from a qcow2 image (works both offline and with --force-share while running).
 func ListDiskSnapshots(diskPath string) ([]model.Snapshot, error) {
 	if _, err := os.Stat(diskPath); err != nil {

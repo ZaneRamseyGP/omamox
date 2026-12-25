@@ -44,6 +44,10 @@ type mockBackend struct {
 	authKeys         []model.AuthorizedSSHKey
 	tailscale        model.TailscaleConfig
 	pool             model.PoolStatus
+	pullJobs         map[string]*model.PullJob
+	lastCloneSnap    string
+	lastServeAddr    string
+	stopAllErrs      []error
 }
 
 func newMockBackend(tmpDir string) *mockBackend {
@@ -58,8 +62,9 @@ func newMockBackend(tmpDir string) *mockBackend {
 		vms:     map[string]*model.VM{},
 		images:  map[string]*model.Image{},
 		snaps:   map[string][]model.Snapshot{},
-		subs:    map[chan model.Event]struct{}{},
-		vmPaths: map[string]qemu.VMPaths{},
+		subs:     map[chan model.Event]struct{}{},
+		vmPaths:  map[string]qemu.VMPaths{},
+		pullJobs: map[string]*model.PullJob{},
 		tailscale: model.TailscaleConfig{
 			TailscaleSSH:    true,
 			HostTailnet:     "tailtest.ts.net",
@@ -201,9 +206,33 @@ func (m *mockBackend) SetTailscaleConfig(req model.UpdateTailscaleRequest) (mode
 			m.tailscale.KeyHint = "****"
 		}
 	}
+	if id := strings.TrimSpace(req.OAuthClientID); id != "" && strings.TrimSpace(req.OAuthClientSecret) != "" {
+		m.tailscale.OAuthConfigured = true
+		if len(id) > 4 {
+			m.tailscale.OAuthClientIDHint = id[:4] + "..."
+		} else {
+			m.tailscale.OAuthClientIDHint = "****"
+		}
+	}
+	if req.HostnamePrefix != nil {
+		m.tailscale.HostnamePrefix = strings.TrimSpace(*req.HostnamePrefix)
+	}
 	m.tailscale.DefaultTags = strings.TrimSpace(req.DefaultTags)
 	if req.TailscaleSSH != nil {
 		m.tailscale.TailscaleSSH = *req.TailscaleSSH
+	}
+	return m.tailscale, nil
+}
+
+func (m *mockBackend) SetTailscaleServe(enable bool, listenAddr string) (model.TailscaleConfig, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastServeAddr = listenAddr
+	m.tailscale.ServeEnabled = enable
+	if enable {
+		m.tailscale.ServeURL = "https://omamox-box.tailtest.ts.net/"
+	} else {
+		m.tailscale.ServeURL = ""
 	}
 	return m.tailscale, nil
 }
@@ -314,6 +343,8 @@ func (m *mockBackend) CreateVM(req model.CreateVMRequest) (*model.VM, error) {
 		DiskGB:            30,
 		Username:          "omarchy",
 		PasswordlessLogin: pwless,
+		Ephemeral:         req.Ephemeral,
+		GPUAccel:          req.GPUAccel,
 		SSHPort:           22201,
 		State:             state,
 		CreatedAt:         time.Now().UTC(),
@@ -395,7 +426,112 @@ func (m *mockBackend) CloneVM(src string, req model.CloneVMRequest) (*model.VM, 
 	if _, err := m.GetVM(src); err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	m.lastCloneSnap = req.Snapshot
+	m.mu.Unlock()
 	return m.CreateVM(model.CreateVMRequest{Name: req.TargetName, StartNow: req.StartNow})
+}
+
+func (m *mockBackend) ExecVM(name string, req model.ExecRequest) (*model.ExecResult, error) {
+	vm, err := m.GetVM(name)
+	if err != nil {
+		return nil, err
+	}
+	if vm.State != model.StateRunning {
+		return nil, fmt.Errorf("%w: vm %q is not running", manager.ErrConflict, name)
+	}
+	if len(req.Command) == 0 {
+		return nil, fmt.Errorf("%w: command is required", manager.ErrInvalid)
+	}
+	return &model.ExecResult{
+		ExitCode: 0,
+		Stdout:   "ran:" + strings.Join(req.Command, " ") + "\n",
+		Stderr:   "",
+	}, nil
+}
+
+func (m *mockBackend) ExportVMToWriter(name string, w io.Writer) error {
+	vm, err := m.GetVM(name)
+	if err != nil {
+		return err
+	}
+	if vm.State == model.StateRunning || vm.State == model.StateStarting || vm.State == model.StatePaused {
+		return fmt.Errorf("%w: stop %q before exporting", manager.ErrConflict, name)
+	}
+	_, err = io.WriteString(w, "mock-tar-gz:"+vm.Name)
+	return err
+}
+
+func (m *mockBackend) ImportVM(archivePath, newName string) (*model.VM, error) {
+	if strings.TrimSpace(archivePath) == "" {
+		return nil, fmt.Errorf("%w: archive_path is required", manager.ErrInvalid)
+	}
+	name := strings.TrimSpace(newName)
+	if name == "" {
+		name = "imported-vm"
+	}
+	return m.CreateVM(model.CreateVMRequest{Name: name})
+}
+
+func (m *mockBackend) StopAllVMs() []error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, vm := range m.vms {
+		if vm.State == model.StateRunning || vm.State == model.StatePaused {
+			vm.State = model.StateStopped
+		}
+	}
+	return append([]error(nil), m.stopAllErrs...)
+}
+
+func (m *mockBackend) StartImagePull(req model.PullImageRequest) (*model.PullJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	name := req.Name
+	if name == "" {
+		name = "omarchy-4.6.3"
+	}
+	u := req.URL
+	if u == "" || u == "omarchy-iso" {
+		u = "https://iso.omarchy.org/omarchy-4.6.3-x86.iso"
+	}
+	now := time.Now().UTC()
+	job := &model.PullJob{
+		ID:         fmt.Sprintf("pull-%d", len(m.pullJobs)+1),
+		Name:       name,
+		URL:        u,
+		Status:     "done",
+		BytesDone:  1024,
+		BytesTotal: 1024,
+		Percent:    100,
+		StartedAt:  now,
+		FinishedAt: &now,
+	}
+	m.pullJobs[job.ID] = job
+	cp := *job
+	return &cp, nil
+}
+
+func (m *mockBackend) ListPullJobs() []*model.PullJob {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*model.PullJob, 0, len(m.pullJobs))
+	for _, j := range m.pullJobs {
+		cp := *j
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func (m *mockBackend) GetPullJob(id string) (*model.PullJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.pullJobs[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: pull job %q not found", manager.ErrNotFound, id)
+	}
+	cp := *j
+	return &cp, nil
 }
 
 func (m *mockBackend) SealVM(name string, req model.SealVMRequest) (*model.Image, error) {
@@ -1519,5 +1655,163 @@ func TestWSTerminalReaderCleanupOnEarlyExit(t *testing.T) {
 
 	if after := runtime.NumGoroutine(); after > before+4 {
 		t.Fatalf("possible goroutine leak after early terminal exit: before=%d after=%d", before, after)
+	}
+}
+
+func TestNewEndpointsThemeQRPullServeExecExportImportShutdown(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	srv := NewServer(mb, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := NewClient(mb.cfg, ts.URL)
+	client.SetToken(srv.Token())
+
+	// 1. GET /api/v1/theme.css is exempt from auth and serves text/css
+	resp, err := http.Get(ts.URL + "/api/v1/theme.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cssBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/css") {
+		t.Fatalf("GET /api/v1/theme.css: status=%d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), string(cssBody))
+	}
+	if _, err := client.ThemeCSS(); err != nil {
+		t.Fatalf("client.ThemeCSS: %v", err)
+	}
+
+	// 2. GET /api/v1/auth/qr requires auth
+	resp, err = http.Get(ts.URL + "/api/v1/auth/qr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /api/v1/auth/qr unauth: expected 401, got %d", resp.StatusCode)
+	}
+
+	qrResp, err := client.AuthQR()
+	if err != nil {
+		t.Fatalf("client.AuthQR: %v", err)
+	}
+	if !strings.Contains(qrResp.URL, "#unlock="+srv.Token()) || !strings.Contains(qrResp.SVG, "<svg") || qrResp.ServeEnabled {
+		t.Fatalf("unexpected AuthQR before serve: %+v", qrResp)
+	}
+
+	// 3. POST /api/v1/tailscale/serve enables Serve and updates QR URL & Host allowlist
+	tsCfg, err := client.SetTailscaleServe(true)
+	if err != nil || !tsCfg.ServeEnabled || tsCfg.ServeURL != "https://omamox-box.tailtest.ts.net/" {
+		t.Fatalf("SetTailscaleServe(true): %+v err=%v", tsCfg, err)
+	}
+	qrAfterServe, err := client.AuthQR()
+	if err != nil {
+		t.Fatalf("client.AuthQR after serve: %v", err)
+	}
+	wantURL := "https://omamox-box.tailtest.ts.net/#unlock=" + srv.Token()
+	if qrAfterServe.URL != wantURL || !qrAfterServe.ServeEnabled || qrAfterServe.ServeURL != tsCfg.ServeURL {
+		t.Fatalf("AuthQR after serve: got %+v, want URL %q", qrAfterServe, wantURL)
+	}
+	if !srv.isAllowedHost("omamox-box.tailtest.ts.net:443") {
+		t.Fatal("expected ServeURL host to be permitted by Host allowlist")
+	}
+
+	// 4. Image pull endpoints (202 Accepted, list, get, 404)
+	pullReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/images/pull", strings.NewReader(`{"url":"omarchy-iso"}`))
+	pullReq.Header.Set("Content-Type", "application/json")
+	pullReq.Header.Set("Authorization", "Bearer "+srv.Token())
+	pullHTTPResp, err := http.DefaultClient.Do(pullReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job model.PullJob
+	_ = json.NewDecoder(pullHTTPResp.Body).Decode(&job)
+	pullHTTPResp.Body.Close()
+	if pullHTTPResp.StatusCode != http.StatusAccepted || job.ID == "" || job.Name != "omarchy-4.6.3" {
+		t.Fatalf("POST /api/v1/images/pull: status=%d job=%+v", pullHTTPResp.StatusCode, job)
+	}
+	jobs, err := client.ListPullJobs()
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ListPullJobs: %+v err=%v", jobs, err)
+	}
+	gotJob, err := client.GetPullJob(job.ID)
+	if err != nil || gotJob.ID != job.ID {
+		t.Fatalf("GetPullJob: %+v err=%v", gotJob, err)
+	}
+	if _, err := client.GetPullJob("missing-job"); err == nil {
+		t.Fatal("expected 404 for unknown pull job")
+	}
+
+	// 5. Exec endpoint
+	_, err = client.CreateVM(model.CreateVMRequest{Name: "execvm", StartNow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execRes, err := client.ExecVM("execvm", model.ExecRequest{Command: []string{"uname", "-a"}, TimeoutSec: 15})
+	if err != nil || execRes.ExitCode != 0 || execRes.Stdout != "ran:uname -a\n" {
+		t.Fatalf("ExecVM: %+v err=%v", execRes, err)
+	}
+
+	// 6. Export fails with 409 while running, succeeds with gzip headers when stopped
+	exportErrReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/vms/execvm/export", nil)
+	exportErrReq.Header.Set("Authorization", "Bearer "+srv.Token())
+	exportErrResp, err := http.DefaultClient.Do(exportErrReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportErrResp.Body.Close()
+	if exportErrResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 exporting running VM, got %d", exportErrResp.StatusCode)
+	}
+
+	if _, err := client.StopVM("execvm", false); err != nil {
+		t.Fatal(err)
+	}
+	exportOKReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/vms/execvm/export", nil)
+	exportOKReq.Header.Set("Authorization", "Bearer "+srv.Token())
+	exportOKResp, err := http.DefaultClient.Do(exportOKReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportBytes, _ := io.ReadAll(exportOKResp.Body)
+	exportOKResp.Body.Close()
+	if exportOKResp.StatusCode != http.StatusOK ||
+		exportOKResp.Header.Get("Content-Type") != "application/gzip" ||
+		!strings.Contains(exportOKResp.Header.Get("Content-Disposition"), `filename="execvm.omamox.tar.gz"`) ||
+		string(exportBytes) != "mock-tar-gz:execvm" {
+		t.Fatalf("GET /api/v1/vms/execvm/export: status=%d ct=%q cd=%q body=%q",
+			exportOKResp.StatusCode, exportOKResp.Header.Get("Content-Type"), exportOKResp.Header.Get("Content-Disposition"), string(exportBytes))
+	}
+
+	var buf strings.Builder
+	if err := client.ExportVMToWriter("execvm", &buf); err != nil || buf.String() != "mock-tar-gz:execvm" {
+		t.Fatalf("client.ExportVMToWriter: body=%q err=%v", buf.String(), err)
+	}
+
+	// 7. Import VM endpoint (201 Created)
+	imported, err := client.ImportVM(model.ImportVMRequest{ArchivePath: "/tmp/execvm.omamox.tar.gz", Name: "restored"})
+	if err != nil || imported.Name != "restored" {
+		t.Fatalf("ImportVM: %+v err=%v", imported, err)
+	}
+
+	// 8. System shutdown endpoint
+	if _, err := client.StartVM("restored"); err != nil {
+		t.Fatal(err)
+	}
+	shutRes, err := client.ShutdownAll()
+	if err != nil || !shutRes.Stopped || len(shutRes.Errors) != 0 {
+		t.Fatalf("ShutdownAll: %+v err=%v", shutRes, err)
+	}
+	vmAfter, err := client.GetVM("restored")
+	if err != nil || vmAfter.State != model.StateStopped {
+		t.Fatalf("expected restored VM stopped after shutdown, got %+v err=%v", vmAfter, err)
+	}
+
+	mb.mu.Lock()
+	mb.stopAllErrs = []error{errors.New("vm stuck")}
+	mb.mu.Unlock()
+	shutErrRes, err := client.ShutdownAll()
+	if err != nil || shutErrRes.Stopped || len(shutErrRes.Errors) != 1 || shutErrRes.Errors[0] != "vm stuck" {
+		t.Fatalf("ShutdownAll with errors: %+v err=%v", shutErrRes, err)
 	}
 }

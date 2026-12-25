@@ -21,15 +21,17 @@ import (
 
 // Capabilities describes the QEMU/KVM/OVMF binaries available on this host.
 type Capabilities struct {
-	QEMUBinary     string
-	QEMUVersion    string
-	DefaultMachine string
-	QEMUImgBinary  string
-	OVMFCodePath   string
-	OVMFVarsPath   string
-	GliffBinary    string
-	KVM            bool
-	KVMError       string
+	Arch              string
+	QEMUBinary        string
+	QEMUVersion       string
+	DefaultMachine    string
+	QEMUImgBinary     string
+	OVMFCodePath      string
+	OVMFVarsPath      string
+	GliffBinary       string
+	KVM               bool
+	KVMError          string
+	GPUAccelAvailable bool
 }
 
 // HostTailscaleStatus describes the host machine's Tailscale connection status.
@@ -143,10 +145,11 @@ func parseTailscaleStatusJSON(data []byte) HostTailscaleStatus {
 	return st
 }
 
-// Detect inspects the local host for QEMU, qemu-img, OVMF UEFI firmware, Gliff, and KVM.
-// Static binary/version/OVMF probes are cached for 60s to avoid repeatedly spawning
-// `qemu-system-x86_64 --version` on periodic host telemetry polls.
+// Detect inspects the local host for QEMU, qemu-img, UEFI firmware, Gliff, 3D GPU support, and KVM.
+// Static binary/version/firmware/device probes are cached for 60s to avoid repeatedly spawning
+// QEMU binaries on periodic host telemetry polls.
 func Detect() Capabilities {
+	arch := runtime.GOARCH
 	detectCacheMu.Lock()
 	var c Capabilities
 	if !detectCachedAt.IsZero() && time.Since(detectCachedAt) < detectCacheTTL {
@@ -155,18 +158,29 @@ func Detect() Capabilities {
 	} else {
 		detectCacheMu.Unlock()
 
-		if p, err := exec.LookPath("qemu-system-x86_64"); err == nil {
+		c.Arch = arch
+		qemuBin := qemuBinaryNameForArch(arch)
+		if p, err := exec.LookPath(qemuBin); err == nil {
 			c.QEMUBinary = p
 			if out, err := exec.Command(p, "--version").Output(); err == nil {
 				line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
 				c.QEMUVersion = line
 			}
-			if out, err := exec.Command(p, "-machine", "help").Output(); err == nil {
+			if arch == "arm64" {
+				c.DefaultMachine = "virt"
+			} else if out, err := exec.Command(p, "-machine", "help").Output(); err == nil {
 				c.DefaultMachine = parseDefaultQ35Machine(string(out))
+			}
+			if out, err := exec.Command(p, "-device", "help").Output(); err == nil {
+				c.GPUAccelAvailable = parseGPUAccelSupport(string(out))
 			}
 		}
 		if c.DefaultMachine == "" {
-			c.DefaultMachine = "q35"
+			if arch == "arm64" {
+				c.DefaultMachine = "virt"
+			} else {
+				c.DefaultMachine = "q35"
+			}
 		}
 		if p, err := exec.LookPath("qemu-img"); err == nil {
 			c.QEMUImgBinary = p
@@ -174,7 +188,7 @@ func Detect() Capabilities {
 		if p, err := exec.LookPath("gliff"); err == nil {
 			c.GliffBinary = p
 		}
-		c.OVMFCodePath, c.OVMFVarsPath = findOVMF()
+		c.OVMFCodePath, c.OVMFVarsPath = findOVMFForArch(arch)
 
 		detectCacheMu.Lock()
 		detectCached = c
@@ -182,10 +196,10 @@ func Detect() Capabilities {
 		detectCacheMu.Unlock()
 	}
 
-	// KVM acceleration for qemu-system-x86_64 is only valid on native amd64 hosts.
-	if runtime.GOARCH != "amd64" {
+	// KVM hardware acceleration is supported on native amd64 and arm64 hosts.
+	if arch != "amd64" && arch != "arm64" {
 		c.KVM = false
-		c.KVMError = fmt.Sprintf("KVM for qemu-system-x86_64 requires amd64 host (current arch: %s)", runtime.GOARCH)
+		c.KVMError = fmt.Sprintf("KVM hardware acceleration requires amd64 or arm64 host (current arch: %s)", arch)
 		return c
 	}
 
@@ -201,6 +215,28 @@ func Detect() Capabilities {
 	}
 
 	return c
+}
+
+func normalizeArch(arch string) string {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "arm64", "aarch64":
+		return "arm64"
+	case "amd64", "x86_64":
+		return "amd64"
+	default:
+		return strings.ToLower(strings.TrimSpace(arch))
+	}
+}
+
+func qemuBinaryNameForArch(arch string) string {
+	if normalizeArch(arch) == "arm64" {
+		return "qemu-system-aarch64"
+	}
+	return "qemu-system-x86_64"
+}
+
+func parseGPUAccelSupport(deviceHelp string) bool {
+	return strings.Contains(deviceHelp, "virtio-gpu-gl-pci") || strings.Contains(deviceHelp, "egl-headless")
 }
 
 // parseDefaultQ35Machine extracts the concrete versioned q35 machine type
@@ -227,6 +263,32 @@ func parseDefaultQ35Machine(helpOutput string) string {
 }
 
 func findOVMF() (string, string) {
+	return findOVMFForArch(runtime.GOARCH)
+}
+
+func findOVMFForArch(arch string) (string, string) {
+	if normalizeArch(arch) == "arm64" {
+		pairs := [][2]string{
+			{"/usr/share/edk2/aarch64/QEMU_EFI.fd", "/usr/share/edk2/aarch64/QEMU_VARS.fd"},
+			{"/usr/share/AAVMF/AAVMF_CODE.fd", "/usr/share/AAVMF/AAVMF_VARS.fd"},
+		}
+		for _, p := range pairs {
+			if fileExists(p[0]) && fileExists(p[1]) {
+				return p[0], p[1]
+			}
+		}
+		for _, single := range []string{
+			"/usr/share/edk2/aarch64/QEMU_EFI.fd",
+			"/usr/share/AAVMF/AAVMF_CODE.fd",
+			"/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+		} {
+			if fileExists(single) {
+				return single, ""
+			}
+		}
+		return "", ""
+	}
+
 	pairs := [][2]string{
 		// Arch Linux / Omarchy (edk2-ovmf)
 		{"/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"},
@@ -257,22 +319,24 @@ func HostStats(dataDir string, totalVMs, runningVMs, totalImages int) model.Host
 	hostname, _ := os.Hostname()
 
 	info := model.HostInfo{
-		Hostname:        hostname,
-		Kernel:          readKernelRelease(),
-		OmarchyTinyHost: isOmarchyTinyHost(),
-		KVM:             caps.KVM,
-		KVMError:        caps.KVMError,
-		QEMUBinary:      caps.QEMUBinary,
-		QEMUVersion:     caps.QEMUVersion,
-		QEMUImgBinary:   caps.QEMUImgBinary,
-		OVMFCodePath:    caps.OVMFCodePath,
-		OVMFVarsPath:    caps.OVMFVarsPath,
-		CPUCores:        runtime.NumCPU(),
-		LoadAvg1:        readLoadAvg1(),
-		DataDir:         dataDir,
-		TotalVMs:        totalVMs,
-		RunningVMs:      runningVMs,
-		TotalImages:     totalImages,
+		Hostname:          hostname,
+		Arch:              cmp.Or(caps.Arch, runtime.GOARCH),
+		Kernel:            readKernelRelease(),
+		OmarchyTinyHost:   isOmarchyTinyHost(),
+		KVM:               caps.KVM,
+		KVMError:          caps.KVMError,
+		GPUAccelAvailable: caps.GPUAccelAvailable,
+		QEMUBinary:        caps.QEMUBinary,
+		QEMUVersion:       caps.QEMUVersion,
+		QEMUImgBinary:     caps.QEMUImgBinary,
+		OVMFCodePath:      caps.OVMFCodePath,
+		OVMFVarsPath:      caps.OVMFVarsPath,
+		CPUCores:          runtime.NumCPU(),
+		LoadAvg1:          readLoadAvg1(),
+		DataDir:           dataDir,
+		TotalVMs:          totalVMs,
+		RunningVMs:        runningVMs,
+		TotalImages:       totalImages,
 	}
 
 	info.MemTotalBytes, info.MemAvailBytes = readMemInfo()
@@ -292,9 +356,19 @@ func HostStats(dataDir string, totalVMs, runningVMs, totalImages int) model.Host
 // Doctor returns actionable host readiness checks.
 func Doctor(dataDir string) []model.DoctorCheck {
 	caps := Detect()
+	arch := cmp.Or(caps.Arch, runtime.GOARCH)
+	qemuName := qemuBinaryNameForArch(arch)
+	fwName := "OVMF UEFI firmware"
+	fwMissing := "not found (UEFI VMs need edk2-ovmf)"
+	fwHint := "sudo pacman -S edk2-ovmf"
+	if normalizeArch(arch) == "arm64" {
+		fwName = "ARM64 EFI firmware"
+		fwMissing = "not found (ARM64 UEFI VMs need edk2-aarch64)"
+		fwHint = "sudo pacman -S edk2-aarch64"
+	}
 	checks := []model.DoctorCheck{
 		{
-			Name:    "qemu-system-x86_64",
+			Name:    qemuName,
 			OK:      caps.QEMUBinary != "",
 			Detail:  cmp.Or(caps.QEMUVersion, "not found in PATH"),
 			FixHint: "sudo pacman -S qemu-full",
@@ -312,10 +386,10 @@ func Doctor(dataDir string) []model.DoctorCheck {
 			FixHint: "Enable virtualization in BIOS and add user to kvm group: sudo usermod -aG kvm $USER",
 		},
 		{
-			Name:    "OVMF UEFI firmware",
+			Name:    fwName,
 			OK:      caps.OVMFCodePath != "",
-			Detail:  cmp.Or(caps.OVMFCodePath, "not found (UEFI VMs need edk2-ovmf)"),
-			FixHint: "sudo pacman -S edk2-ovmf",
+			Detail:  cmp.Or(caps.OVMFCodePath, fwMissing),
+			FixHint: fwHint,
 		},
 		{
 			Name:    "Gliff remote desktop",

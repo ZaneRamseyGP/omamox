@@ -41,10 +41,17 @@ type mockEnv struct {
 	guestExecErr       error
 	guestExecFn        func(sockPath, path string, args []string, stdin []byte) (int, string, string, error)
 	guestExecCalls     []mockGuestExecCall
-	guestShutdownFn    func(sockPath, mode string) error
-	guestShutdownCalls []string
-	guestSetTimeCalls  int
-	hostTailscale      qemu.HostTailscaleStatus
+	guestShutdownFn        func(sockPath, mode string) error
+	guestShutdownCalls     []string
+	guestSetTimeCalls      int
+	guestTSLogoutCalls     []string
+	mintTailscaleKeyFn     func(clientID, clientSecret, tags string, ephemeral bool) (string, error)
+	serveEnabled           bool
+	serveURL               string
+	setServeCalls          []string
+	convertSnapshotCalls   [][3]string
+	readProcSampleFn       func(pid int) (qemu.ProcSample, error)
+	hostTailscale          qemu.HostTailscaleStatus
 	lastBoot           qemu.BootOptions
 	nextPID            int
 	gliffBin           string
@@ -105,6 +112,12 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 		},
 		convertToBase: func(srcPath, destPath string) error {
 			return qemu.CopyFile(srcPath, destPath)
+		},
+		convertSnapshot: func(srcPath, snapName, destPath string) error {
+			env.mu.Lock()
+			env.convertSnapshotCalls = append(env.convertSnapshotCalls, [3]string{srcPath, snapName, destPath})
+			env.mu.Unlock()
+			return os.WriteFile(destPath, []byte("mock-qcow2-snap:"+snapName), 0o600)
 		},
 		inspectDisk: func(path string) (*qemu.DiskInfo, error) {
 			st, err := os.Stat(path)
@@ -188,6 +201,15 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 			defer env.mu.Unlock()
 			return env.alivePIDs[pid]
 		},
+		readProcSample: func(pid int) (qemu.ProcSample, error) {
+			env.mu.Lock()
+			fn := env.readProcSampleFn
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(pid)
+			}
+			return qemu.ProcSample{}, errors.New("proc sample disabled in default mock")
+		},
 		killProcess: func(pid int, sig syscall.Signal) error {
 			return nil
 		},
@@ -236,6 +258,39 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 			env.guestSetTimeCalls++
 			env.mu.Unlock()
 			return nil
+		},
+		guestTailscaleLogout: func(sockPath string, timeout time.Duration) error {
+			env.mu.Lock()
+			env.guestTSLogoutCalls = append(env.guestTSLogoutCalls, sockPath)
+			env.mu.Unlock()
+			return nil
+		},
+		mintTailscaleKey: func(clientID, clientSecret, tags string, ephemeral bool) (string, error) {
+			env.mu.Lock()
+			fn := env.mintTailscaleKeyFn
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(clientID, clientSecret, tags, ephemeral)
+			}
+			return "tskey-auth-minted-ephemeral-1234", nil
+		},
+		tailscaleServeStatus: func() (bool, string) {
+			env.mu.Lock()
+			defer env.mu.Unlock()
+			return env.serveEnabled, env.serveURL
+		},
+		setTailscaleServe: func(enable bool, targetURL string) (string, error) {
+			env.mu.Lock()
+			env.setServeCalls = append(env.setServeCalls, fmt.Sprintf("%v:%s", enable, targetURL))
+			env.serveEnabled = enable
+			if enable {
+				env.serveURL = "https://host.tail32f559.ts.net/"
+			} else {
+				env.serveURL = ""
+			}
+			u := env.serveURL
+			env.mu.Unlock()
+			return u, nil
 		},
 		lookPathGliff: func() (string, error) {
 			if env.gliffBin == "" {

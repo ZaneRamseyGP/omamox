@@ -8,14 +8,14 @@ Run Omamox on a bare-metal **Omarchy Tiny** box to turn a spare NUC or workstati
 
 ## Highlights
 
-- **Single binary, zero Go dependencies**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, and offline Web UI compiled into one `omamox` binary.
-- **Omarchy Tiny & Full Omarchy**: Defaults to lean `--mode tiny` instances (~350 MB idle), or switch to `--mode full` whenever you want a complete Hyprland desktop.
-- **Instant access, zero friction**: Passwordless auto-login is ON by default, and Omamox generates a managed Ed25519 SSH key injected into every VM (`omamox ssh <name>` or `ssh omamox-<name>`).
+- **Single binary, zero Go dependencies**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, pure-Go QR code generator, live Omarchy theme sync, and offline Web UI compiled into one `omamox` binary (`x86_64` & `aarch64`).
+- **Omarchy Tiny & Full Omarchy**: Defaults to lean `--mode tiny` instances (~350 MB idle), or switch to `--mode full` (optionally with `--gpu` 3D `virtio-gpu-gl`) whenever you want a complete Hyprland desktop.
+- **Instant access, zero friction**: Passwordless auto-login is ON by default, and Omamox generates a managed Ed25519 SSH key injected into every VM (`omamox ssh <name>`, `omamox run --rm`, `omamox exec`, `omamox cp`).
 - **One-click Gliff + embedded VNC**: Stream a VM's native Hyprland desktop straight onto your screen with `omamox gliff <name>` (or `--headless`), or use the built-in browser VNC screen for ISO installs and recovery.
-- **Built-in Web Terminal (Desktop & Mobile)**: Multi-tab SSH PTY terminal with one-click reconnect, serial console fallback, and a touch keybar (`ESC`, `TAB`, `CTRL`, arrows) for your phone.
-- **Sub-second warm standby pool**: Keep 1–5 pre-booted, paused standbys ready in the background so new instances launch in under a second.
-- **Automatic Tailnet enrollment**: Save a reusable Tailscale auth key once and every new VM joins your Tailnet on first boot with MagicDNS, Tailscale SSH, and direct Tailnet Gliff commands.
-- **Live & offline snapshots**: Take RAM+disk snapshots on running UEFI VMs via QMP (`savevm`) or disk snapshots when stopped.
+- **Built-in Web Terminal (Desktop & Mobile) & Phone QR Unlock**: Multi-tab SSH PTY terminal with one-click reconnect, instant snapshots, live Omarchy theme sync, touch keybar (`ESC`, `TAB`, `CTRL`, arrows), and a pure-SVG QR code for 1-scan phone unlock.
+- **Sub-second warm standby pool & disposable scratch VMs**: Keep 1–5 pre-booted, paused standbys ready so `omamox run --rm` or `omamox new` launches in under a second and cleans up automatically on exit.
+- **Automatic Tailnet enrollment (OAuth + Serve)**: Configure Tailscale OAuth (`set-oauth`) to mint single-use ephemeral keys with hostname prefixes (`set-prefix`), toggle `tailscale serve` in 1 click, and cleanly log out deleted VMs.
+- **Live & offline snapshots, branching & portable backups**: Take RAM+disk snapshots via QMP (`savevm`), branch VMs directly from any snapshot (`omamox clone dev1@snap1 dev2`), and export/import portable `.tar.gz` VM archives.
 
 ## Screenshots
 
@@ -54,7 +54,7 @@ omamox doctor
 # 2. Start the daemon & embedded Web UI (http://127.0.0.1:8090)
 omamox daemon
 
-# Or install and enable the systemd user service (VMs survive daemon restarts)
+# Or install and enable the systemd user services (VMs survive daemon restarts & shut down gracefully on poweroff)
 omamox systemd install
 
 # 3. View the auto-generated API token to unlock the Web UI in your browser
@@ -74,9 +74,9 @@ omamox daemon --listen 0.0.0.0:8090 --allow-hosts omamox.lan
 Install Omarchy once, seal it into a golden base image, and every new VM boots from an instant copy-on-write `qcow2` overlay:
 
 ```bash
-# 1. Import an Omarchy ISO and boot a template VM
-omamox image import omarchy-iso /path/to/omarchy.iso --kind iso
-omamox new template --mode tiny --iso omarchy-iso --disk 30
+# 1. Pull the official Omarchy ISO (or import a local ISO/qcow2) and boot a template VM
+omamox image pull omarchy-iso
+omamox new template --mode tiny --iso omarchy-4.6.3 --disk 30
 omamox screen template
 
 # 2. Inside the installed VM, run the first-boot prep script once
@@ -101,17 +101,23 @@ omamox pool drain                # Set target to 0 and clean up standbys
 
 Omamox pairs naturally with Tailscale in two ways:
 
-1. **Reach the Web UI from your laptop or phone** with zero open firewall ports:
+1. **Reach the Web UI from your laptop or phone** with zero open firewall ports — enable Tailscale Serve with one command (or 1 click in the Web UI) and scan the **Phone QR** code to unlock instantly:
 
    ```bash
-   tailscale serve --bg http://127.0.0.1:8090
+   omamox tailscale serve on
    ```
 
-2. **Auto-enroll every new VM onto your Tailnet** by saving a reusable auth key once (stored `0600`, never written to `state.json`):
+2. **Auto-enroll every new VM onto your Tailnet** via a Tailscale OAuth client (recommended — mints single-use ephemeral keys that never expire) or a reusable auth key (stored `0600`, never written to `state.json`), with an optional hostname prefix:
 
    ```bash
-   omamox tailscale set-key tskey-auth-... --tags tag:omarchy
-   omamox new dev-ts --image base   # Joins Tailnet on first boot with Tailscale SSH
+   # Recommended: Tailscale OAuth client (reads secret from OMAMOX_TAILSCALE_OAUTH_SECRET or stdin)
+   OMAMOX_TAILSCALE_OAUTH_SECRET=tskey-client-... \
+     omamox tailscale set-oauth kClientId --tags tag:omamox --prefix nuc1
+
+   # Or a reusable auth key
+   omamox tailscale set-key tskey-auth-... --tags tag:omarchy --prefix nuc1
+
+   omamox new dev-ts --image base   # Joins Tailnet as nuc1-dev-ts with Tailscale SSH
    omamox new local --image base --no-tailscale
    ```
 
@@ -120,15 +126,22 @@ Once enrolled, Omamox surfaces each VM's `100.x.y.z` IP, MagicDNS hostname, and 
 ## CLI Cheatsheet
 
 ```bash
-# Create instances (tiny mode + passwordless login ON by default)
+# Create & run instances (tiny mode + passwordless login ON by default)
 omamox new dev1 --image base --preset small --wait
-omamox new desk1 --mode full --image base --preset medium --share code:~/Work --port 3000:3000
+omamox new desk1 --mode full --gpu --image base --preset medium --share code:~/Work --port 3000:3000
+omamox run --rm --image base          # Disposable scratch VM: claim/boot, SSH in, auto-delete on exit
 
-# Inspect & lifecycle
-omamox ls
+# Inspect, execute, copy & lifecycle
+omamox ls                             # Shows live CPU %, RSS RAM, and [scratch] badges
 omamox inspect dev1
+omamox exec dev1 -- uname -a          # Run a guest command via qemu-guest-agent (preserves exit code)
+omamox cp ./app.tar.gz dev1:/tmp/     # Copy files to/from a VM via managed SSH config
 omamox start|stop|restart|pause|resume|kill dev1
 omamox clone dev1 dev2 --start
+omamox clone dev1@before-upgrade dev2 # Branch a new VM directly from a snapshot
+omamox export dev1 dev1.omamox.tar.gz # Export stopped VM to portable .tar.gz
+omamox import dev1.omamox.tar.gz --name dev1-restored
+omamox shutdown                       # Gracefully stop all running VMs
 omamox rm dev1 --force
 
 # Access
@@ -144,9 +157,13 @@ omamox snap ls dev1
 omamox snap restore dev1 before-upgrade
 omamox snap rm dev1 before-upgrade
 
-# Images, pool, keys & diagnostics
+# Images, pool, Tailnet, keys & diagnostics
+omamox image pull omarchy-iso         # Pull official Omarchy ISO (or any https:// .iso/.qcow2/.zst URL)
 omamox image ls
 omamox pool set 2 --image base
+omamox tailscale serve on|off
+omamox tailscale set-oauth <id> --tags tag:omamox --prefix host1
+omamox tailscale set-prefix host1
 omamox tailscale status
 omamox key
 omamox keys add --label laptop @~/.ssh/id_ed25519.pub
@@ -176,7 +193,7 @@ make test
 sudo make install
 ```
 
-Arch packaging files (`PKGBUILD`, `omamox.service`, `Omamox.desktop`) live in [`packaging/arch/`](packaging/arch/).
+Arch packaging files (`PKGBUILD`, `omamox.service`, `omamox-shutdown.service`, `Omamox.desktop`) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64`.
 
 ### Environment Variables
 
@@ -189,6 +206,7 @@ Arch packaging files (`PKGBUILD`, `omamox.service`, `Omamox.desktop`) live in [`
 | `OMAMOX_DATA_DIR` | `~/.local/share/omamox` | State, images, VMs, keys, and `ssh_config` |
 | `OMAMOX_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/omamox` | Daemon and QEMU runtime sockets |
 | `OMAMOX_TAILSCALE_AUTHKEY` | *(empty)* | Env override for VM Tailscale auth key |
+| `OMAMOX_TAILSCALE_OAUTH_SECRET` | *(empty)* | Tailscale OAuth client secret read by `omamox tailscale set-oauth` |
 
 ## License
 

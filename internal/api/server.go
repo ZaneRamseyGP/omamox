@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,8 @@ import (
 	"omamox/internal/model"
 	"omamox/internal/pty"
 	"omamox/internal/qemu"
+	"omamox/internal/qr"
+	"omamox/internal/theme"
 	"omamox/internal/ws"
 )
 
@@ -50,6 +53,20 @@ type SSHReadyStatus struct {
 	Ready bool   `json:"ready"`
 	Host  string `json:"host"`
 	Port  int    `json:"port"`
+}
+
+// AuthQR contains the phone unlock URL, pure-SVG QR code, and Tailscale Serve status.
+type AuthQR struct {
+	URL          string `json:"url"`
+	SVG          string `json:"svg"`
+	ServeEnabled bool   `json:"serve_enabled"`
+	ServeURL     string `json:"serve_url"`
+}
+
+// ShutdownResult reports the outcome of POST /api/v1/system/shutdown.
+type ShutdownResult struct {
+	Stopped bool     `json:"stopped"`
+	Errors  []string `json:"errors"`
 }
 
 // EnsureAPIToken loads an existing API token from path (enforcing 0600 permissions)
@@ -98,6 +115,7 @@ type Backend interface {
 	DeleteAuthorizedSSHKey(id string) error
 	TailscaleStatus() model.TailscaleConfig
 	SetTailscaleConfig(req model.UpdateTailscaleRequest) (model.TailscaleConfig, error)
+	SetTailscaleServe(enable bool, listenAddr string) (model.TailscaleConfig, error)
 	ClearTailscaleKey() error
 	PoolStatus() model.PoolStatus
 	SetPoolConfig(req model.UpdatePoolRequest) (model.PoolStatus, error)
@@ -114,6 +132,10 @@ type Backend interface {
 	ResumeVM(name string) (*model.VM, error)
 	CloneVM(src string, req model.CloneVMRequest) (*model.VM, error)
 	SealVM(name string, req model.SealVMRequest) (*model.Image, error)
+	ExecVM(name string, req model.ExecRequest) (*model.ExecResult, error)
+	ExportVMToWriter(name string, w io.Writer) error
+	ImportVM(archivePath, newName string) (*model.VM, error)
+	StopAllVMs() []error
 	VMLogs(name string, lines int) (string, error)
 	VMPaths(name string) qemu.VMPaths
 	GliffInfo(name string) (*model.GliffInfo, error)
@@ -124,6 +146,9 @@ type Backend interface {
 	DeleteSnapshot(name, snapName string) error
 	ListImages() []*model.Image
 	ImportImage(req model.ImportImageRequest) (*model.Image, error)
+	StartImagePull(req model.PullImageRequest) (*model.PullJob, error)
+	ListPullJobs() []*model.PullJob
+	GetPullJob(id string) (*model.PullJob, error)
 	DeleteImage(name string) error
 	PrepScript() string
 }
@@ -291,6 +316,13 @@ func (s *Server) isAllowedHost(rawHost string) bool {
 			return true
 		}
 	}
+	if ts.ServeURL != "" {
+		if u, err := url.Parse(ts.ServeURL); err == nil {
+			if sh := normalizeHostToken(u.Hostname()); sh != "" && host == sh {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -359,8 +391,11 @@ func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func isAuthRoute(path string) bool {
-	return path == "/api/v1/auth/status" || path == "/api/v1/auth/login" || path == "/api/v1/auth/logout"
+func isPublicAPIRoute(path string) bool {
+	return path == "/api/v1/auth/status" ||
+		path == "/api/v1/auth/login" ||
+		path == "/api/v1/auth/logout" ||
+		path == "/api/v1/theme.css"
 }
 
 func (s *Server) isAuthenticated(r *http.Request) bool {
@@ -396,7 +431,7 @@ func isHTTPSRequest(r *http.Request) bool {
 
 func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") && !isAuthRoute(r.URL.Path) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && !isPublicAPIRoute(r.URL.Path) {
 			if !s.isAuthenticated(r) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="omamox"`)
 				writeError(w, http.StatusUnauthorized, "unauthorized: valid API token required")
@@ -412,10 +447,12 @@ func isMutatingMethod(method string) bool {
 }
 
 func (s *Server) registerRoutes() {
-	// Authentication (exempt from tokenMiddleware; protected by Host allowlist + CSRF)
+	// Authentication & theme (auth status/login/logout and theme.css are exempt from tokenMiddleware)
+	s.mux.HandleFunc("GET /api/v1/theme.css", s.handleThemeCSS)
 	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("GET /api/v1/auth/qr", s.handleAuthQR)
 
 	// Host & diagnostics
 	s.mux.HandleFunc("GET /api/v1/host", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.mgr.HostInfo()) })
@@ -440,6 +477,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/tailscale", jsonHandler(http.StatusOK, func(_ *http.Request, req model.UpdateTailscaleRequest) (model.TailscaleConfig, error) {
 		return s.mgr.SetTailscaleConfig(req)
 	}))
+	s.mux.HandleFunc("POST /api/v1/tailscale/serve", s.handleTailscaleServe)
 	s.mux.HandleFunc("DELETE /api/v1/tailscale", func(w http.ResponseWriter, _ *http.Request) {
 		if err := s.mgr.ClearTailscaleKey(); err != nil {
 			writeBackendError(w, err)
@@ -447,6 +485,7 @@ func (s *Server) registerRoutes() {
 		}
 		writeJSON(w, http.StatusOK, s.mgr.TailscaleStatus())
 	})
+	s.mux.HandleFunc("POST /api/v1/system/shutdown", s.handleSystemShutdown)
 
 	// Warm standby pool
 	s.mux.HandleFunc("GET /api/v1/pool", func(w http.ResponseWriter, _ *http.Request) {
@@ -465,6 +504,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/vms", jsonHandler(http.StatusCreated, func(_ *http.Request, req model.CreateVMRequest) (*model.VM, error) {
 		return s.mgr.CreateVM(req)
 	}))
+	s.mux.HandleFunc("POST /api/v1/vms/import", jsonHandler(http.StatusCreated, func(_ *http.Request, req model.ImportVMRequest) (*model.VM, error) {
+		return s.mgr.ImportVM(req.ArchivePath, req.Name)
+	}))
 	s.mux.HandleFunc("GET /api/v1/vms/{name}", vmActionHandler(s.mgr.GetVM))
 	s.mux.HandleFunc("PATCH /api/v1/vms/{name}", jsonHandler(http.StatusOK, func(r *http.Request, req model.UpdateVMRequest) (*model.VM, error) {
 		return s.mgr.UpdateVM(r.PathValue("name"), req)
@@ -482,6 +524,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/vms/{name}/seal", jsonHandler(http.StatusCreated, func(r *http.Request, req model.SealVMRequest) (*model.Image, error) {
 		return s.mgr.SealVM(r.PathValue("name"), req)
 	}))
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/exec", jsonHandler(http.StatusOK, func(r *http.Request, req model.ExecRequest) (*model.ExecResult, error) {
+		return s.mgr.ExecVM(r.PathValue("name"), req)
+	}))
+	s.mux.HandleFunc("GET /api/v1/vms/{name}/export", s.handleExportVM)
 
 	// Gliff, logs & SSH readiness
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/gliff", func(w http.ResponseWriter, r *http.Request) {
@@ -512,6 +558,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/images/import", jsonHandler(http.StatusCreated, func(_ *http.Request, req model.ImportImageRequest) (*model.Image, error) {
 		return s.mgr.ImportImage(req)
 	}))
+	s.mux.HandleFunc("POST /api/v1/images/pull", s.handleStartImagePull)
+	s.mux.HandleFunc("GET /api/v1/images/pulls", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.ListPullJobs()))
+	})
+	s.mux.HandleFunc("GET /api/v1/images/pulls/{id}", func(w http.ResponseWriter, r *http.Request) {
+		job, err := s.mgr.GetPullJob(r.PathValue("id"))
+		writeResult(w, http.StatusOK, job, err)
+	})
 	s.mux.HandleFunc("DELETE /api/v1/images/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 		writeResult(w, http.StatusOK, map[string]any{"ok": true, "deleted": name}, s.mgr.DeleteImage(name))
@@ -667,6 +721,144 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Secure:   isHTTPSRequest(r),
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+}
+
+func (s *Server) handleThemeCSS(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, theme.RenderCSS())
+}
+
+func (s *Server) handleAuthQR(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	tsCfg := s.mgr.TailscaleStatus()
+	var baseURL string
+	if tsCfg.ServeEnabled && strings.TrimSpace(tsCfg.ServeURL) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(tsCfg.ServeURL), "/") + "/"
+	} else if !isUnixRequest(r) && strings.TrimSpace(r.Host) != "" && !strings.EqualFold(strings.TrimSpace(r.Host), "omamox.local") {
+		scheme := "http"
+		if isHTTPSRequest(r) {
+			scheme = "https"
+		}
+		baseURL = scheme + "://" + strings.TrimSpace(r.Host) + "/"
+	} else {
+		baseURL = normalizeHTTPURL(s.mgr.Config().ListenAddr) + "/"
+	}
+
+	unlockURL := baseURL + "#unlock=" + s.token
+	svg, err := qr.RenderSVG(unlockURL)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("render QR code: %v", err))
+		return
+	}
+	writeJSON(w, http.StatusOK, AuthQR{
+		URL:          unlockURL,
+		SVG:          svg,
+		ServeEnabled: tsCfg.ServeEnabled,
+		ServeURL:     tsCfg.ServeURL,
+	})
+}
+
+func (s *Server) handleTailscaleServe(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enable bool `json:"enable"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg, err := s.mgr.SetTailscaleServe(body.Enable, localListenHostPort(s.mgr.Config().ListenAddr))
+	writeResult(w, http.StatusOK, cfg, err)
+}
+
+func (s *Server) handleStartImagePull(w http.ResponseWriter, r *http.Request) {
+	var req model.PullImageRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	job, err := s.mgr.StartImagePull(req)
+	writeResult(w, http.StatusAccepted, job, err)
+}
+
+type exportResponseWriter struct {
+	w           http.ResponseWriter
+	filename    string
+	wroteHeader bool
+}
+
+func (e *exportResponseWriter) Write(p []byte) (int, error) {
+	if !e.wroteHeader {
+		e.wroteHeader = true
+		e.w.Header().Set("Content-Type", "application/gzip")
+		e.w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, e.filename))
+		e.w.Header().Set("Cache-Control", "no-store")
+		e.w.WriteHeader(http.StatusOK)
+	}
+	return e.w.Write(p)
+}
+
+func sanitizeDownloadFilename(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "vm"
+	}
+	return b.String()
+}
+
+func (s *Server) handleExportVM(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	ew := &exportResponseWriter{
+		w:        w,
+		filename: sanitizeDownloadFilename(name) + ".omamox.tar.gz",
+	}
+	if err := s.mgr.ExportVMToWriter(name, ew); err != nil {
+		if !ew.wroteHeader {
+			writeBackendError(w, err)
+		} else {
+			log.Printf("omamox api: export vm %q interrupted: %v", name, err)
+		}
+	}
+}
+
+func (s *Server) handleSystemShutdown(w http.ResponseWriter, _ *http.Request) {
+	errs := s.mgr.StopAllVMs()
+	errMsgs := make([]string, 0, len(errs))
+	for _, err := range errs {
+		if err != nil {
+			errMsgs = append(errMsgs, err.Error())
+		}
+	}
+	writeJSON(w, http.StatusOK, ShutdownResult{
+		Stopped: len(errMsgs) == 0,
+		Errors:  errMsgs,
+	})
+}
+
+func localListenHostPort(listenAddr string) string {
+	addr := strings.TrimSpace(listenAddr)
+	addr = strings.TrimPrefix(addr, "http://")
+	addr = strings.TrimPrefix(addr, "https://")
+	addr = strings.TrimRight(addr, "/")
+	if addr == "" {
+		return config.DefaultListenAddr
+	}
+	switch {
+	case strings.HasPrefix(addr, "0.0.0.0:"):
+		return "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	case strings.HasPrefix(addr, "[::]:"):
+		return "127.0.0.1:" + strings.TrimPrefix(addr, "[::]:")
+	case strings.HasPrefix(addr, ":"):
+		return "127.0.0.1" + addr
+	default:
+		return addr
+	}
 }
 
 func (s *Server) handleVMSSHReady(w http.ResponseWriter, r *http.Request) {

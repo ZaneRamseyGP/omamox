@@ -110,10 +110,15 @@ type VM struct {
 	TailscaleSSH      bool          `json:"tailscale_ssh,omitempty"`
 	TailscaleTags     string        `json:"tailscale_tags,omitempty"`
 	Notes             string        `json:"notes,omitempty"`
+	Ephemeral         bool          `json:"ephemeral,omitempty"`
+	GPUAccel          bool          `json:"gpu_accel,omitempty"`
+	Arch              string        `json:"arch,omitempty"`
 
 	// Runtime fields (reconciled live against QEMU/QMP)
 	State        VMState    `json:"state"`
 	PID          int        `json:"pid,omitempty"`
+	CPUPercent   float64    `json:"cpu_percent,omitempty"`
+	MemRSSBytes  uint64     `json:"mem_rss_bytes,omitempty"`
 	GuestIPs     []string   `json:"guest_ips,omitempty"`
 	TailscaleIP  string     `json:"tailscale_ip,omitempty"`
 	TailscaleDNS string     `json:"tailscale_dns,omitempty"`
@@ -176,12 +181,14 @@ type UpdatePoolRequest struct {
 
 // HostInfo reports hypervisor host capabilities and live resource metrics.
 type HostInfo struct {
-	Hostname        string  `json:"hostname"`
-	Kernel          string  `json:"kernel"`
-	OmarchyTinyHost bool    `json:"omarchy_tiny_host"`
-	KVM             bool    `json:"kvm"`
-	KVMError        string  `json:"kvm_error,omitempty"`
-	QEMUBinary      string  `json:"qemu_binary,omitempty"`
+	Hostname          string  `json:"hostname"`
+	Arch              string  `json:"arch"`
+	Kernel            string  `json:"kernel"`
+	OmarchyTinyHost   bool    `json:"omarchy_tiny_host"`
+	KVM               bool    `json:"kvm"`
+	KVMError          string  `json:"kvm_error,omitempty"`
+	GPUAccelAvailable bool    `json:"gpu_accel_available"`
+	QEMUBinary        string  `json:"qemu_binary,omitempty"`
 	QEMUVersion     string  `json:"qemu_version,omitempty"`
 	QEMUImgBinary   string  `json:"qemu_img_binary,omitempty"`
 	OVMFCodePath    string  `json:"ovmf_code_path,omitempty"`
@@ -234,6 +241,8 @@ type CreateVMRequest struct {
 	TailscaleTags     string        `json:"tailscale_tags,omitempty"`
 	TailscaleAuthKey  string        `json:"tailscale_auth_key,omitempty"`
 	Notes             string        `json:"notes,omitempty"`
+	Ephemeral         bool          `json:"ephemeral,omitempty"`
+	GPUAccel          bool          `json:"gpu_accel,omitempty"`
 }
 
 // UpdateVMRequest updates stopped VM hardware/config fields.
@@ -245,6 +254,8 @@ type UpdateVMRequest struct {
 	TinyMode          *bool         `json:"tiny_mode,omitempty"`
 	PasswordlessLogin *bool         `json:"passwordless_login,omitempty"`
 	AutoStart         *bool         `json:"auto_start,omitempty"`
+	Ephemeral         *bool         `json:"ephemeral,omitempty"`
+	GPUAccel          *bool         `json:"gpu_accel,omitempty"`
 	ISO               *string       `json:"iso,omitempty"`
 	Notes             *string       `json:"notes,omitempty"`
 	PortForwards      []PortForward `json:"port_forwards,omitempty"`
@@ -280,21 +291,29 @@ type SSHKeyInfo struct {
 
 // TailscaleConfig describes Omamox's automatic Tailnet enrollment settings and host Tailscale status.
 type TailscaleConfig struct {
-	Configured      bool   `json:"configured"`
-	KeyHint         string `json:"key_hint,omitempty"`
-	EnvOverride     bool   `json:"env_override"`
-	DefaultTags     string `json:"default_tags,omitempty"`
-	TailscaleSSH    bool   `json:"tailscale_ssh"`
-	HostTailnet     string `json:"host_tailnet,omitempty"`
-	HostTailscaleIP string `json:"host_tailscale_ip,omitempty"`
-	HostConnected   bool   `json:"host_connected"`
+	Configured        bool   `json:"configured"`
+	KeyHint           string `json:"key_hint,omitempty"`
+	EnvOverride       bool   `json:"env_override"`
+	OAuthConfigured   bool   `json:"oauth_configured"`
+	OAuthClientIDHint string `json:"oauth_client_id_hint,omitempty"`
+	HostnamePrefix    string `json:"hostname_prefix,omitempty"`
+	ServeEnabled      bool   `json:"serve_enabled"`
+	ServeURL          string `json:"serve_url,omitempty"`
+	DefaultTags       string `json:"default_tags,omitempty"`
+	TailscaleSSH      bool   `json:"tailscale_ssh"`
+	HostTailnet       string `json:"host_tailnet,omitempty"`
+	HostTailscaleIP   string `json:"host_tailscale_ip,omitempty"`
+	HostConnected     bool   `json:"host_connected"`
 }
 
-// UpdateTailscaleRequest updates Omamox's saved Tailscale auth key and default enrollment options.
+// UpdateTailscaleRequest updates Omamox's saved Tailscale auth key, OAuth client, and default enrollment options.
 type UpdateTailscaleRequest struct {
-	AuthKey      string `json:"auth_key,omitempty"`
-	DefaultTags  string `json:"default_tags"`
-	TailscaleSSH *bool  `json:"tailscale_ssh,omitempty"`
+	AuthKey           string  `json:"auth_key,omitempty"`
+	OAuthClientID     string  `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret string  `json:"oauth_client_secret,omitempty"`
+	HostnamePrefix    *string `json:"hostname_prefix,omitempty"`
+	DefaultTags       string  `json:"default_tags"`
+	TailscaleSSH      *bool   `json:"tailscale_ssh,omitempty"`
 }
 
 // GliffInfo describes one-click Gliff and SSH connection details for a VM.
@@ -325,10 +344,54 @@ type ImportImageRequest struct {
 	KernelArgs  string    `json:"kernel_args,omitempty"`
 }
 
-// CloneVMRequest clones an existing VM into a new VM.
+// CloneVMRequest clones an existing VM into a new VM, optionally branching from a snapshot.
 type CloneVMRequest struct {
 	TargetName string `json:"target_name"`
+	Snapshot   string `json:"snapshot,omitempty"`
 	StartNow   bool   `json:"start_now,omitempty"`
+}
+
+// PullImageRequest requests downloading an image or ISO from an HTTPS URL (or built-in shortcut).
+type PullImageRequest struct {
+	URL         string    `json:"url"`
+	Name        string    `json:"name,omitempty"`
+	Kind        ImageKind `json:"kind,omitempty"`
+	Description string    `json:"description,omitempty"`
+	TinyReady   bool      `json:"tiny_ready,omitempty"`
+	SHA256      string    `json:"sha256,omitempty"`
+}
+
+// PullJob tracks the progress of an asynchronous image download job.
+type PullJob struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	URL        string     `json:"url"`
+	Status     string     `json:"status"` // "running", "done", "error"
+	BytesDone  int64      `json:"bytes_done"`
+	BytesTotal int64      `json:"bytes_total"`
+	Percent    float64    `json:"percent"`
+	Error      string     `json:"error,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+// ExecRequest asks qemu-guest-agent to execute a command inside a running VM.
+type ExecRequest struct {
+	Command    []string `json:"command"`
+	TimeoutSec int      `json:"timeout_sec,omitempty"`
+}
+
+// ExecResult reports the exit code and captured output from a guest command execution.
+type ExecResult struct {
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+}
+
+// ImportVMRequest imports a previously exported .tar.gz VM archive.
+type ImportVMRequest struct {
+	ArchivePath string `json:"archive_path"`
+	Name        string `json:"name,omitempty"`
 }
 
 // SealVMRequest turns a stopped VM's disk into a reusable base template image.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -557,6 +558,7 @@ func (m *Manager) spawnStandby(cfg model.PoolConfig, baseImg *model.Image) (stri
 		DiskGB:            diskGB,
 		TinyMode:          cfg.Mode == model.ModeTiny,
 		UEFI:              true,
+		Arch:              runtime.GOARCH,
 		MachineType:       machineType,
 		NetworkMode:       "user",
 		MACAddress:        macAddr,
@@ -778,7 +780,7 @@ func (m *Manager) deleteStandbyLocked(name string) error {
 	paths := m.vmPathsFor(vm)
 	vm, _ = m.reconcileVMLocked(vm)
 	if vm.State == model.StateRunning || vm.State == model.StatePaused || vm.State == model.StateStarting || (vm.PID > 0 && m.ops.processAlive(vm.PID, vm.EffectiveRuntimeName())) {
-		_, _ = m.stopVMLocked(name, true)
+		_, _ = m.stopVMLocked(name, true, false)
 	}
 	if err := m.store.DeleteVM(name); err != nil && !errors.Is(err, ErrNotFound) {
 		return err
@@ -841,6 +843,8 @@ type validatedCreateSpec struct {
 	shares       []model.ShareMount
 	autoStart    bool
 	startNow     bool
+	ephemeral    bool
+	gpuAccel     bool
 	notes        string
 	explicitDisk int
 }
@@ -947,6 +951,8 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 		shares:       append([]model.ShareMount(nil), req.Shares...),
 		autoStart:    req.AutoStart,
 		startNow:     req.StartNow,
+		ephemeral:    req.Ephemeral,
+		gpuAccel:     req.GPUAccel,
 		notes:        req.Notes,
 		explicitDisk: req.DiskGB,
 	}, nil
@@ -954,6 +960,7 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 
 func (s validatedCreateSpec) canClaimFromPool() bool {
 	return s.startNow &&
+		!s.gpuAccel &&
 		s.image != "" &&
 		s.iso == "" &&
 		len(s.shares) == 0 &&
@@ -1073,6 +1080,8 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 		v.TailscaleSSH = spec.tsSSH
 		v.TailscaleTags = spec.tsTags
 		v.AutoStart = spec.autoStart
+		v.Ephemeral = spec.ephemeral
+		v.GPUAccel = false
 		v.Notes = spec.notes
 		v.State = model.StateRunning
 		v.StartedAt = &now
@@ -1090,7 +1099,7 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 	resumeErr := qmp.Resume()
 	qmp.Close()
 	if resumeErr != nil {
-		_, _ = m.stopVMLocked(claimed.Name, true)
+		_, _ = m.stopVMLocked(claimed.Name, true, false)
 		_ = m.store.DeleteVM(claimed.Name)
 		_ = os.RemoveAll(candPaths.DataDir)
 		_ = os.RemoveAll(candPaths.RunDir)
@@ -1106,6 +1115,7 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 	script := qemu.BuildProvisionScript(qemu.ProvisionOptions{
 		InstanceID:        claimed.InstanceID,
 		Hostname:          claimed.Name,
+		TailscaleHostname: m.tailscaleHostname(claimed.Name),
 		Username:          claimed.Username,
 		Password:          spec.password,
 		SSHPublicKeys:     m.authorizedKeysForVM(claimed.SSHPublicKey),
@@ -1132,7 +1142,7 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 		} else {
 			msg = fmt.Sprintf("warm claim provision exited with code %d: %s", exitCode, strings.TrimSpace(stderr))
 		}
-		_, _ = m.stopVMLocked(claimed.Name, true)
+		_, _ = m.stopVMLocked(claimed.Name, true, false)
 		_ = m.store.DeleteVM(claimed.Name)
 		_ = os.RemoveAll(candPaths.DataDir)
 		_ = os.RemoveAll(candPaths.RunDir)

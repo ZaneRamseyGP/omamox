@@ -5,7 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -834,7 +837,7 @@ func TestTailscaleDetectionIPsTagsAndProvisioning(t *testing.T) {
 		"/var/lib/omamox-tailscale-joined",
 		"pacman -S --needed --noconfirm tailscale",
 		"tailscaled.service",
-		`--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_HOST" --operator="$VM_USER" --accept-routes`,
+		`--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_TS_HOST" --operator="$VM_USER" --accept-routes`,
 		`TS_ARGS+=(--ssh)`,
 		`TS_ARGS+=(--advertise-tags="$VM_TS_TAGS")`,
 	} {
@@ -906,6 +909,393 @@ func TestMergeSnapshotMetadata(t *testing.T) {
 	// Verify original primary slice was not mutated in place
 	if diskSnaps[1].HasRAM || diskSnaps[1].VMSize != "0 B" {
 		t.Fatalf("MergeSnapshotMetadata mutated input primary slice: %+v", diskSnaps[1])
+	}
+}
+
+func TestProcSampleAndComputeCPUPercent(t *testing.T) {
+	// Test parser with spaces and nested parentheses inside process comm
+	statLine := "12345 (qemu (x86_64) worker) S 1 12345 12345 0 -1 4194304 100 0 0 0 250 150 0 0 20 0 4 0 9999"
+	ticks, err := parseProcStat(statLine)
+	if err != nil {
+		t.Fatalf("parseProcStat: %v", err)
+	}
+	if ticks != 400 {
+		t.Fatalf("parseProcStat ticks = %d, want 400 (250+150)", ticks)
+	}
+	if _, err := parseProcStat("bad stat line"); err == nil {
+		t.Fatalf("expected parseProcStat error on malformed line")
+	}
+
+	statusDoc := "Name:\tqemu-system-x86\nState:\tS (sleeping)\nVmPeak:\t2097152 kB\nVmRSS:\t 391168 kB\nThreads:\t4\n"
+	if rss := parseProcStatusRSS(statusDoc); rss != 391168*1024 {
+		t.Fatalf("parseProcStatusRSS = %d, want %d", rss, 391168*1024)
+	}
+
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	prev := ProcSample{CPUTicks: 1000, SampledAt: t0, RSSBytes: 1024}
+	cur := ProcSample{CPUTicks: 1125, SampledAt: t0.Add(2 * time.Second), RSSBytes: 2048}
+	// 125 ticks / 100 Hz = 1.25s over 2s elapsed = 62.5%
+	if pct := ComputeCPUPercent(prev, cur); pct != 62.5 {
+		t.Fatalf("ComputeCPUPercent = %.1f, want 62.5", pct)
+	}
+	// Zero/backwards time or decreasing ticks -> 0
+	if pct := ComputeCPUPercent(ProcSample{}, cur); pct != 0 {
+		t.Fatalf("expected 0 for zero prev sample, got %v", pct)
+	}
+	if pct := ComputeCPUPercent(cur, prev); pct != 0 {
+		t.Fatalf("expected 0 for backwards sample, got %v", pct)
+	}
+
+	// Live /proc/<self> read
+	live, err := ReadProcSample(os.Getpid())
+	if err != nil {
+		t.Fatalf("ReadProcSample(self): %v", err)
+	}
+	if live.RSSBytes == 0 || live.SampledAt.IsZero() {
+		t.Fatalf("expected non-zero live RSS and timestamp, got %+v", live)
+	}
+	if _, err := ReadProcSample(0); err == nil {
+		t.Fatalf("expected error for invalid pid 0")
+	}
+}
+
+func TestARM64AndGPUAccelArgsAndDetection(t *testing.T) {
+	if got := qemuBinaryNameForArch("arm64"); got != "qemu-system-aarch64" {
+		t.Fatalf("qemuBinaryNameForArch(arm64) = %q", got)
+	}
+	if got := qemuBinaryNameForArch("amd64"); got != "qemu-system-x86_64" {
+		t.Fatalf("qemuBinaryNameForArch(amd64) = %q", got)
+	}
+	if !parseGPUAccelSupport(`name "virtio-gpu-gl-pci", bus PCI`) {
+		t.Fatalf("expected parseGPUAccelSupport=true for virtio-gpu-gl-pci")
+	}
+	if parseGPUAccelSupport(`name "virtio-vga", bus PCI`) {
+		t.Fatalf("expected parseGPUAccelSupport=false without GL device")
+	}
+
+	dir := t.TempDir()
+	paths := ResolveVMPaths(filepath.Join(dir, "data"), filepath.Join(dir, "run"))
+	if err := os.MkdirAll(paths.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// ARM64 KVM + single-file EFI + ISO + GPUAccel=false
+	armVM := &model.VM{
+		Name:     "arm-dev",
+		Arch:     "arm64",
+		VCPUs:    4,
+		MemoryMB: 4096,
+		UEFI:     true,
+		Mode:     model.ModeTiny,
+	}
+	armCaps := Capabilities{
+		Arch:         "arm64",
+		QEMUBinary:   "/usr/bin/qemu-system-aarch64",
+		KVM:          true,
+		OVMFCodePath: "/usr/share/edk2/aarch64/QEMU_EFI.fd",
+	}
+	armArgs := strings.Join(BuildArgsWithBoot(armVM, paths, BootOptions{ISOPath: "/tmp/arch-arm64.iso"}, armCaps), " ")
+	for _, want := range []string{
+		"-machine virt",
+		"-enable-kvm -cpu host",
+		"if=pflash,format=raw,readonly=on,file=/usr/share/edk2/aarch64/QEMU_EFI.fd",
+		"-device virtio-scsi-pci,id=scsi0",
+		"-device scsi-cd,bus=scsi0.0,drive=cdrom0",
+		"-device virtio-gpu-pci",
+		"-display none",
+		"-vnc unix:" + paths.VNCSock,
+		"-device qemu-xhci -device usb-tablet -device usb-kbd",
+	} {
+		if !strings.Contains(armArgs, want) {
+			t.Fatalf("ARM64 BuildArgsWithBoot missing %q:\n%s", want, armArgs)
+		}
+	}
+	if strings.Contains(armArgs, "-boot order=dc") || strings.Contains(armArgs, "virtio-vga") {
+		t.Fatalf("ARM64 BuildArgsWithBoot must not include x86-only flags:\n%s", armArgs)
+	}
+
+	// 3D GPU Accel enabled on x86_64 keeps VNC socket + egl-headless + virtio-gpu-gl-pci
+	gpuVM := &model.VM{
+		Name:     "gpu-dev",
+		Arch:     "amd64",
+		VCPUs:    4,
+		MemoryMB: 4096,
+		GPUAccel: true,
+	}
+	gpuArgs := strings.Join(BuildArgsWithBoot(gpuVM, paths, BootOptions{}, Capabilities{Arch: "amd64", KVM: true}), " ")
+	for _, want := range []string{
+		"-device virtio-gpu-gl-pci",
+		"-display egl-headless",
+		"-vnc unix:" + paths.VNCSock,
+	} {
+		if !strings.Contains(gpuArgs, want) {
+			t.Fatalf("GPUAccel BuildArgsWithBoot missing %q:\n%s", want, gpuArgs)
+		}
+	}
+	if strings.Contains(gpuArgs, "-display none") || strings.Contains(gpuArgs, "virtio-vga") {
+		t.Fatalf("GPUAccel BuildArgsWithBoot should replace virtio-vga / -display none:\n%s", gpuArgs)
+	}
+}
+
+func TestTailscaleHostnamePrefixAndLogout(t *testing.T) {
+	// Custom TailscaleHostname overrides Hostname for Tailscale enrollment
+	prefixed := BuildProvisionScript(ProvisionOptions{
+		Hostname:          "dev1",
+		TailscaleHostname: "mbu-a2-dev1",
+		Tailscale:         true,
+		TailscaleAuthKey:  "tskey-auth-abc",
+	})
+	if !strings.Contains(prefixed, `VM_HOST='dev1'`) || !strings.Contains(prefixed, `VM_TS_HOST='mbu-a2-dev1'`) {
+		t.Fatalf("expected VM_TS_HOST='mbu-a2-dev1' in provision script:\n%s", prefixed)
+	}
+	if !strings.Contains(prefixed, `--hostname="$VM_TS_HOST"`) {
+		t.Fatalf("expected --hostname=\"$VM_TS_HOST\" in provision script:\n%s", prefixed)
+	}
+
+	// Empty TailscaleHostname falls back to Hostname
+	fallback := BuildProvisionScript(ProvisionOptions{
+		Hostname:         "plain-vm",
+		Tailscale:        true,
+		TailscaleAuthKey: "tskey-auth-abc",
+	})
+	if !strings.Contains(fallback, `VM_TS_HOST='plain-vm'`) {
+		t.Fatalf("expected VM_TS_HOST fallback to VM hostname:\n%s", fallback)
+	}
+
+	// GuestTailscaleLogout calls GuestExec with tailscale logout
+	sock := filepath.Join(t.TempDir(), "qga-ts.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var (
+		mu       sync.Mutex
+		gotPath  string
+		gotArgs  []string
+		exitCode int
+	)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				rd := bufio.NewReader(c)
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimLeft(string(line), "\xff")
+					var req struct {
+						Execute   string          `json:"execute"`
+						Arguments json.RawMessage `json:"arguments"`
+					}
+					if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+						return
+					}
+					switch req.Execute {
+					case "guest-sync-delimited":
+						var a struct {
+							ID int64 `json:"id"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						reply, _ := json.Marshal(map[string]int64{"return": a.ID})
+						_, _ = c.Write(append([]byte{0xff}, append(reply, '\n')...))
+					case "guest-exec":
+						var a struct {
+							Path string   `json:"path"`
+							Arg  []string `json:"arg"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						mu.Lock()
+						gotPath = a.Path
+						gotArgs = a.Arg
+						mu.Unlock()
+						_, _ = c.Write([]byte(`{"return":{"pid":77}}` + "\n"))
+					case "guest-exec-status":
+						mu.Lock()
+						code := exitCode
+						mu.Unlock()
+						resp, _ := json.Marshal(map[string]any{
+							"return": map[string]any{
+								"exited":   true,
+								"exitcode": code,
+							},
+						})
+						_, _ = c.Write(append(resp, '\n'))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	if err := GuestTailscaleLogout(sock, time.Second); err != nil {
+		t.Fatalf("GuestTailscaleLogout: %v", err)
+	}
+	mu.Lock()
+	if gotPath != "tailscale" || len(gotArgs) != 1 || gotArgs[0] != "logout" {
+		mu.Unlock()
+		t.Fatalf("unexpected GuestTailscaleLogout command: path=%q args=%v", gotPath, gotArgs)
+	}
+	exitCode = 1
+	mu.Unlock()
+
+	if err := GuestTailscaleLogout(sock, time.Second); err == nil {
+		t.Fatalf("expected error when guest tailscale logout exits non-zero")
+	}
+}
+
+func TestMintTailscaleOAuthKeyAndServeStatus(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		gotGrantType   string
+		gotClientID    string
+		gotSecret      string
+		gotBearer      string
+		gotReusable    bool
+		gotEphemeral   bool
+		gotPreauth     bool
+		gotTags        []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/oauth/token":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotGrantType = r.FormValue("grant_type")
+			gotClientID = r.FormValue("client_id")
+			gotSecret = r.FormValue("client_secret")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"ts-access-xyz"}`))
+		case "/api/v2/tailnet/-/keys":
+			mu.Lock()
+			gotBearer = r.Header.Get("Authorization")
+			mu.Unlock()
+			var body struct {
+				Capabilities struct {
+					Devices struct {
+						Create struct {
+							Reusable      bool     `json:"reusable"`
+							Ephemeral     bool     `json:"ephemeral"`
+							Preauthorized bool     `json:"preauthorized"`
+							Tags          []string `json:"tags"`
+						} `json:"create"`
+					} `json:"devices"`
+				} `json:"capabilities"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotReusable = body.Capabilities.Devices.Create.Reusable
+			gotEphemeral = body.Capabilities.Devices.Create.Ephemeral
+			gotPreauth = body.Capabilities.Devices.Create.Preauthorized
+			gotTags = body.Capabilities.Devices.Create.Tags
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"key":"tskey-auth-minted-999"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	origBase := tailscaleAPIBase
+	tailscaleAPIBase = srv.URL
+	defer func() { tailscaleAPIBase = origBase }()
+
+	key, err := MintTailscaleOAuthKey("cid-123", "csec-456", "tag:omamox,tag:dev", true)
+	if err != nil {
+		t.Fatalf("MintTailscaleOAuthKey: %v", err)
+	}
+	if key != "tskey-auth-minted-999" {
+		t.Fatalf("MintTailscaleOAuthKey = %q, want tskey-auth-minted-999", key)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotGrantType != "client_credentials" || gotClientID != "cid-123" || gotSecret != "csec-456" {
+		t.Fatalf("unexpected oauth token form: grant=%q cid=%q sec=%q", gotGrantType, gotClientID, gotSecret)
+	}
+	if gotBearer != "Bearer ts-access-xyz" {
+		t.Fatalf("unexpected Authorization header: %q", gotBearer)
+	}
+	if gotReusable || !gotEphemeral || !gotPreauth {
+		t.Fatalf("unexpected key flags: reusable=%v ephemeral=%v preauth=%v", gotReusable, gotEphemeral, gotPreauth)
+	}
+	if len(gotTags) != 2 || gotTags[0] != "tag:omamox" || gotTags[1] != "tag:dev" {
+		t.Fatalf("unexpected key tags: %v", gotTags)
+	}
+
+	// Reject invalid tags or empty credentials
+	if _, err := MintTailscaleOAuthKey("", "sec", "tag:ok", true); err == nil {
+		t.Fatalf("expected error for missing client_id")
+	}
+	if _, err := MintTailscaleOAuthKey("cid", "sec", "invalid-tag", true); err == nil {
+		t.Fatalf("expected error for invalid tags")
+	}
+
+	// parseTailscaleServeStatusJSON
+	enabled, u := parseTailscaleServeStatusJSON([]byte(`{
+		"TCP": {"443": {"HTTPS": true}},
+		"Web": {
+			"mbu-a2.tail32f559.ts.net:443": {
+				"Handlers": {"/": {"Proxy": "http://127.0.0.1:8090"}}
+			}
+		}
+	}`))
+	if !enabled || u != "https://mbu-a2.tail32f559.ts.net/" {
+		t.Fatalf("parseTailscaleServeStatusJSON = (%v, %q), want (true, https://mbu-a2.tail32f559.ts.net/)", enabled, u)
+	}
+	if en, u := parseTailscaleServeStatusJSON([]byte(`{}`)); en || u != "" {
+		t.Fatalf("expected disabled serve status for {}, got (%v, %q)", en, u)
+	}
+}
+
+func TestConvertSnapshot(t *testing.T) {
+	// Reject empty/invalid snapshot names even without qemu-img
+	if err := ConvertSnapshot("/tmp/a.qcow2", "", "/tmp/b.qcow2"); err == nil {
+		t.Fatalf("expected error for empty snapshot name")
+	}
+	if err := ConvertSnapshot("/tmp/a.qcow2", "bad,name", "/tmp/b.qcow2"); err == nil {
+		t.Fatalf("expected error for comma in snapshot name")
+	}
+
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		t.Skip("qemu-img not available")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.qcow2")
+	dst := filepath.Join(dir, "branch.qcow2")
+	if err := CreateBlankDisk(src, 1); err != nil {
+		t.Fatalf("CreateBlankDisk: %v", err)
+	}
+	if err := CreateOfflineSnapshot(src, "snap-clean"); err != nil {
+		t.Fatalf("CreateOfflineSnapshot: %v", err)
+	}
+	if err := ConvertSnapshot(src, "snap-clean", dst); err != nil {
+		t.Fatalf("ConvertSnapshot: %v", err)
+	}
+	st, err := os.Stat(dst)
+	if err != nil {
+		t.Fatalf("stat branched qcow2: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected branched qcow2 mode 0600, got %o", st.Mode().Perm())
+	}
+	info, err := InspectDisk(dst)
+	if err != nil || info.Format != "qcow2" {
+		t.Fatalf("InspectDisk branched qcow2 failed: info=%+v err=%v", info, err)
 	}
 }
 

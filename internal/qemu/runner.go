@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,6 +103,7 @@ type ProvisionOptions struct {
 	Shares            []model.ShareMount
 	Tailscale         bool
 	TailscaleAuthKey  string
+	TailscaleHostname string
 	TailscaleSSH      bool
 	TailscaleTags     string
 }
@@ -227,6 +229,11 @@ func buildProvisionScript(opts ProvisionOptions) string {
 		}
 	}
 
+	tsHost := strings.TrimSpace(opts.TailscaleHostname)
+	if tsHost == "" {
+		tsHost = opts.Hostname
+	}
+
 	b.WriteString(fmt.Sprintf("VM_INSTANCE_ID=%s\n", shellSingleQuote(strings.TrimSpace(opts.InstanceID))))
 	b.WriteString(fmt.Sprintf("VM_HOST=%s\n", shellSingleQuote(opts.Hostname)))
 	b.WriteString(fmt.Sprintf("VM_USER=%s\n", shellSingleQuote(opts.Username)))
@@ -235,6 +242,7 @@ func buildProvisionScript(opts ProvisionOptions) string {
 	b.WriteString(fmt.Sprintf("VM_AUTOLOGIN=%t\n", opts.PasswordlessLogin))
 	b.WriteString(fmt.Sprintf("VM_TS_ENABLE=%t\n", tsEnable))
 	b.WriteString(fmt.Sprintf("VM_TS_AUTHKEY=%s\n", shellSingleQuote(tsKey)))
+	b.WriteString(fmt.Sprintf("VM_TS_HOST=%s\n", shellSingleQuote(tsHost)))
 	b.WriteString(fmt.Sprintf("VM_TS_SSH=%t\n", tsSSH))
 	b.WriteString(fmt.Sprintf("VM_TS_TAGS=%s\n\n", shellSingleQuote(tsTags)))
 
@@ -386,6 +394,7 @@ if [ "$VM_TS_ENABLE" = "true" ] && [ -n "$VM_TS_AUTHKEY" ] && [ ! -f /var/lib/om
     printf 'VM_HOST=%q\n' "$VM_HOST"
     printf 'VM_USER=%q\n' "$VM_USER"
     printf 'VM_TS_AUTHKEY=%q\n' "$VM_TS_AUTHKEY"
+    printf 'VM_TS_HOST=%q\n' "$VM_TS_HOST"
     printf 'VM_TS_SSH=%q\n' "$VM_TS_SSH"
     printf 'VM_TS_TAGS=%q\n' "$VM_TS_TAGS"
   } > /etc/omamox/tailscale.env
@@ -443,7 +452,8 @@ for _ in $(seq 1 20); do
   sleep 0.5
 done
 
-TS_ARGS=(--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_HOST" --operator="$VM_USER" --accept-routes)
+VM_TS_HOST="${VM_TS_HOST:-$VM_HOST}"
+TS_ARGS=(--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_TS_HOST" --operator="$VM_USER" --accept-routes)
 if [ "${VM_TS_SSH:-false}" = "true" ]; then
   TS_ARGS+=(--ssh)
 fi
@@ -471,11 +481,31 @@ func BuildArgs(vm *model.VM, paths VMPaths, isoPath string, caps Capabilities) [
 	}, caps)
 }
 
+func effectiveArch(vm *model.VM, caps Capabilities) string {
+	if vm != nil && strings.TrimSpace(vm.Arch) != "" {
+		return normalizeArch(vm.Arch)
+	}
+	if strings.TrimSpace(caps.Arch) != "" {
+		return normalizeArch(caps.Arch)
+	}
+	if strings.Contains(caps.QEMUBinary, "aarch64") {
+		return "arm64"
+	}
+	return normalizeArch(runtime.GOARCH)
+}
+
 // BuildArgsWithBoot constructs the QEMU command line with optional direct-kernel fast boot flags.
 func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabilities) []string {
+	arch := effectiveArch(vm, caps)
+	isARM64 := arch == "arm64"
+
 	machine := strings.TrimSpace(vm.MachineType)
 	if machine == "" {
-		machine = "q35"
+		if isARM64 {
+			machine = "virt"
+		} else {
+			machine = "q35"
+		}
 	}
 	args := []string{
 		"-name", "omamox-" + vm.EffectiveRuntimeName(),
@@ -494,7 +524,7 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		args = append(args, "-accel", "tcg", "-cpu", "max")
 	}
 
-	// UEFI firmware (OVMF) if requested and available.
+	// UEFI firmware (OVMF / AAVMF) if requested and available.
 	// Prefer qcow2 OVMF_VARS so QEMU live snapshots (savevm) succeed on UEFI VMs.
 	if vm.UEFI && caps.OVMFCodePath != "" {
 		varsFormat, varsPath := "", ""
@@ -509,6 +539,10 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 				"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", escapeQEMUOpt(caps.OVMFCodePath)),
 				"-drive", fmt.Sprintf("if=pflash,format=%s,file=%s", varsFormat, escapeQEMUOpt(varsPath)),
 			)
+		} else if isARM64 {
+			args = append(args,
+				"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", escapeQEMUOpt(caps.OVMFCodePath)),
+			)
 		}
 	}
 
@@ -518,7 +552,16 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 	)
 
 	// Optional installer ISO vs fast disk boot
-	if boot.ISOPath != "" {
+	if isARM64 {
+		// ARM64 virt machine uses virtio-scsi for CD-ROM media and does not support x86 -boot order=dc.
+		if boot.ISOPath != "" {
+			args = append(args,
+				"-device", "virtio-scsi-pci,id=scsi0",
+				"-drive", fmt.Sprintf("if=none,id=cdrom0,media=cdrom,readonly=on,file=%s", escapeQEMUOpt(boot.ISOPath)),
+				"-device", "scsi-cd,bus=scsi0.0,drive=cdrom0",
+			)
+		}
+	} else if boot.ISOPath != "" {
 		args = append(args, "-cdrom", boot.ISOPath)
 		if vm.Image == "" {
 			// Boot installer first when starting from a blank disk
@@ -550,9 +593,24 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 	}
 
 	// Wayland/Hyprland friendly display + headless VNC on Unix socket (served to Web UI)
+	switch {
+	case vm.GPUAccel:
+		args = append(args,
+			"-device", "virtio-gpu-gl-pci",
+			"-display", "egl-headless",
+		)
+	case isARM64:
+		args = append(args,
+			"-device", "virtio-gpu-pci",
+			"-display", "none",
+		)
+	default:
+		args = append(args,
+			"-device", "virtio-vga",
+			"-display", "none",
+		)
+	}
 	args = append(args,
-		"-device", "virtio-vga",
-		"-display", "none",
 		"-vnc", fmt.Sprintf("unix:%s", paths.VNCSock),
 		// Absolute USB pointer prevents cursor drift in browser VNC
 		"-device", "qemu-xhci",
@@ -691,8 +749,9 @@ func Launch(vm *model.VM, paths VMPaths, isoPath string, caps Capabilities) (int
 
 // LaunchWithBoot starts a detached QEMU process with optional fast-boot and OVMF cache settings.
 func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabilities) (int, error) {
+	arch := effectiveArch(vm, caps)
 	if caps.QEMUBinary == "" {
-		return 0, fmt.Errorf("qemu-system-x86_64 not found (install with: sudo pacman -S qemu-full edk2-ovmf)")
+		return 0, fmt.Errorf("%s not found (install with: sudo pacman -S qemu-full edk2-ovmf)", qemuBinaryNameForArch(arch))
 	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
 		return 0, err
@@ -702,14 +761,16 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	}
 
 	if vm.UEFI {
-		if caps.OVMFCodePath == "" || caps.OVMFVarsPath == "" {
+		if caps.OVMFCodePath == "" || (arch != "arm64" && caps.OVMFVarsPath == "") {
 			return 0, fmt.Errorf("UEFI requested for VM %q but OVMF firmware was not found (install edk2-ovmf or disable UEFI)", vm.Name)
 		}
-		if err := EnsureOVMFVars(paths, caps, boot.CacheDir); err != nil {
-			return 0, err
-		}
-		if !fileExists(paths.OVMFVarsQCOW2) && !fileExists(paths.OVMFVars) {
-			return 0, fmt.Errorf("UEFI OVMF_VARS file missing for VM %q", vm.Name)
+		if caps.OVMFVarsPath != "" {
+			if err := EnsureOVMFVars(paths, caps, boot.CacheDir); err != nil {
+				return 0, err
+			}
+			if !fileExists(paths.OVMFVarsQCOW2) && !fileExists(paths.OVMFVars) {
+				return 0, fmt.Errorf("UEFI OVMF_VARS file missing for VM %q", vm.Name)
+			}
 		}
 	}
 

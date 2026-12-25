@@ -30,10 +30,13 @@
     host: null,
     vms: [],
     images: [],
+    pullJobs: [],
+    dismissedPullIds: new Set(),
     presets: DEFAULT_PRESETS,
     doctor: [],
     sshKey: null,
     tailscale: null,
+    authQR: null,
     pool: null,
 
     gliffCache: Object.create(null),     // vmName -> GliffInfo
@@ -144,6 +147,100 @@
     const target = vmTailscaleTarget(vm);
     if (!target) return '';
     return `gliff ${(vm && vm.username) || 'omarchy'}@${target}`;
+  }
+
+  function formatVMCompute(vm) {
+    if (!vm) return '—';
+    const isRunning = vm.state === 'running';
+    const hasRSS = typeof vm.mem_rss_bytes === 'number' && vm.mem_rss_bytes > 0;
+    const hasCPU = typeof vm.cpu_percent === 'number' && vm.cpu_percent > 0;
+    if (isRunning && (hasRSS || hasCPU)) {
+      const memStr = hasRSS
+        ? `${formatBytes(vm.mem_rss_bytes)} / ${formatMemoryMB(vm.memory_mb)}`
+        : formatMemoryMB(vm.memory_mb);
+      const cpuStr = `${(vm.cpu_percent || 0).toFixed(1)}% CPU`;
+      return `${memStr} · ${cpuStr}`;
+    }
+    return `${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)}`;
+  }
+
+  function vmSubnavMetaText(vm) {
+    if (!vm) return '';
+    return `${formatVMCompute(vm)} · ${vm.disk_gb} GB · ${vmPrimaryAddr(vm)}`;
+  }
+
+  // ---- Omarchy Live Theme Sync ----
+  function getSavedTheme() {
+    try {
+      const saved = localStorage.getItem('omamox_theme');
+      if (saved === 'default' || saved === 'omarchy') return saved;
+    } catch (_) {}
+    return 'omarchy';
+  }
+
+  function applyTheme(theme, persist = false) {
+    const next = theme === 'default' ? 'default' : 'omarchy';
+    document.documentElement.dataset.theme = next;
+    if (persist) {
+      try { localStorage.setItem('omamox_theme', next); } catch (_) {}
+    }
+    const btn = document.getElementById('sidebar-theme-btn');
+    const lbl = document.getElementById('sidebar-theme-label');
+    if (lbl) lbl.textContent = next === 'omarchy' ? 'Theme: Omarchy' : 'Theme: Tokyo Night';
+    if (btn) btn.classList.toggle('theme-omarchy', next === 'omarchy');
+  }
+
+  function initThemeUI() {
+    applyTheme(getSavedTheme(), false);
+    const btn = document.getElementById('sidebar-theme-btn');
+    if (btn) {
+      btn.addEventListener('click', () => {
+        const cur = document.documentElement.dataset.theme === 'default' ? 'default' : 'omarchy';
+        const next = cur === 'omarchy' ? 'default' : 'omarchy';
+        applyTheme(next, true);
+        toast(next === 'omarchy' ? 'Theme synced to host Omarchy theme' : 'Switched to Tokyo Night theme', 'info', 2000);
+      });
+    }
+    const qrBtn = document.getElementById('sidebar-qr-btn');
+    if (qrBtn) {
+      qrBtn.addEventListener('click', () => {
+        setSidebarOpen(false);
+        openPhoneQRModal();
+      });
+    }
+  }
+
+  function renderSafeQRSVG(svgStr) {
+    if (!svgStr || typeof svgStr !== 'string') return '';
+    try {
+      const doc = new DOMParser().parseFromString(svgStr, 'image/svg+xml');
+      const root = doc.documentElement;
+      if (!root || root.nodeName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) {
+        return '';
+      }
+      root.querySelectorAll('script, foreignObject, iframe, object, embed').forEach((n) => n.remove());
+      root.querySelectorAll('*').forEach((el) => {
+        for (const attr of Array.from(el.attributes)) {
+          if (/^on/i.test(attr.name) || /javascript:/i.test(attr.value)) {
+            el.removeAttribute(attr.name);
+          }
+        }
+      });
+      return new XMLSerializer().serializeToString(root);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function extractHashUnlockToken() {
+    const h = location.hash || '';
+    const m = h.match(/^#unlock=([^&]+)/);
+    if (!m || !m[1]) return '';
+    try {
+      return decodeURIComponent(m[1]).trim();
+    } catch (_) {
+      return m[1].trim();
+    }
   }
 
   function defaultSnapshotName(date = new Date()) {
@@ -374,6 +471,8 @@
       if (document.getElementById('vm-grid-wrap') && state.vms.length > 0) patchInstancesGrid();
       else renderWorkspace();
     } else if (vm && state.view === 'vm' && state.selectedVM === vm.name) {
+      const subMeta = document.getElementById('vm-subnav-meta');
+      if (subMeta) subMeta.textContent = vmSubnavMetaText(vm);
       if (state.vmTab === 'config') {
         const form = document.getElementById('cfg-edit-form');
         const busy = form && (form.contains(document.activeElement) || form.dataset.dirty === 'true');
@@ -394,7 +493,8 @@
       api('GET', '/api/v1/ssh-key'),
       api('GET', '/api/v1/doctor'),
       api('GET', '/api/v1/tailscale'),
-      api('GET', '/api/v1/pool')
+      api('GET', '/api/v1/pool'),
+      api('GET', '/api/v1/images/pulls')
     ]);
     if (state.auth.locked) return;
     if (results[0].status === 'fulfilled' && results[0].value) state.host = results[0].value;
@@ -407,6 +507,7 @@
     if (results[5].status === 'fulfilled' && Array.isArray(results[5].value)) state.doctor = results[5].value;
     if (results[6].status === 'fulfilled' && results[6].value) state.tailscale = results[6].value;
     if (results[7].status === 'fulfilled' && results[7].value) state.pool = results[7].value;
+    if (results[8].status === 'fulfilled' && Array.isArray(results[8].value)) state.pullJobs = results[8].value;
 
     renderSidebar();
     renderTopbar();
@@ -427,12 +528,40 @@
   }
 
   async function refreshImages() {
-    try {
-      const imgs = await api('GET', '/api/v1/images');
-      if (Array.isArray(imgs)) state.images = imgs;
-    } catch (_) {}
+    const results = await Promise.allSettled([
+      api('GET', '/api/v1/images'),
+      api('GET', '/api/v1/images/pulls')
+    ]);
+    if (results[0].status === 'fulfilled' && Array.isArray(results[0].value)) state.images = results[0].value;
+    if (results[1].status === 'fulfilled' && Array.isArray(results[1].value)) state.pullJobs = results[1].value;
     renderSidebar();
     if (state.view === 'images') renderWorkspace();
+    else if (state.view === 'instances' && state.vms.length === 0) renderWorkspace();
+  }
+
+  function upsertPullJob(job) {
+    if (!job) return;
+    const key = job.id || job.name;
+    if (!key) return;
+    state.dismissedPullIds.delete(key);
+    const idx = state.pullJobs.findIndex((j) => (j.id || j.name) === key);
+    const prevStatus = idx >= 0 ? state.pullJobs[idx].status : null;
+    if (idx >= 0) state.pullJobs[idx] = job;
+    else state.pullJobs.unshift(job);
+
+    if (prevStatus !== 'done' && job.status === 'done') {
+      toast(`Downloaded image "${job.name}"`, 'success');
+      refreshImages();
+    } else if (prevStatus !== 'error' && job.status === 'error') {
+      toast(`Image pull "${job.name}" failed: ${job.error || 'unknown error'}`, 'error', 5000);
+    }
+    patchPullJobsUI();
+  }
+
+  async function fetchAuthQR() {
+    const data = await api('GET', '/api/v1/auth/qr');
+    state.authQR = data;
+    return data;
   }
 
   async function refreshDoctor() {
@@ -448,6 +577,10 @@
     try {
       const ts = await api('GET', '/api/v1/tailscale');
       if (ts) state.tailscale = ts;
+    } catch (_) {}
+    try {
+      const qr = await api('GET', '/api/v1/auth/qr');
+      if (qr) state.authQR = qr;
     } catch (_) {}
     renderSidebar();
     if (state.view === 'tailnet') renderWorkspace();
@@ -742,10 +875,20 @@
         return;
       }
 
+      if (msg.type === 'image.pull' && msg.payload) {
+        upsertPullJob(msg.payload);
+        return;
+      }
+
       if (msg.type === 'tailscale.updated' && msg.payload) {
         state.tailscale = msg.payload;
+        state.authQR = null;
         renderSidebar();
-        if (state.view === 'tailnet') renderWorkspace();
+        if (state.view === 'tailnet') {
+          const form = document.getElementById('ts-config-form');
+          const busy = form && (form.contains(document.activeElement) || form.dataset.dirty === 'true');
+          if (!busy) refreshTailscale();
+        }
         return;
       }
 
@@ -1039,10 +1182,13 @@
 
     const tsDot = document.getElementById('nav-tailnet-dot');
     if (tsDot && state.tailscale) {
-      tsDot.className = `status-dot ${state.tailscale.configured ? 'ok' : 'muted'}`;
-      tsDot.title = state.tailscale.configured
-        ? `Tailnet auto-enroll configured (${state.tailscale.key_hint || 'saved'})`
-        : 'Tailnet auth key not configured';
+      const tsReady = Boolean(state.tailscale.oauth_configured || state.tailscale.configured);
+      tsDot.className = `status-dot ${tsReady ? 'ok' : 'muted'}`;
+      tsDot.title = state.tailscale.oauth_configured
+        ? `Tailnet OAuth active (${state.tailscale.oauth_client_id_hint || 'configured'})`
+        : state.tailscale.configured
+          ? `Tailnet auto-enroll configured (${state.tailscale.key_hint || 'saved'})`
+          : 'Tailnet enrollment not configured';
     }
 
     const listEl = document.getElementById('sidebar-vm-list');
@@ -1064,6 +1210,7 @@
               <button class="sidebar-vm-item ${active ? 'active' : ''}" data-open-vm="${esc(vm.name)}">
                 <span class="status-dot ${esc(vm.state || 'stopped')}"></span>
                 <span class="sidebar-vm-name">${esc(vm.name)}</span>
+                ${vm.ephemeral ? '<span class="micro-tag scratch" title="Disposable scratch VM">S</span>' : ''}
                 <span class="micro-tag ${m}">${m === 'tiny' ? 'T' : 'F'}</span>
               </button>
             `;
@@ -1182,6 +1329,8 @@
         <h1 class="page-title mono">${esc(vm.name)}</h1>
         <span class="badge badge-${esc(vm.state)}">${esc(vm.state)}</span>
         <span class="badge ${m === 'tiny' ? 'badge-tiny' : 'badge-full'}">${m === 'tiny' ? 'TINY' : 'FULL'}</span>
+        ${vm.ephemeral ? '<span class="badge badge-scratch" title="Disposable scratch VM — auto-deletes when stopped">SCRATCH</span>' : ''}
+        ${vm.gpu_accel ? '<span class="badge badge-gpu" title="3D GPU acceleration (virtio-gpu-gl)">3D</span>' : ''}
         ${vm.tailscale_ip ? `<button class="badge badge-tailnet hide-mobile" id="btn-copy-tailnet" style="cursor:pointer" title="Copy Tailnet address (${esc(vm.tailscale_dns || vm.tailscale_ip)})">Tailnet · ${esc(vm.tailscale_ip)}</button>` : (vm.tailscale ? '<span class="badge badge-purple hide-mobile" title="Auto-enrolling into Tailnet on boot">Tailnet</span>' : '')}
         <button class="btn btn-ghost btn-xs mono hide-mobile" id="btn-copy-alias" title="Copy SSH alias">omamox-${esc(vm.name)}</button>
       `;
@@ -1225,7 +1374,9 @@
 
     if (state.view === 'images') {
       right.innerHTML = `
-        <button class="btn btn-sm" data-action="prep-script">Golden Image Prep Script</button>
+        <button class="btn btn-quick btn-sm" data-action="pull-omarchy-iso" title="Download official Omarchy 4.6.3 installer ISO">⬇ Pull Omarchy 4.6.3 ISO</button>
+        <button class="btn btn-sm" data-action="pull-image-url">Pull URL</button>
+        <button class="btn btn-sm" data-action="prep-script">Prep Script</button>
         <button class="btn btn-primary btn-sm" data-action="import-image">+ Import Image</button>
       `;
     } else if (state.view === 'tailnet') {
@@ -1292,7 +1443,7 @@
         <div class="stat-card">
           <span class="stat-label">Hypervisor Engine</span>
           <span class="stat-value" style="color:${h.kvm ? 'var(--green)' : 'var(--amber)'}">${h.kvm ? 'KVM Ready' : 'TCG Mode'}</span>
-          <span class="stat-sub">${esc(h.qemu_version ? h.qemu_version.split('\n')[0].slice(0, 32) : (h.kernel || 'QEMU'))}</span>
+          <span class="stat-sub">${esc([h.arch, h.qemu_version ? h.qemu_version.split('\n')[0].slice(0, 26) : (h.kernel || 'QEMU')].filter(Boolean).join(' · '))}</span>
         </div>
       </section>
     `;
@@ -1301,6 +1452,7 @@
       const hasBaseImage = state.images.some((i) => i.kind !== 'iso');
       ws.innerHTML = `
         ${statsHTML}
+        <div id="pull-jobs-wrap">${renderPullJobsPanelHTML()}</div>
         <section class="empty-onboarding">
           <div class="onboarding-hero">
             <h2>Ready to launch your first Omarchy instance</h2>
@@ -1309,10 +1461,12 @@
           <div class="onboarding-steps">
             <div class="onboarding-step">
               <span class="step-num">Step 01 · Base Image</span>
-              <h3>Import an Omarchy Image or ISO</h3>
-              <p>Import a golden <code class="mono">.qcow2</code> template for instant copy-on-write cloning, or attach an Omarchy installer ISO to build one.</p>
+              <h3>Pull or Import an Omarchy Image / ISO</h3>
+              <p>Download the official Omarchy ISO in 1 click, pull any <code class="mono">.qcow2</code>/<code class="mono">.iso</code> URL, or import a local file.</p>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button class="btn btn-sm" data-action="import-image">Import Image / ISO</button>
+                <button class="btn btn-quick btn-sm" data-action="pull-omarchy-iso">⬇ Pull Omarchy 4.6.3 ISO</button>
+                <button class="btn btn-sm" data-action="pull-image-url">Pull URL</button>
+                <button class="btn btn-sm" data-action="import-image">Import File</button>
                 <button class="btn btn-ghost btn-sm" data-action="prep-script">Prep Script</button>
               </div>
             </div>
@@ -1323,11 +1477,13 @@
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 ${hasBaseImage ? '<button class="btn btn-quick btn-sm" data-action="quick-tiny">⚡ Quick Tiny</button>' : ''}
                 <button class="btn btn-primary btn-sm" data-action="new-vm">+ New Instance</button>
+                <button class="btn btn-sm" data-action="import-vm">Import VM</button>
               </div>
             </div>
           </div>
         </section>
       `;
+      bindPullJobsEvents(ws);
       return;
     }
 
@@ -1343,10 +1499,13 @@
           <input class="search-input" id="vm-filter-input" type="text" placeholder="Filter instances..." value="${esc(state.filterQuery)}">
           <kbd class="kbd search-kbd">/</kbd>
         </div>
-        <div class="pill-group" id="vm-filter-pills">
-          ${['all', 'running', 'stopped', 'tiny', 'full']
-            .map((f) => `<button class="pill-btn ${state.filterMode === f ? 'active' : ''}" data-filter="${f}">${f[0].toUpperCase() + f.slice(1)}</button>`)
-            .join('')}
+        <div class="toolbar-actions-right">
+          <div class="pill-group" id="vm-filter-pills">
+            ${['all', 'running', 'stopped', 'tiny', 'full']
+              .map((f) => `<button class="pill-btn ${state.filterMode === f ? 'active' : ''}" data-filter="${f}">${f[0].toUpperCase() + f.slice(1)}</button>`)
+              .join('')}
+          </div>
+          <button class="btn btn-sm" data-action="import-vm" title="Import a portable .tar.gz VM archive">Import VM</button>
         </div>
       </div>
 
@@ -1427,6 +1586,8 @@
             <span class="vm-name">${esc(vm.name)}</span>
           </div>
           <div class="vm-badges">
+            ${vm.ephemeral ? '<span class="badge badge-scratch" title="Disposable scratch VM — auto-deletes when stopped">SCRATCH</span>' : ''}
+            ${vm.gpu_accel ? '<span class="badge badge-gpu" title="3D GPU acceleration (virtio-gpu-gl)">3D</span>' : ''}
             ${vm.tailscale_ip
               ? `<span class="badge badge-tailnet" title="${esc(vm.tailscale_dns || vm.tailscale_ip)}">Tailnet · ${esc(vm.tailscale_ip)}</span>`
               : (vm.tailscale ? '<span class="badge badge-purple" title="Auto-enrolling into Tailnet">Tailnet</span>' : '')}
@@ -1436,9 +1597,9 @@
         </div>
 
         <div class="vm-specs">
-          <div class="spec-cell">
-            <span class="spec-k">Compute</span>
-            <span class="spec-v">${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)}</span>
+          <div class="spec-cell spec-cell-compute">
+            <span class="spec-k">${isRunning && (vm.mem_rss_bytes > 0 || vm.cpu_percent > 0) ? 'Live Usage' : 'Compute'}</span>
+            <span class="spec-v" title="${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)} configured">${esc(formatVMCompute(vm))}</span>
           </div>
           <div class="spec-cell">
             <span class="spec-k">Disk</span>
@@ -1516,8 +1677,8 @@
               .map((t) => `<button class="tab-btn ${state.vmTab === t.id ? 'active' : ''}" data-vm-tab="${t.id}">${t.label}</button>`)
               .join('')}
           </div>
-          <div class="vm-subnav-meta mono">
-            ${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)} · ${vm.disk_gb} GB · ${esc(vmPrimaryAddr(vm))}
+          <div class="vm-subnav-meta mono" id="vm-subnav-meta">
+            ${esc(vmSubnavMetaText(vm))}
           </div>
         </div>
         <div class="vm-tab-body ${state.vmTab === 'terminal' || state.vmTab === 'desktop' ? 'no-scroll' : ''}" id="vm-tab-body"></div>
@@ -1786,6 +1947,7 @@
               <button class="pill-btn" data-tmode="serial">Serial<span class="hide-mobile"> Console</span></button>
             </div>
             <button class="btn btn-xs" id="term-reconnect-btn">↻<span class="hide-mobile"> Reconnect</span></button>
+            <button class="btn btn-xs" id="term-snap-btn" title="Take a live timestamped snapshot of this VM now">Snapshot</button>
             <button class="btn btn-ghost btn-xs" id="term-clear-btn">Clear</button>
             <button class="btn btn-ghost btn-xs" id="term-copy-btn">Copy</button>
             <button class="btn btn-ghost btn-xs ${store.allowClipboard ? 'btn-clip-on' : ''}" id="term-clip-btn" aria-pressed="${store.allowClipboard ? 'true' : 'false'}" title="Allow guest apps to write host clipboard via OSC 52 (off by default)">Clipboard: ${store.allowClipboard ? 'ON' : 'OFF'}</button>
@@ -1858,6 +2020,22 @@
       const active = getActiveTermTab(vm.name);
       if (active) {
         connectTermTab(active, { reconnect: true });
+      }
+    });
+    body.querySelector('#term-snap-btn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const snapName = defaultSnapshotName();
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+      try {
+        await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots`, { name: snapName });
+        toast(`Snapshot "${snapName}" saved`, 'success');
+        fetchSnapshots(vm.name);
+      } catch (err) {
+        toast(`Snapshot failed: ${err.message}`, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Snapshot';
       }
     });
     body.querySelector('#term-clear-btn').addEventListener('click', () => {
@@ -2368,6 +2546,7 @@
                           <td class="mono" style="color:var(--text-secondary)">${formatTimestamp(s.created_at)}</td>
                           <td style="text-align:right">
                             <div style="display:inline-flex;gap:6px">
+                              <button class="btn btn-sm" data-snap-clone="${esc(s.name)}" title="Branch a new VM from this snapshot">Clone</button>
                               <button class="btn btn-sm" data-snap-restore="${esc(s.name)}">Restore</button>
                               <button class="btn btn-danger btn-sm" data-snap-delete="${esc(s.name)}">Delete</button>
                             </div>
@@ -2398,6 +2577,12 @@
     body.querySelector('#snap-refresh-btn').addEventListener('click', async () => {
       await fetchSnapshots(vm.name);
       renderIfActiveTab(vm.name, 'snapshots');
+    });
+
+    body.querySelectorAll('[data-snap-clone]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openCloneModal(vm.name, btn.dataset.snapClone);
+      });
     });
 
     body.querySelectorAll('[data-snap-restore]').forEach((btn) => {
@@ -2459,8 +2644,13 @@
             <div class="kv-list">
               <span class="kv-k">Preset</span><span class="kv-v mono">${esc(vm.preset || 'custom')}</span>
               <span class="kv-k">Compute</span><span class="kv-v mono">${vm.vcpus} vCPUs · ${formatMemoryMB(vm.memory_mb)}</span>
+              ${vm.state === 'running' && (vm.mem_rss_bytes > 0 || vm.cpu_percent > 0)
+                ? `<span class="kv-k">Live Usage</span><span class="kv-v mono" style="color:var(--cyan)">${esc(formatVMCompute(vm))}</span>`
+                : ''}
               <span class="kv-k">Disk</span><span class="kv-v mono">${vm.disk_gb} GB (${formatBytes(vm.disk_actual_bytes)} allocated)</span>
-              <span class="kv-k">Firmware</span><span class="kv-v mono">${vm.uefi ? 'OVMF UEFI' : 'Legacy BIOS'}</span>
+              <span class="kv-k">Architecture</span><span class="kv-v mono">${esc(vm.arch || state.host?.arch || 'x86_64')} · ${vm.uefi ? 'OVMF UEFI' : 'Legacy BIOS'}</span>
+              <span class="kv-k">Graphics</span><span class="kv-v mono">${vm.gpu_accel ? '3D GPU (virtio-gpu-gl)' : 'Standard VirtIO GPU'}</span>
+              ${vm.ephemeral ? '<span class="kv-k">Lifecycle</span><span class="kv-v"><span class="badge badge-scratch">Disposable Scratch — auto-deletes on stop</span></span>' : ''}
               <span class="kv-k">Base Image</span><span class="kv-v mono">${esc(vm.image || 'Blank disk')}</span>
               <span class="kv-k">Installer ISO</span><span class="kv-v mono">${esc(vm.iso || 'None')}</span>
               <span class="kv-k">Account</span>
@@ -2505,6 +2695,7 @@
             <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border)">
               <button class="btn btn-sm" id="cfg-clone-btn" ${!isStopped ? 'disabled title="Stop instance first to clone"' : ''}>Clone Instance</button>
               <button class="btn btn-sm" id="cfg-seal-btn" ${!isStopped ? 'disabled title="Stop instance first to seal"' : ''}>Seal as Base Image</button>
+              <button class="btn btn-sm" id="cfg-export-btn" ${!isStopped ? 'disabled title="Stop instance first to export"' : 'title="Download portable .tar.gz VM archive"'}>Export (.tar.gz)</button>
               <button class="btn btn-danger btn-sm" id="cfg-delete-btn" style="margin-left:auto">Delete Instance</button>
             </div>
           </div>
@@ -2538,6 +2729,10 @@
             <div class="form-grid-2">
               ${toggleRow({ name: 'passwordless_login', title: 'Passwordless Auto-Login', desc: `Automatically log in ${vm.username || 'omarchy'} on boot`, checked: !!vm.passwordless_login, disabled: !isStopped })}
               ${toggleRow({ name: 'auto_start', title: 'Auto-Start with Daemon', desc: 'Boot this instance when Omamox starts', checked: !!vm.auto_start })}
+            </div>
+            <div class="form-grid-2">
+              ${toggleRow({ name: 'ephemeral', title: 'Disposable Scratch VM', desc: 'Auto-delete disk and config when stopped', checked: !!vm.ephemeral, disabled: !isStopped })}
+              ${toggleRow({ name: 'gpu_accel', title: '3D GPU Acceleration (virtio-gpu-gl)', desc: state.host && state.host.gpu_accel_available === false ? 'Host QEMU lacks virtio-gpu-gl / egl-headless support' : 'Enable OpenGL/VirGL 3D acceleration via egl-headless', checked: !!vm.gpu_accel, disabled: !isStopped })}
             </div>
             <div class="field">
               <label>Notes</label>
@@ -2573,6 +2768,16 @@
     body.querySelector('#cfg-copy-ssh').addEventListener('click', () => copyToClipboard(sshCmd, 'SSH command copied'));
     body.querySelector('#cfg-clone-btn').addEventListener('click', () => openCloneModal(vm.name));
     body.querySelector('#cfg-seal-btn').addEventListener('click', () => openSealModal(vm.name));
+    body.querySelector('#cfg-export-btn').addEventListener('click', () => {
+      if (!isStopped) return;
+      const link = document.createElement('a');
+      link.href = `/api/v1/vms/${encodeURIComponent(vm.name)}/export`;
+      link.download = `${vm.name}.omamox.tar.gz`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      toast(`Downloading ${vm.name}.omamox.tar.gz...`, 'info');
+    });
     body.querySelector('#cfg-delete-btn').addEventListener('click', () => {
       openConfirmModal({
         title: `Delete instance "${vm.name}"?`,
@@ -2622,6 +2827,14 @@
         if (nextPwless !== !!vm.passwordless_login) {
           payload.passwordless_login = nextPwless;
         }
+        const nextEphemeral = e.target.elements.ephemeral.checked;
+        if (nextEphemeral !== !!vm.ephemeral) {
+          payload.ephemeral = nextEphemeral;
+        }
+        const nextGPU = e.target.elements.gpu_accel.checked;
+        if (nextGPU !== !!vm.gpu_accel) {
+          payload.gpu_accel = nextGPU;
+        }
       }
       if (Object.keys(payload).length === 0) {
         editForm.dataset.dirty = 'false';
@@ -2667,6 +2880,166 @@
   }
 
   // ---- View 3: Images & ISOs ----
+  function renderPullJobsPanelHTML() {
+    const visible = (state.pullJobs || []).filter((j) => {
+      const key = j.id || j.name;
+      return key && !state.dismissedPullIds.has(key);
+    });
+    if (visible.length === 0) return '';
+
+    return `
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">Active &amp; Recent Downloads (${visible.length})</h3>
+            <p class="panel-sub">Live image downloads streaming into the Omamox storage pool.</p>
+          </div>
+        </div>
+        <div class="pull-jobs-list">
+          ${visible
+            .map((job) => {
+              const key = job.id || job.name;
+              const status = job.status || 'running';
+              const pct = status === 'done'
+                ? 100
+                : Math.min(100, Math.max(0, typeof job.percent === 'number' ? job.percent : 0));
+              const badgeCls = status === 'done' ? 'badge-green' : status === 'error' ? 'badge-rose' : 'badge-cyan';
+              const badgeTxt = status === 'done' ? 'Complete' : status === 'error' ? 'Failed' : 'Downloading';
+              const fillCls = status === 'done' ? 'green' : status === 'error' ? 'danger' : 'cyan';
+              const bytesText = job.bytes_total > 0
+                ? `${formatBytes(job.bytes_done || 0)} / ${formatBytes(job.bytes_total)}`
+                : `${formatBytes(job.bytes_done || 0)}`;
+              return `
+                <div class="pull-job-item">
+                  <div class="pull-job-head">
+                    <div class="pull-job-title">
+                      <span>${esc(job.name || 'image')}</span>
+                      <span class="badge ${badgeCls}">${badgeTxt}</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <span class="mono" style="font-size:12px;color:var(--text-strong)">${pct.toFixed(1)}%</span>
+                      ${status !== 'running'
+                        ? `<button type="button" class="btn btn-ghost btn-xs" data-dismiss-pull="${esc(key)}" title="Dismiss">✕</button>`
+                        : ''}
+                    </div>
+                  </div>
+                  <div class="progress-track"><div class="progress-fill ${fillCls}" style="width:${pct.toFixed(1)}%"></div></div>
+                  <div class="pull-job-meta">
+                    <span>${esc(bytesText)}</span>
+                    ${job.url ? `<span class="pull-job-url" title="${esc(job.url)}">${esc(job.url)}</span>` : ''}
+                  </div>
+                  ${job.error ? `<div class="vm-error-banner">${esc(job.error)}</div>` : ''}
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function bindPullJobsEvents(root) {
+    if (!root) return;
+    root.querySelectorAll('[data-dismiss-pull]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.dismissedPullIds.add(btn.dataset.dismissPull);
+        patchPullJobsUI();
+      });
+    });
+  }
+
+  function patchPullJobsUI() {
+    const wrap = document.getElementById('pull-jobs-wrap');
+    if (!wrap) return;
+    wrap.innerHTML = renderPullJobsPanelHTML();
+    bindPullJobsEvents(wrap);
+  }
+
+  async function startOmarchyISOPull(triggerBtn) {
+    const run = async () => {
+      const job = await api('POST', '/api/v1/images/pull', { url: 'omarchy-iso' });
+      upsertPullJob(job);
+      toast(`Started downloading ${job.name || 'Omarchy 4.6.3 ISO'}`, 'success');
+      if (state.view !== 'images' && !(state.view === 'instances' && state.vms.length === 0)) {
+        navigate('images');
+      } else {
+        patchPullJobsUI();
+      }
+    };
+    if (triggerBtn) {
+      const idle = triggerBtn.textContent;
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = 'Starting...';
+      try {
+        await run();
+      } catch (err) {
+        toast(`Pull failed: ${err.message}`, 'error');
+      } finally {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = idle;
+      }
+    } else {
+      try { await run(); } catch (err) { toast(`Pull failed: ${err.message}`, 'error'); }
+    }
+  }
+
+  function openPullImageModal() {
+    showFormModal({
+      title: 'Pull Image or ISO from URL',
+      formId: 'pull-img-form',
+      submitText: 'Start Download',
+      busyText: 'Starting...',
+      errPrefix: 'Pull failed',
+      bodyHTML: `
+        <div class="field">
+          <label for="pull-url">Image URL (HTTPS)</label>
+          <input class="input mono" id="pull-url" name="url" required placeholder="https://iso.omarchy.org/omarchy-4.6.3-x86.iso">
+          <span class="hint-text">Supports <code class="mono">.iso</code>, <code class="mono">.qcow2</code>, <code class="mono">.qcow2.gz</code>, and <code class="mono">.qcow2.zst</code>.</span>
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="pull-name">Image Name (optional)</label>
+            <input class="input mono" id="pull-name" name="name" placeholder="Auto-derived from URL">
+          </div>
+          <div class="field">
+            <label for="pull-kind">Kind</label>
+            <select class="select" id="pull-kind" name="kind">
+              <option value="base">Base Disk Template (qcow2/raw)</option>
+              <option value="iso">Installer ISO</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="pull-sha256">SHA256 Checksum (optional)</label>
+          <input class="input mono" id="pull-sha256" name="sha256" placeholder="64-char hex digest to verify download integrity">
+        </div>
+        <div class="field">
+          <label for="pull-desc">Description (optional)</label>
+          <input class="input" id="pull-desc" name="description" placeholder="e.g. Golden Omarchy Tiny image">
+        </div>
+        ${toggleRow({ name: 'tiny_ready', title: 'Omarchy Tiny Ready', desc: 'Mark base disk image as prepped for Omarchy Tiny seed provisioning', checked: true })}
+      `,
+      onSubmit: async (form, fd) => {
+        const job = await api('POST', '/api/v1/images/pull', {
+          url: String(fd.get('url') || '').trim(),
+          name: String(fd.get('name') || '').trim(),
+          kind: fd.get('kind') || 'base',
+          sha256: String(fd.get('sha256') || '').trim(),
+          description: String(fd.get('description') || '').trim(),
+          tiny_ready: form.elements.tiny_ready.checked
+        });
+        closeModal();
+        upsertPullJob(job);
+        toast(`Downloading "${job.name || 'image'}"...`, 'success');
+        if (state.view !== 'images' && !(state.view === 'instances' && state.vms.length === 0)) {
+          navigate('images');
+        } else {
+          patchPullJobsUI();
+        }
+      }
+    });
+  }
+
   function renderImagesView(ws) {
     const bases = state.images.filter((i) => i.kind !== 'iso');
     const isos = state.images.filter((i) => i.kind === 'iso');
@@ -2721,18 +3094,21 @@
     };
 
     ws.innerHTML = `
+      <div id="pull-jobs-wrap">${renderPullJobsPanelHTML()}</div>
+
       <div class="panel">
         <div class="panel-head">
           <div>
             <h3 class="panel-title">Base Templates (${bases.length})</h3>
             <p class="panel-sub">Copy-on-write qcow2 backing images for instant Omarchy Tiny &amp; Full VM cloning.</p>
           </div>
-          <div style="display:flex;gap:8px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-sm" data-action="pull-image-url">Pull URL</button>
             <button class="btn btn-sm" data-action="prep-script">Golden Image Prep Script</button>
             <button class="btn btn-primary btn-sm" data-action="import-image">+ Import Image</button>
           </div>
         </div>
-        ${renderTable(bases, 'No base templates imported yet. Import a qcow2 image or seal a configured VM.')}
+        ${renderTable(bases, 'No base templates imported yet. Pull a qcow2 URL, import a file, or seal a configured VM.')}
       </div>
 
       <div class="panel">
@@ -2741,10 +3117,15 @@
             <h3 class="panel-title">Installer ISOs (${isos.length})</h3>
             <p class="panel-sub">Bootable installation media attached to blank instances.</p>
           </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-quick btn-sm" data-action="pull-omarchy-iso">⬇ Pull Omarchy 4.6.3 ISO</button>
+          </div>
         </div>
-        ${renderTable(isos, 'No installer ISOs imported yet.')}
+        ${renderTable(isos, 'No installer ISOs imported yet. Click "⬇ Pull Omarchy 4.6.3 ISO" above to download the official ISO.')}
       </div>
     `;
+
+    bindPullJobsEvents(ws);
 
     ws.querySelectorAll('[data-launch-from-img]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2975,14 +3356,117 @@ omamox keys add --label laptop @~/.ssh/id_ed25519.pub</pre>
     });
   }
 
+  // ---- Phone QR Modal ----
+  async function openPhoneQRModal() {
+    const card = showModal(
+      `
+        <div class="modal-head">
+          <h2>Phone QR Unlock</h2>
+          <button class="btn btn-ghost btn-xs" data-modal-close>✕</button>
+        </div>
+        <div class="modal-body form-stack" id="qr-modal-body" style="align-items:center;text-align:center">
+          <div style="padding:26px 0;color:var(--text-secondary)">Generating unlock QR code...</div>
+        </div>
+        <div class="modal-foot" style="justify-content:space-between">
+          <button type="button" class="btn btn-ghost btn-sm" id="qr-modal-tailnet-btn">Tailnet Serve Settings</button>
+          <button type="button" class="btn btn-sm" data-modal-close>Close</button>
+        </div>
+      `,
+      'modal-sm'
+    );
+
+    card.querySelector('#qr-modal-tailnet-btn')?.addEventListener('click', () => {
+      closeModal();
+      navigate('tailnet');
+    });
+
+    const body = card.querySelector('#qr-modal-body');
+    try {
+      const qr = await fetchAuthQR();
+      const safeSVG = renderSafeQRSVG(qr && qr.svg);
+      body.innerHTML = `
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center">
+          <span class="badge ${qr.serve_enabled ? 'badge-green' : 'badge-amber'}">
+            ${qr.serve_enabled ? 'Tailscale Serve HTTPS Active' : 'Local HTTP URL'}
+          </span>
+        </div>
+        ${qr.serve_enabled && qr.serve_url
+          ? `<a class="serve-url-link" href="${esc(qr.serve_url)}" target="_blank" rel="noopener noreferrer">${esc(qr.serve_url)}</a>`
+          : `<p class="qr-sub">Enable <strong>Tailscale Serve</strong> on the Tailnet tab to access Omamox over private HTTPS from anywhere.</p>`}
+        <div class="qr-box qr-box-lg">${safeSVG || '<span style="color:#0b0d14;font-size:12px">QR unavailable</span>'}</div>
+        <p class="qr-caption">Scan with your phone to open &amp; unlock Omamox</p>
+        <p class="qr-sub">The unlock token is stripped from the browser URL immediately on load.</p>
+        <div class="qr-actions" style="justify-content:center">
+          <button type="button" class="btn btn-primary btn-sm" id="qr-modal-copy-btn">Copy Unlock Link</button>
+        </div>
+      `;
+      body.querySelector('#qr-modal-copy-btn')?.addEventListener('click', () => {
+        if (qr && qr.url) copyToClipboard(qr.url, 'Phone unlock link copied');
+      });
+    } catch (err) {
+      body.innerHTML = `<div class="vm-error-banner" style="width:100%">Failed to load QR code: ${esc(err.message)}</div>`;
+    }
+  }
+
   // ---- View 4b: Tailnet Auto-Enrollment ----
   function renderTailnetView(ws) {
     const ts = state.tailscale || { tailscale_ssh: true };
     const hostTailnet = ts.host_tailnet || '';
     const sshEnabled = ts.tailscale_ssh !== false;
+    const prefix = (ts.hostname_prefix || '').trim();
+    const magicDNSSample = `${prefix ? `${prefix}-` : ''}<vm-name>.${hostTailnet || '<tailnet>'}`;
+    const hasAnyCred = Boolean(ts.oauth_configured || ts.configured);
+    const qr = state.authQR;
+    const safeSVG = qr ? renderSafeQRSVG(qr.svg) : '';
 
     ws.innerHTML = `
-      <div class="form-stack" style="max-width:860px;gap:16px">
+      <div class="form-stack" style="max-width:880px;gap:16px">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">Remote Access &amp; Phone QR</h3>
+              <p class="panel-sub">Expose the Omamox dashboard over private Tailnet HTTPS and scan from your phone for instant 1-tap unlock.</p>
+            </div>
+            <span class="badge ${ts.serve_enabled ? 'badge-green' : 'badge-muted'}">${ts.serve_enabled ? 'HTTPS Serve Active' : 'Local Only'}</span>
+          </div>
+
+          ${toggleRow({
+            id: 'ts-serve-toggle',
+            name: 'serve_enabled',
+            title: 'Expose Management UI on Tailnet HTTPS',
+            desc: ts.serve_enabled
+              ? 'Tailscale Serve is publishing this Omamox UI with automatic TLS on your Tailnet'
+              : 'Run tailscale serve --bg to reach Omamox securely from your phone or laptop over HTTPS',
+            checked: !!ts.serve_enabled
+          })}
+
+          ${ts.serve_enabled && ts.serve_url ? `
+            <div class="serve-url-row">
+              <a class="serve-url-link" href="${esc(ts.serve_url)}" target="_blank" rel="noopener noreferrer">${esc(ts.serve_url)}</a>
+              <button type="button" class="btn btn-xs" id="ts-copy-serve-url">Copy HTTPS URL</button>
+            </div>
+          ` : ''}
+
+          <div class="qr-card-layout" id="ts-qr-card">
+            <div class="qr-box" id="ts-qr-box">
+              ${safeSVG || '<span style="color:#0b0d14;font-size:11px;font-family:var(--font-mono)">Loading QR...</span>'}
+            </div>
+            <div class="qr-meta">
+              <p class="qr-caption">Scan with your phone to open &amp; unlock Omamox</p>
+              <p class="qr-sub" id="ts-qr-sub">
+                ${qr && qr.serve_enabled
+                  ? 'Points directly to your Tailscale Serve HTTPS endpoint and auto-authenticates on first open.'
+                  : 'Uses the current host URL with an auto-stripped #unlock= hash. Turn on Tailscale Serve above for off-LAN HTTPS access.'}
+              </p>
+              <div class="qr-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="ts-copy-unlock-btn" ${!(qr && qr.url) ? 'disabled' : ''}>Copy Unlock Link</button>
+                <button type="button" class="btn btn-sm" id="ts-open-qr-modal-btn">Enlarge QR</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="ts-refresh-qr-btn">↻ Refresh</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="panel">
           <div class="panel-head">
             <div>
@@ -2994,35 +3478,73 @@ omamox keys add --label laptop @~/.ssh/id_ed25519.pub</pre>
           <div class="kv-list">
             <span class="kv-k">Host Tailnet</span><span class="kv-v mono">${esc(hostTailnet || 'Not detected')}</span>
             <span class="kv-k">Host Tailscale IP</span><span class="kv-v mono">${esc(ts.host_tailscale_ip || '—')}</span>
-            <span class="kv-k">Guest MagicDNS</span><span class="kv-v mono">${hostTailnet ? `&lt;vm-name&gt;.${esc(hostTailnet)}` : 'Detected once host connects to Tailscale'}</span>
+            <span class="kv-k">Guest MagicDNS</span><span class="kv-v mono" id="ts-magicdns-preview">${esc(magicDNSSample)}</span>
           </div>
         </div>
 
         <div class="panel">
           <div class="panel-head">
             <div>
-              <h3 class="panel-title">Automatic VM Enrollment (Reusable Auth Key)</h3>
-              <p class="panel-sub">Store a reusable Tailscale auth key once (<code class="mono">0600</code> in <code class="mono">keys/tailscale.key</code>). Every new VM automatically joins your Tailnet on first boot — keys are never written to <code class="mono">state.json</code>.</p>
+              <h3 class="panel-title">Automatic VM Enrollment</h3>
+              <p class="panel-sub">Enroll every new VM into your Tailnet on first boot. Credentials are stored <code class="mono">0600</code> under <code class="mono">keys/</code> and never written to <code class="mono">state.json</code>.</p>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               ${ts.env_override ? '<span class="badge badge-cyan" title="Overridden via OMAMOX_TAILSCALE_AUTHKEY environment variable">ENV OVERRIDE</span>' : ''}
-              <span class="badge ${ts.configured ? 'badge-green' : 'badge-muted'}">${ts.configured ? `Configured · ${esc(ts.key_hint || 'saved')}` : 'Not Configured'}</span>
+              ${ts.oauth_configured ? `<span class="badge badge-green">OAuth Active${ts.oauth_client_id_hint ? ` · ${esc(ts.oauth_client_id_hint)}` : ''}</span>` : ''}
+              ${ts.configured ? `<span class="badge badge-cyan">Reusable Key${ts.key_hint ? ` · ${esc(ts.key_hint)}` : ''}</span>` : ''}
+              ${!hasAnyCred ? '<span class="badge badge-muted">Not Configured</span>' : ''}
             </div>
           </div>
 
           <form id="ts-config-form" class="form-stack">
-            <div class="field">
-              <label for="ts-auth-key">Reusable Auth Key</label>
-              <div class="input-row">
-                <input class="input mono" id="ts-auth-key" name="auth_key" type="password" autocomplete="off"
-                  placeholder="${ts.configured ? `Leave blank to keep current key (${esc(ts.key_hint || 'saved')})` : 'tskey-auth-...'}">
-                <button type="button" class="btn btn-xs" id="ts-key-eye">Show</button>
+            <div class="ts-method-card">
+              <div class="ts-method-head">
+                <span class="ts-method-title">OAuth Client (Recommended)</span>
+                <span class="badge ${ts.oauth_configured ? 'badge-green' : 'badge-cyan'}">${ts.oauth_configured ? 'OAuth Active' : 'Never Expires'}</span>
+              </div>
+              <p class="ts-method-desc">Mints a fresh single-use ephemeral key for every VM on boot — never expires like 90-day auth keys. Requires at least one ACL tag below (e.g. <code class="mono">tag:omamox</code>).</p>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="ts-oauth-id">OAuth Client ID</label>
+                  <input class="input mono" id="ts-oauth-id" name="oauth_client_id" autocomplete="off"
+                    placeholder="${ts.oauth_configured ? `Leave blank to keep (${esc(ts.oauth_client_id_hint || 'saved')})` : 'k123456CNTRL'}">
+                </div>
+                <div class="field">
+                  <label for="ts-oauth-secret">OAuth Client Secret</label>
+                  <div class="input-row">
+                    <input class="input mono" id="ts-oauth-secret" name="oauth_client_secret" type="password" autocomplete="off"
+                      placeholder="${ts.oauth_configured ? 'Leave blank to keep current secret' : 'tskey-client-...'}">
+                    <button type="button" class="btn btn-xs" id="ts-oauth-eye">Show</button>
+                  </div>
+                </div>
               </div>
             </div>
 
-            <div class="field">
-              <label for="ts-default-tags">Default ACL Tags (optional, comma-separated)</label>
-              <input class="input mono" id="ts-default-tags" name="default_tags" value="${esc(ts.default_tags || '')}" placeholder="e.g. tag:omarchy,tag:dev">
+            <div class="ts-method-card">
+              <div class="ts-method-head">
+                <span class="ts-method-title">Reusable Auth Key</span>
+                <span class="badge ${ts.configured ? 'badge-cyan' : 'badge-muted'}">${ts.configured ? `Saved · ${esc(ts.key_hint || 'saved')}` : 'Optional Fallback'}</span>
+              </div>
+              <div class="field">
+                <label for="ts-auth-key">Auth Key</label>
+                <div class="input-row">
+                  <input class="input mono" id="ts-auth-key" name="auth_key" type="password" autocomplete="off"
+                    placeholder="${ts.configured ? `Leave blank to keep current key (${esc(ts.key_hint || 'saved')})` : 'tskey-auth-...'}">
+                  <button type="button" class="btn btn-xs" id="ts-key-eye">Show</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="ts-hostname-prefix">Hostname Prefix (optional)</label>
+                <input class="input mono" id="ts-hostname-prefix" name="hostname_prefix" value="${esc(prefix)}" placeholder="e.g. mbu-a2">
+                <span class="hint-text" id="ts-prefix-hint">VMs join as <code class="mono">${esc(prefix ? `${prefix}-<vm>` : '<vm>')}</code></span>
+              </div>
+              <div class="field">
+                <label for="ts-default-tags">Default ACL Tags (comma-separated)</label>
+                <input class="input mono" id="ts-default-tags" name="default_tags" value="${esc(ts.default_tags || '')}" placeholder="e.g. tag:omamox,tag:dev">
+              </div>
             </div>
 
             ${toggleRow({
@@ -3033,8 +3555,8 @@ omamox keys add --label laptop @~/.ssh/id_ed25519.pub</pre>
               checked: sshEnabled
             })}
 
-            <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding-top:6px;border-top:1px solid var(--border)">
-              <button type="button" class="btn btn-danger btn-sm" id="ts-clear-key-btn" ${!ts.configured ? 'disabled' : ''}>Clear Saved Key</button>
+            <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border)">
+              <button type="button" class="btn btn-danger btn-sm" id="ts-clear-key-btn" ${!hasAnyCred ? 'disabled' : ''}>Clear Saved Credentials</button>
               <button type="submit" class="btn btn-primary btn-sm" id="ts-save-btn">Save Tailnet Settings</button>
             </div>
           </form>
@@ -3044,12 +3566,98 @@ omamox keys add --label laptop @~/.ssh/id_ed25519.pub</pre>
           <div class="panel-head">
             <h3 class="panel-title">CLI &amp; Remote Gliff Usage</h3>
           </div>
-          <pre class="code-block">omamox tailscale set-key tskey-auth-... --tags tag:omarchy
+          <pre class="code-block">omamox tailscale set-oauth &lt;client-id&gt; --tags tag:omamox${prefix ? ` --prefix ${esc(prefix)}` : ''}
+omamox tailscale serve on
 omamox new dev1 --image base
-gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</pre>
+gliff omarchy@${prefix ? `${esc(prefix)}-` : ''}dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</pre>
         </div>
       </div>
     `;
+
+    const patchTailnetQR = (qrData) => {
+      const box = ws.querySelector('#ts-qr-box');
+      const sub = ws.querySelector('#ts-qr-sub');
+      const copyBtn = ws.querySelector('#ts-copy-unlock-btn');
+      const svgHTML = qrData ? renderSafeQRSVG(qrData.svg) : '';
+      if (box) box.innerHTML = svgHTML || '<span style="color:#0b0d14;font-size:11px">QR unavailable</span>';
+      if (sub && qrData) {
+        sub.textContent = qrData.serve_enabled
+          ? 'Points directly to your Tailscale Serve HTTPS endpoint and auto-authenticates on first open.'
+          : 'Uses the current host URL with an auto-stripped #unlock= hash. Turn on Tailscale Serve above for off-LAN HTTPS access.';
+      }
+      if (copyBtn) copyBtn.disabled = !(qrData && qrData.url);
+    };
+
+    // Lazy-load QR if not yet fetched (without disturbing any active form input)
+    if (!state.authQR) {
+      fetchAuthQR()
+        .then((qrData) => {
+          if (state.view === 'tailnet') patchTailnetQR(qrData);
+        })
+        .catch((err) => {
+          const box = ws.querySelector('#ts-qr-box');
+          if (box) box.innerHTML = `<span style="color:#0b0d14;font-size:11px;padding:6px;text-align:center">${esc(err.message || 'QR unavailable')}</span>`;
+        });
+    }
+
+    const serveToggle = ws.querySelector('#ts-serve-toggle');
+    if (serveToggle) {
+      serveToggle.addEventListener('change', async () => {
+        const enable = serveToggle.checked;
+        serveToggle.disabled = true;
+        try {
+          const updated = await api('POST', '/api/v1/tailscale/serve', { enable });
+          state.tailscale = updated;
+          state.authQR = null;
+          toast(enable ? 'Tailscale Serve HTTPS enabled' : 'Tailscale Serve disabled', 'success');
+          await refreshTailscale();
+        } catch (err) {
+          serveToggle.checked = !enable;
+          serveToggle.disabled = false;
+          toast(`Tailscale Serve failed: ${err.message}`, 'error');
+        }
+      });
+    }
+
+    ws.querySelector('#ts-copy-serve-url')?.addEventListener('click', () => {
+      if (ts.serve_url) copyToClipboard(ts.serve_url, 'Tailscale Serve URL copied');
+    });
+    ws.querySelector('#ts-copy-unlock-btn')?.addEventListener('click', () => {
+      if (state.authQR && state.authQR.url) copyToClipboard(state.authQR.url, 'Phone unlock link copied');
+    });
+    ws.querySelector('#ts-open-qr-modal-btn')?.addEventListener('click', () => openPhoneQRModal());
+    ws.querySelector('#ts-refresh-qr-btn')?.addEventListener('click', async () => {
+      try {
+        const qrData = await fetchAuthQR();
+        if (state.view === 'tailnet') patchTailnetQR(qrData);
+      } catch (err) {
+        toast(`Failed to refresh QR: ${err.message}`, 'error');
+      }
+    });
+
+    const tsForm = ws.querySelector('#ts-config-form');
+    if (tsForm) {
+      tsForm.addEventListener('input', () => { tsForm.dataset.dirty = 'true'; });
+      tsForm.addEventListener('change', () => { tsForm.dataset.dirty = 'true'; });
+    }
+
+    const prefixInput = ws.querySelector('#ts-hostname-prefix');
+    const prefixHint = ws.querySelector('#ts-prefix-hint');
+    const magicPreview = ws.querySelector('#ts-magicdns-preview');
+    if (prefixInput) {
+      prefixInput.addEventListener('input', () => {
+        const p = prefixInput.value.trim();
+        if (prefixHint) prefixHint.innerHTML = `VMs join as <code class="mono">${esc(p ? `${p}-<vm>` : '<vm>')}</code>`;
+        if (magicPreview) magicPreview.textContent = `${p ? `${p}-` : ''}<vm-name>.${hostTailnet || '<tailnet>'}`;
+      });
+    }
+
+    const oauthSecretInput = ws.querySelector('#ts-oauth-secret');
+    ws.querySelector('#ts-oauth-eye')?.addEventListener('click', (e) => {
+      const showing = oauthSecretInput.type === 'text';
+      oauthSecretInput.type = showing ? 'password' : 'text';
+      e.target.textContent = showing ? 'Show' : 'Hide';
+    });
 
     const keyInput = ws.querySelector('#ts-auth-key');
     ws.querySelector('#ts-key-eye')?.addEventListener('click', (e) => {
@@ -3065,6 +3673,9 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
       withBusyButton(saveBtn, 'Saving...', async () => {
         const payload = {
           auth_key: keyInput.value.trim(),
+          oauth_client_id: form.elements.oauth_client_id.value.trim(),
+          oauth_client_secret: oauthSecretInput.value.trim(),
+          hostname_prefix: form.elements.hostname_prefix.value.trim(),
           default_tags: form.elements.default_tags.value.trim(),
           tailscale_ssh: form.elements.tailscale_ssh.checked
         };
@@ -3078,14 +3689,14 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
 
     ws.querySelector('#ts-clear-key-btn')?.addEventListener('click', () => {
       openConfirmModal({
-        title: 'Clear saved Tailscale auth key?',
-        message: 'Deletes keys/tailscale.key. Existing VMs remain on your Tailnet; new VMs will no longer auto-enroll unless a key is provided.',
-        confirmText: 'Clear Key',
+        title: 'Clear saved Tailscale credentials?',
+        message: 'Deletes saved Tailscale OAuth client and reusable auth key. Existing VMs remain on your Tailnet; new VMs will no longer auto-enroll unless credentials are provided.',
+        confirmText: 'Clear Credentials',
         danger: true,
         onConfirm: async () => {
           const updated = await api('DELETE', '/api/v1/tailscale');
           state.tailscale = updated;
-          toast('Cleared saved Tailscale auth key', 'success');
+          toast('Cleared saved Tailscale credentials', 'success');
           renderSidebar();
           renderWorkspace();
         }
@@ -3215,9 +3826,11 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
     const keyFp = state.sshKey?.fingerprint ? state.sshKey.fingerprint.slice(0, 22) + '…' : 'Ed25519';
     const authKeyCount = (state.sshKey && Array.isArray(state.sshKey.authorized_keys)) ? state.sshKey.authorized_keys.length : 0;
     const sshBadgeText = authKeyCount > 0 ? `Managed Key + ${authKeyCount} Authorized` : 'Managed Key';
-    const tsCfg = state.tailscale || { configured: false, tailscale_ssh: true };
-    const tsAutoChecked = !!tsCfg.configured;
+    const tsCfg = state.tailscale || { configured: false, oauth_configured: false, tailscale_ssh: true };
+    const tsReady = Boolean(tsCfg.oauth_configured || tsCfg.configured);
+    const tsAutoChecked = tsReady;
     const tsDefaultSSH = tsCfg.tailscale_ssh !== false;
+    const hostHasGPU = state.host ? state.host.gpu_accel_available !== false : true;
 
     let startNowEl, sharesList, pfList;
     const { card, submitBtn } = showFormModal({
@@ -3311,25 +3924,31 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
         <div class="account-box">
           <div class="account-box-head">
             <span>Tailnet (Tailscale)</span>
-            <span class="badge ${tsCfg.configured ? 'badge-tailnet' : 'badge-muted'}">
-              ${tsCfg.configured ? `Key Saved · ${esc(tsCfg.key_hint || 'configured')}` : 'No Saved Key'}
+            <span class="badge ${tsCfg.oauth_configured ? 'badge-green' : (tsCfg.configured ? 'badge-tailnet' : 'badge-muted')}">
+              ${tsCfg.oauth_configured
+                ? `OAuth Active${tsCfg.oauth_client_id_hint ? ` · ${esc(tsCfg.oauth_client_id_hint)}` : ''}`
+                : tsCfg.configured
+                  ? `Key Saved · ${esc(tsCfg.key_hint || 'configured')}`
+                  : 'No Saved Credentials'}
             </span>
           </div>
           ${toggleRow({
             id: 'nv-tailscale',
             name: 'tailscale',
             title: 'Auto-join Tailnet',
-            desc: tsCfg.configured
-              ? `Enroll into ${tsCfg.host_tailnet || 'your Tailnet'} on first boot using saved auth key`
-              : 'Enroll on first boot (provide a per-VM auth key below or configure one in Tailnet)',
+            desc: tsCfg.oauth_configured
+              ? `Mint ephemeral key via OAuth into ${tsCfg.host_tailnet || 'your Tailnet'}${tsCfg.hostname_prefix ? ` (${tsCfg.hostname_prefix}-<vm>)` : ''}`
+              : tsCfg.configured
+                ? `Enroll into ${tsCfg.host_tailnet || 'your Tailnet'} on first boot using saved auth key`
+                : 'Enroll on first boot (provide a per-VM auth key below or configure OAuth/key in Tailnet)',
             checked: tsAutoChecked
           })}
           <div class="tailnet-subfields ${tsAutoChecked ? '' : 'hidden'}" id="nv-ts-subfields">
             <div class="form-grid-2">
               <div class="field">
-                <label for="nv-ts-key">Per-VM Auth Key ${tsCfg.configured ? '(optional override)' : '(required)'}</label>
+                <label for="nv-ts-key">Per-VM Auth Key ${tsReady ? '(optional override)' : '(required)'}</label>
                 <input class="input mono" id="nv-ts-key" name="tailscale_auth_key" type="password" autocomplete="off"
-                  placeholder="${tsCfg.configured ? 'Uses saved default key' : 'tskey-auth-...'}">
+                  placeholder="${tsCfg.oauth_configured ? 'Uses OAuth ephemeral key' : (tsCfg.configured ? 'Uses saved default key' : 'tskey-auth-...')}">
               </div>
               <div class="field">
                 <label for="nv-ts-tags">Tailscale Tags (optional)</label>
@@ -3346,7 +3965,19 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
           </div>
         </div>
 
-        ${toggleRow({ id: 'nv-start-now', name: 'start_now', title: 'Start Immediately', desc: 'Boot the instance as soon as provisioning completes', checked: true })}
+        <div class="form-stack" style="gap:8px">
+          ${toggleRow({ id: 'nv-start-now', name: 'start_now', title: 'Start Immediately', desc: 'Boot the instance as soon as provisioning completes', checked: true })}
+          ${toggleRow({ id: 'nv-ephemeral', name: 'ephemeral', title: 'Disposable Scratch VM', desc: 'Auto-deletes overlay disk and metadata when stopped', checked: false })}
+          ${toggleRow({
+            id: 'nv-gpu-accel',
+            name: 'gpu_accel',
+            title: '3D GPU Acceleration (virtio-gpu-gl)',
+            desc: hostHasGPU
+              ? 'Enable OpenGL/VirGL 3D acceleration via egl-headless (compatible with VNC & Gliff)'
+              : 'Host QEMU lacks virtio-gpu-gl / egl-headless support — enabling may prevent boot',
+            checked: false
+          })}
+        </div>
 
         <div class="accordion">
           <button type="button" class="accordion-trigger" id="nv-adv-toggle">
@@ -3418,6 +4049,8 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
           tailscale_tags: tsChecked ? String(fd.get('tailscale_tags') || '').trim() : '',
           tailscale_auth_key: tsChecked ? String(fd.get('tailscale_auth_key') || '').trim() : '',
           start_now: startNowEl.checked,
+          ephemeral: Boolean(card.querySelector('#nv-ephemeral')?.checked),
+          gpu_accel: Boolean(card.querySelector('#nv-gpu-accel')?.checked),
           auto_start: form.elements.auto_start.checked,
           ssh_public_key: String(fd.get('ssh_public_key') || '').trim(),
           notes: String(fd.get('notes') || '').trim(),
@@ -3595,28 +4228,70 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
     card.querySelector('#prep-copy-btn').addEventListener('click', () => copyToClipboard(script, 'Prep script copied'));
   }
 
-  // ---- Clone VM Modal ----
-  function openCloneModal(srcName) {
+  // ---- Clone VM Modal (Full or Snapshot Branch) ----
+  function openCloneModal(srcName, snapshotName = '') {
+    const isSnap = Boolean(snapshotName);
+    const defaultTarget = isSnap
+      ? `${srcName}-${snapshotName.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 20)}`
+      : `${srcName}-clone`;
+
     showFormModal({
-      title: `Clone "${srcName}"`,
+      title: isSnap ? `Branch "${srcName}" @ ${snapshotName}` : `Clone "${srcName}"`,
       formId: 'clone-vm-form',
-      submitText: 'Clone',
+      submitText: isSnap ? 'Create Branch VM' : 'Clone',
       busyText: 'Cloning...',
       errPrefix: 'Clone failed',
       sizeClass: 'modal-sm',
       bodyHTML: `
-        <div class="field"><label>New Instance Name</label><input class="input mono" name="target_name" required value="${esc(srcName)}-clone"></div>
+        ${isSnap ? `<div class="hint-text">Creates a fresh independent VM branched from snapshot <code class="mono" style="color:var(--cyan)">${esc(snapshotName)}</code> with its own machine-id, MAC, and SSH config.</div>` : ''}
+        <div class="field"><label>New Instance Name</label><input class="input mono" name="target_name" required pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" value="${esc(defaultTarget)}"></div>
         ${toggleRow({ name: 'start_now', title: 'Start Cloned Instance', desc: 'Boot immediately after cloning', checked: true })}
       `,
       onSubmit: async (form, fd) => {
-        const res = await api('POST', `/api/v1/vms/${encodeURIComponent(srcName)}/clone`, {
+        const payload = {
           target_name: String(fd.get('target_name') || '').trim(),
           start_now: form.elements.start_now.checked
-        });
+        };
+        if (isSnap) payload.snapshot = snapshotName;
+        const res = await api('POST', `/api/v1/vms/${encodeURIComponent(srcName)}/clone`, payload);
         closeModal();
-        toast(`Cloned to "${res.name}"`, 'success');
+        toast(isSnap ? `Branched "${res.name}" from @${snapshotName}` : `Cloned to "${res.name}"`, 'success');
         await refreshVMs(false);
         navigate('vm', res.name, res.state === 'running' ? 'terminal' : 'config');
+      }
+    });
+  }
+
+  // ---- Import VM Modal (.tar.gz archive) ----
+  function openImportVMModal() {
+    showFormModal({
+      title: 'Import Portable VM Archive',
+      formId: 'import-vm-form',
+      submitText: 'Import VM',
+      busyText: 'Importing...',
+      errPrefix: 'Import VM failed',
+      sizeClass: 'modal-sm',
+      bodyHTML: `
+        <div class="field">
+          <label for="imp-vm-path">Archive Path on Host (.tar.gz)</label>
+          <input class="input mono" id="imp-vm-path" name="archive_path" required placeholder="/home/user/dev.omamox.tar.gz">
+        </div>
+        <div class="field">
+          <label for="imp-vm-name">Instance Name (optional)</label>
+          <input class="input mono" id="imp-vm-name" name="name" pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" placeholder="Keep original name from archive">
+          <span class="hint-text">Imports disk, UEFI vars, and config with a fresh machine-id and MAC address.</span>
+        </div>
+      `,
+      onSubmit: async (_form, fd) => {
+        const res = await api('POST', '/api/v1/vms/import', {
+          archive_path: String(fd.get('archive_path') || '').trim(),
+          name: String(fd.get('name') || '').trim()
+        });
+        closeModal();
+        upsertVM(res);
+        toast(`Imported instance "${res.name}"`, 'success');
+        await refreshVMs(false);
+        navigate('vm', res.name, 'config');
       }
     });
   }
@@ -3836,7 +4511,10 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
     'new-vm': () => openNewVMModal(),
     'quick-tiny': (el) => quickLaunchTiny(el),
     'open-pool': () => openPoolModal(),
+    'import-vm': () => openImportVMModal(),
     'import-image': openImportImageModal,
+    'pull-omarchy-iso': (el) => startOmarchyISOPull(el),
+    'pull-image-url': () => openPullImageModal(),
     'prep-script': openPrepScriptModal,
     'rerun-doctor': refreshDoctor,
     'refresh-tailscale': refreshTailscale
@@ -3975,8 +4653,40 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
 
   // ---- Boot ----
   async function init() {
+    initThemeUI();
     setupDynamicViewport();
     bindAuthUI();
+
+    const hashUnlockToken = extractHashUnlockToken();
+    if (hashUnlockToken) {
+      history.replaceState(null, '', location.pathname + location.search + '#');
+      applyInitialRoute();
+      try {
+        await api('POST', '/api/v1/auth/login', { token: hashUnlockToken }, { skipAuthLock: true });
+        state.auth.required = true;
+        state.auth.authenticated = true;
+        state.auth.locked = false;
+        try {
+          const st = await api('GET', '/api/v1/auth/status', undefined, { skipAuthLock: true });
+          if (st && typeof st.auth_required === 'boolean') state.auth.required = st.auth_required;
+        } catch (_) {}
+        syncLockButton();
+        hideAuthOverlay();
+        startApp();
+        return;
+      } catch (err) {
+        state.auth.required = true;
+        state.auth.authenticated = false;
+        syncLockButton();
+        showAuthOverlay(
+          err && err.status === 401
+            ? 'Unlock link token is invalid or expired. Enter the host API token.'
+            : (err && err.message) || 'Auto-unlock failed.'
+        );
+        return;
+      }
+    }
+
     applyInitialRoute();
 
     try {

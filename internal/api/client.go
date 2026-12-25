@@ -222,8 +222,40 @@ func (c *Client) SetTailscaleConfig(req model.UpdateTailscaleRequest) (model.Tai
 	return doVal[model.TailscaleConfig](c, false, http.MethodPut, "/api/v1/tailscale", req)
 }
 
+func (c *Client) SetTailscaleServe(enable bool) (model.TailscaleConfig, error) {
+	return doVal[model.TailscaleConfig](c, false, http.MethodPost, "/api/v1/tailscale/serve", map[string]bool{"enable": enable})
+}
+
 func (c *Client) ClearTailscaleKey() (model.TailscaleConfig, error) {
 	return doVal[model.TailscaleConfig](c, false, http.MethodDelete, "/api/v1/tailscale", nil)
+}
+
+func (c *Client) AuthQR() (AuthQR, error) {
+	return doVal[AuthQR](c, false, http.MethodGet, "/api/v1/auth/qr", nil)
+}
+
+func (c *Client) ThemeCSS() (string, error) {
+	req, err := http.NewRequest(http.MethodGet, c.baseURL+"/api/v1/theme.css", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("cannot reach omamox daemon (%s): %w\nHint: start it with 'omamox daemon' or 'omamox systemd install'", c.endpoint, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("daemon returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return string(raw), nil
+}
+
+func (c *Client) ShutdownAll() (ShutdownResult, error) {
+	return doVal[ShutdownResult](c, true, http.MethodPost, "/api/v1/system/shutdown", nil)
 }
 
 func (c *Client) PoolStatus() (model.PoolStatus, error) {
@@ -290,6 +322,42 @@ func (c *Client) SealVM(name string, req model.SealVMRequest) (*model.Image, err
 	return doPtr[model.Image](c, true, http.MethodPost, vmPath(name, "/seal"), req)
 }
 
+func (c *Client) ExecVM(name string, req model.ExecRequest) (*model.ExecResult, error) {
+	return doPtr[model.ExecResult](c, true, http.MethodPost, vmPath(name, "/exec"), req)
+}
+
+func (c *Client) ExportVMToWriter(name string, w io.Writer) error {
+	req, err := http.NewRequest(http.MethodGet, c.baseURL+vmPath(name, "/export"), nil)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.longClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("cannot reach omamox daemon (%s): %w\nHint: start it with 'omamox daemon' or 'omamox systemd install'", c.endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		var apiErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
+			return fmt.Errorf("%s", apiErr.Error)
+		}
+		return fmt.Errorf("daemon returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	_, err = io.Copy(w, resp.Body)
+	return err
+}
+
+func (c *Client) ImportVM(req model.ImportVMRequest) (*model.VM, error) {
+	return doPtr[model.VM](c, true, http.MethodPost, "/api/v1/vms/import", req)
+}
+
 func (c *Client) GliffInfo(name string) (*model.GliffInfo, error) {
 	return doPtr[model.GliffInfo](c, false, http.MethodGet, vmPath(name, "/gliff"), nil)
 }
@@ -329,6 +397,18 @@ func (c *Client) ListImages() ([]*model.Image, error) {
 
 func (c *Client) ImportImage(req model.ImportImageRequest) (*model.Image, error) {
 	return doPtr[model.Image](c, true, http.MethodPost, "/api/v1/images/import", req)
+}
+
+func (c *Client) StartImagePull(req model.PullImageRequest) (*model.PullJob, error) {
+	return doPtr[model.PullJob](c, false, http.MethodPost, "/api/v1/images/pull", req)
+}
+
+func (c *Client) ListPullJobs() ([]*model.PullJob, error) {
+	return doVal[[]*model.PullJob](c, false, http.MethodGet, "/api/v1/images/pulls", nil)
+}
+
+func (c *Client) GetPullJob(id string) (*model.PullJob, error) {
+	return doPtr[model.PullJob](c, false, http.MethodGet, "/api/v1/images/pulls/"+url.PathEscape(id), nil)
 }
 
 func (c *Client) DeleteImage(name string) error {

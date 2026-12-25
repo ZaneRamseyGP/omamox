@@ -1,0 +1,589 @@
+package manager
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"omamox/internal/model"
+)
+
+const (
+	defaultOmarchyISOURL  = "https://iso.omarchy.org/omarchy-4.6.3-x86.iso"
+	defaultOmarchyISOName = "omarchy-4.6.3"
+	defaultOmarchyISODesc = "Official Omarchy 4.6.3 installer ISO"
+)
+
+// StartImagePull validates a pull request and asynchronously downloads an image
+// or ISO into ImagesDir, verifying optional SHA256, decompressing .gz/.zst if
+// needed, registering the image in Store, and emitting live image.pull events.
+func (m *Manager) StartImagePull(req model.PullImageRequest) (*model.PullJob, error) {
+	rawURL := strings.TrimSpace(req.URL)
+	name := strings.TrimSpace(req.Name)
+	kind := req.Kind
+	desc := strings.TrimSpace(req.Description)
+
+	if rawURL == "" || strings.EqualFold(rawURL, "omarchy-iso") {
+		rawURL = defaultOmarchyISOURL
+		if name == "" {
+			name = defaultOmarchyISOName
+		}
+		if kind == "" {
+			kind = model.ImageKindISO
+		}
+		if desc == "" {
+			desc = defaultOmarchyISODesc
+		}
+	}
+
+	parsedURL, err := validatePullURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+
+	uncompBase, compression := splitCompressionExt(path.Base(parsedURL.Path))
+	if name == "" {
+		name = derivePullImageName(uncompBase)
+	}
+	if err := validateName(name, "image name"); err != nil {
+		return nil, err
+	}
+
+	uncompExt := strings.ToLower(path.Ext(uncompBase))
+	if kind == "" {
+		if uncompExt == ".iso" {
+			kind = model.ImageKindISO
+		} else {
+			kind = model.ImageKindBase
+		}
+	}
+	if kind != model.ImageKindBase && kind != model.ImageKindISO {
+		return nil, fmt.Errorf("%w: image kind must be \"base\" or \"iso\"", ErrInvalid)
+	}
+
+	wantSHA := strings.ToLower(strings.TrimSpace(req.SHA256))
+	if wantSHA != "" {
+		if len(wantSHA) != 64 {
+			return nil, fmt.Errorf("%w: sha256 must be 64 hex characters", ErrInvalid)
+		}
+		if _, err := hex.DecodeString(wantSHA); err != nil {
+			return nil, fmt.Errorf("%w: invalid sha256 hex digest", ErrInvalid)
+		}
+	}
+
+	m.catMu.Lock()
+	if _, err := m.store.GetImage(name); err == nil {
+		m.catMu.Unlock()
+		return nil, fmt.Errorf("%w: image %q already exists", ErrExists, name)
+	}
+	if _, pending := m.pendingImages[name]; pending {
+		m.catMu.Unlock()
+		return nil, fmt.Errorf("%w: image %q is already being imported or pulled", ErrExists, name)
+	}
+	m.pendingImages[name] = struct{}{}
+	m.catMu.Unlock()
+
+	job := &model.PullJob{
+		ID:        generatePullJobID(),
+		Name:      name,
+		URL:       parsedURL.String(),
+		Status:    "running",
+		StartedAt: time.Now().UTC(),
+	}
+
+	m.pullMu.Lock()
+	m.pullJobs[job.ID] = job
+	snap := clonePullJob(job)
+	m.pullMu.Unlock()
+
+	m.emit("image.pull", "", snap)
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.runImagePull(job.ID, parsedURL.String(), name, kind, desc, req.TinyReady, wantSHA, uncompExt, compression)
+	}()
+
+	return snap, nil
+}
+
+// ListPullJobs returns all tracked image pull jobs sorted newest-first.
+func (m *Manager) ListPullJobs() []*model.PullJob {
+	m.pullMu.Lock()
+	out := make([]*model.PullJob, 0, len(m.pullJobs))
+	for _, j := range m.pullJobs {
+		out = append(out, clonePullJob(j))
+	}
+	m.pullMu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartedAt.Equal(out[j].StartedAt) {
+			return out[i].StartedAt.After(out[j].StartedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out
+}
+
+// GetPullJob returns a single pull job by ID.
+func (m *Manager) GetPullJob(id string) (*model.PullJob, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("%w: pull job id is required", ErrInvalid)
+	}
+	m.pullMu.Lock()
+	j, ok := m.pullJobs[id]
+	var snap *model.PullJob
+	if ok {
+		snap = clonePullJob(j)
+	}
+	m.pullMu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: pull job %q not found", ErrNotFound, id)
+	}
+	return snap, nil
+}
+
+func (m *Manager) runImagePull(
+	jobID, targetURL, name string,
+	kind model.ImageKind,
+	desc string,
+	tinyReady bool,
+	wantSHA, uncompExt, compression string,
+) {
+	released := false
+	releasePending := func() {
+		if released {
+			return
+		}
+		m.catMu.Lock()
+		delete(m.pendingImages, name)
+		released = true
+		m.catMu.Unlock()
+	}
+	defer releasePending()
+
+	failJob := func(err error) {
+		now := time.Now().UTC()
+		m.pullMu.Lock()
+		j := m.pullJobs[jobID]
+		j.Status = "error"
+		j.Error = err.Error()
+		j.FinishedAt = &now
+		snap := clonePullJob(j)
+		m.pullMu.Unlock()
+		m.emit("image.pull", "", snap)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-m.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	if err := os.MkdirAll(m.cfg.ImagesDir(), 0o700); err != nil {
+		failJob(fmt.Errorf("create images dir: %w", err))
+		return
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			_, err := validatePullURL(req.URL.String())
+			return err
+		},
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		failJob(err)
+		return
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		failJob(fmt.Errorf("download image: %w", err))
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		failJob(fmt.Errorf("download image: unexpected HTTP status %s", resp.Status))
+		return
+	}
+
+	tmpFile, err := os.CreateTemp(m.cfg.ImagesDir(), ".pull-*.tmp")
+	if err != nil {
+		failJob(fmt.Errorf("create temp file: %w", err))
+		return
+	}
+	tmpPath := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp && tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = tmpFile.Close()
+		failJob(err)
+		return
+	}
+
+	total := resp.ContentLength
+	if total < 0 {
+		total = 0
+	}
+	m.pullMu.Lock()
+	m.pullJobs[jobID].BytesTotal = total
+	m.pullMu.Unlock()
+
+	var hasher hash.Hash
+	var dst io.Writer = tmpFile
+	if wantSHA != "" {
+		hasher = sha256.New()
+		dst = io.MultiWriter(tmpFile, hasher)
+	}
+
+	buf := make([]byte, 128*1024)
+	var done int64
+	lastEmit := time.Now()
+	lastPct := -1.0
+
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
+				_ = tmpFile.Close()
+				failJob(fmt.Errorf("write temp image: %w", writeErr))
+				return
+			}
+			done += int64(n)
+			pct := 0.0
+			if total > 0 {
+				pct = math.Round((float64(done)*100.0/float64(total))*10) / 10
+				if pct > 100 {
+					pct = 100
+				}
+			}
+			now := time.Now()
+			if now.Sub(lastEmit) >= 250*time.Millisecond || (total > 0 && pct-lastPct >= 1.0) {
+				m.pullMu.Lock()
+				j := m.pullJobs[jobID]
+				j.BytesDone = done
+				j.BytesTotal = total
+				j.Percent = pct
+				snap := clonePullJob(j)
+				m.pullMu.Unlock()
+				m.emit("image.pull", "", snap)
+				lastEmit = now
+				lastPct = pct
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			_ = tmpFile.Close()
+			failJob(fmt.Errorf("read download stream: %w", readErr))
+			return
+		}
+	}
+
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		failJob(err)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		failJob(err)
+		return
+	}
+
+	if wantSHA != "" {
+		actual := hex.EncodeToString(hasher.Sum(nil))
+		if actual != wantSHA {
+			failJob(fmt.Errorf("sha256 mismatch: expected %s, got %s", wantSHA, actual))
+			return
+		}
+	}
+
+	finalTmp := tmpPath
+	switch compression {
+	case ".gz":
+		decompPath, err := decompressGzipFile(m.cfg.ImagesDir(), tmpPath)
+		if err != nil {
+			failJob(fmt.Errorf("decompress gzip image: %w", err))
+			return
+		}
+		_ = os.Remove(tmpPath)
+		tmpPath = decompPath
+		finalTmp = decompPath
+	case ".zst", ".zstd":
+		decompPath, err := decompressZstdFile(ctx, m.cfg.ImagesDir(), tmpPath)
+		if err != nil {
+			failJob(fmt.Errorf("decompress zstd image: %w", err))
+			return
+		}
+		_ = os.Remove(tmpPath)
+		tmpPath = decompPath
+		finalTmp = decompPath
+	}
+
+	st, err := os.Stat(finalTmp)
+	if err != nil {
+		failJob(err)
+		return
+	}
+
+	format := "raw"
+	sizeBytes, virtualSize := st.Size(), st.Size()
+	if kind == model.ImageKindISO {
+		format = "iso"
+	} else if info, err := m.ops.inspectDisk(finalTmp); err == nil && info != nil {
+		if info.Format != "" {
+			format = info.Format
+		}
+		if info.ActualSize > 0 {
+			sizeBytes = info.ActualSize
+		}
+		if info.VirtualSize > 0 {
+			virtualSize = info.VirtualSize
+		}
+	} else if uncompExt == ".qcow2" {
+		format = "qcow2"
+	}
+
+	destExt := uncompExt
+	if kind == model.ImageKindISO {
+		destExt = ".iso"
+	} else if destExt == "" {
+		destExt = "." + format
+	}
+	destPath := filepath.Join(m.cfg.ImagesDir(), name+destExt)
+
+	_ = os.Chmod(finalTmp, 0o600)
+	if err := os.Rename(finalTmp, destPath); err != nil {
+		failJob(fmt.Errorf("finalize pulled image: %w", err))
+		return
+	}
+	keepTmp = true
+
+	img := &model.Image{
+		Name:        name,
+		Kind:        kind,
+		Format:      format,
+		Path:        destPath,
+		SizeBytes:   sizeBytes,
+		VirtualSize: virtualSize,
+		Description: desc,
+		TinyReady:   tinyReady,
+		CreatedAt:   time.Now().UTC(),
+	}
+
+	m.catMu.Lock()
+	err = m.store.PutImage(img)
+	delete(m.pendingImages, name)
+	released = true
+	m.catMu.Unlock()
+	if err != nil {
+		_ = os.Remove(destPath)
+		failJob(err)
+		return
+	}
+
+	finished := time.Now().UTC()
+	m.pullMu.Lock()
+	j := m.pullJobs[jobID]
+	j.Status = "done"
+	j.BytesDone = done
+	if j.BytesTotal <= 0 {
+		j.BytesTotal = done
+	}
+	j.Percent = 100
+	j.Error = ""
+	j.FinishedAt = &finished
+	snap := clonePullJob(j)
+	m.pullMu.Unlock()
+
+	m.emit("image.updated", "", img)
+	m.emit("image.pull", "", snap)
+	if img.Kind == model.ImageKindBase {
+		m.wakePool()
+	}
+}
+
+func validatePullURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("%w: invalid pull URL %q", ErrInvalid, raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return u, nil
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+			return u, nil
+		}
+		return nil, fmt.Errorf("%w: insecure http:// pull URL %q rejected (use https://)", ErrInvalid, raw)
+	default:
+		return nil, fmt.Errorf("%w: unsupported pull URL scheme %q (use https://)", ErrInvalid, u.Scheme)
+	}
+}
+
+func splitCompressionExt(filename string) (base string, compression string) {
+	lower := strings.ToLower(filename)
+	for _, suf := range []string{".gz", ".zst", ".zstd"} {
+		if strings.HasSuffix(lower, suf) {
+			return filename[:len(filename)-len(suf)], suf
+		}
+	}
+	return filename, ""
+}
+
+func derivePullImageName(uncompBase string) string {
+	name := strings.TrimSpace(uncompBase)
+	lower := strings.ToLower(name)
+	for _, ext := range []string{".qcow2", ".iso", ".raw", ".img"} {
+		if strings.HasSuffix(lower, ext) {
+			name = name[:len(name)-len(ext)]
+			break
+		}
+	}
+	return strings.TrimSpace(name)
+}
+
+func decompressGzipFile(dir, srcPath string) (string, error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	gz, err := gzip.NewReader(in)
+	if err != nil {
+		return "", err
+	}
+	defer gz.Close()
+
+	out, err := os.CreateTemp(dir, ".pull-gz-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	outPath := out.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(outPath)
+		}
+	}()
+	if err := os.Chmod(outPath, 0o600); err != nil {
+		_ = out.Close()
+		return "", err
+	}
+	if _, err := io.Copy(out, gz); err != nil {
+		_ = out.Close()
+		return "", err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return outPath, nil
+}
+
+func decompressZstdFile(ctx context.Context, dir, srcPath string) (string, error) {
+	zstdBin, err := exec.LookPath("zstd")
+	if err != nil {
+		return "", errors.New("zstd not installed (install zstd to decompress .zst images)")
+	}
+	out, err := os.CreateTemp(dir, ".pull-zst-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	outPath := out.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(outPath)
+		}
+	}()
+	if err := os.Chmod(outPath, 0o600); err != nil {
+		_ = out.Close()
+		return "", err
+	}
+
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, zstdBin, "-dc", srcPath)
+	cmd.Stdout = out
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		_ = out.Close()
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return "", fmt.Errorf("zstd -dc failed: %v: %s", err, detail)
+		}
+		return "", fmt.Errorf("zstd -dc failed: %w", err)
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return outPath, nil
+}
+
+func generatePullJobID() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("pull-%08x", time.Now().UnixNano()&0xffffffff)
+	}
+	return "pull-" + hex.EncodeToString(b[:])
+}
+
+func clonePullJob(j *model.PullJob) *model.PullJob {
+	if j == nil {
+		return nil
+	}
+	cp := *j
+	if j.FinishedAt != nil {
+		t := *j.FinishedAt
+		cp.FinishedAt = &t
+	}
+	return &cp
+}

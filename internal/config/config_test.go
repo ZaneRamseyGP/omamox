@@ -19,12 +19,21 @@ func TestAcquireDaemonLockAndPaths(t *testing.T) {
 	if got, want := cfg.APITokenPath(), filepath.Join(cfg.DataDir, "keys", "api.token"); got != want {
 		t.Fatalf("APITokenPath() = %q, want %q", got, want)
 	}
+	if got, want := cfg.TailscaleOAuthPath(), filepath.Join(cfg.DataDir, "keys", "tailscale_oauth.json"); got != want {
+		t.Fatalf("TailscaleOAuthPath() = %q, want %q", got, want)
+	}
+	if got, want := cfg.ExportsDir(), filepath.Join(cfg.DataDir, "exports"); got != want {
+		t.Fatalf("ExportsDir() = %q, want %q", got, want)
+	}
 
 	if err := cfg.EnsureDirs(); err != nil {
 		t.Fatalf("EnsureDirs: %v", err)
 	}
 	if st, err := os.Stat(cfg.ImagesDir()); err != nil || st.Mode().Perm() != 0o700 {
 		t.Fatalf("expected ImagesDir mode 0700, got %v err=%v", st, err)
+	}
+	if st, err := os.Stat(cfg.ExportsDir()); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("expected ExportsDir mode 0700, got %v err=%v", st, err)
 	}
 
 	lock1, err := AcquireDaemonLock(cfg.DataDir)
