@@ -181,6 +181,18 @@ func (c *Client) SSHKeyInfo() (model.SSHKeyInfo, error) {
 	return doVal[model.SSHKeyInfo](c, false, http.MethodGet, "/api/v1/ssh-key", nil)
 }
 
+func (c *Client) ListAuthorizedSSHKeys() ([]model.AuthorizedSSHKey, error) {
+	return doVal[[]model.AuthorizedSSHKey](c, false, http.MethodGet, "/api/v1/ssh-keys", nil)
+}
+
+func (c *Client) AddAuthorizedSSHKeys(req model.AddSSHKeyRequest) ([]model.AuthorizedSSHKey, error) {
+	return doVal[[]model.AuthorizedSSHKey](c, false, http.MethodPost, "/api/v1/ssh-keys", req)
+}
+
+func (c *Client) DeleteAuthorizedSSHKey(id string) error {
+	return c.doWithClient(c.httpClient, http.MethodDelete, "/api/v1/ssh-keys/"+url.PathEscape(id), nil, nil)
+}
+
 func (c *Client) TailscaleStatus() (model.TailscaleConfig, error) {
 	return doVal[model.TailscaleConfig](c, false, http.MethodGet, "/api/v1/tailscale", nil)
 }

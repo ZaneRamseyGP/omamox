@@ -3,6 +3,8 @@ package api
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 	"omamox/internal/manager"
 	"omamox/internal/model"
 	"omamox/internal/qemu"
+	"omamox/internal/sshkeys"
 	"omamox/internal/ws"
 )
 
@@ -35,6 +38,7 @@ type mockBackend struct {
 	subs             map[chan model.Event]struct{}
 	vmPaths          map[string]qemu.VMPaths
 	gliffUnavailable bool
+	authKeys         []model.AuthorizedSSHKey
 	tailscale        model.TailscaleConfig
 	pool             model.PoolStatus
 }
@@ -113,12 +117,65 @@ func (m *mockBackend) Doctor() []model.DoctorCheck {
 func (m *mockBackend) Presets() []model.Preset { return config.Presets() }
 
 func (m *mockBackend) SSHKeyInfo() model.SSHKeyInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keys := make([]model.AuthorizedSSHKey, len(m.authKeys))
+	copy(keys, m.authKeys)
 	return model.SSHKeyInfo{
 		PublicKey:      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest omamox@test",
 		Fingerprint:    "SHA256:testfingerprint",
 		PrivateKeyPath: filepath.Join(m.cfg.DataDir, "keys", "id_ed25519"),
 		SSHConfigPath:  filepath.Join(m.cfg.DataDir, "ssh_config"),
+		AuthorizedKeys: keys,
 	}
+}
+
+func (m *mockBackend) ListAuthorizedSSHKeys() []model.AuthorizedSSHKey {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keys := make([]model.AuthorizedSSHKey, len(m.authKeys))
+	copy(keys, m.authKeys)
+	return keys
+}
+
+func (m *mockBackend) AddAuthorizedSSHKeys(req model.AddSSHKeyRequest) ([]model.AuthorizedSSHKey, error) {
+	kt, canon, fp, comment, err := sshkeys.ParsePublicKey(strings.TrimSpace(req.PublicKey))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", manager.ErrInvalid, err)
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = comment
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.authKeys {
+		if k.Fingerprint == fp {
+			return []model.AuthorizedSSHKey{}, nil
+		}
+	}
+	entry := model.AuthorizedSSHKey{
+		ID:          fmt.Sprintf("key-%d", len(m.authKeys)+1),
+		Label:       label,
+		KeyType:     kt,
+		PublicKey:   canon,
+		Fingerprint: fp,
+		AddedAt:     time.Now().UTC(),
+	}
+	m.authKeys = append(m.authKeys, entry)
+	return []model.AuthorizedSSHKey{entry}, nil
+}
+
+func (m *mockBackend) DeleteAuthorizedSSHKey(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, k := range m.authKeys {
+		if k.ID == id || k.Label == id {
+			m.authKeys = append(m.authKeys[:i], m.authKeys[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: authorized ssh key %q not found", manager.ErrNotFound, id)
 }
 
 func (m *mockBackend) TailscaleStatus() model.TailscaleConfig {
@@ -912,6 +969,70 @@ func TestServerWithRealManager(t *testing.T) {
 	drained, err := client.DrainPool()
 	if err != nil || drained.Target != 0 || len(drained.Standbys) != 0 {
 		t.Fatalf("DrainPool: %+v err=%v", drained, err)
+	}
+
+	// Authorized SSH Keys REST endpoints with real manager
+	keys, err := client.ListAuthorizedSSHKeys()
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("initial ListAuthorizedSSHKeys: %+v err=%v", keys, err)
+	}
+	pub1, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line1 := sshkeys.MarshalAuthorizedKey(pub1, "alice@laptop")
+	line2 := sshkeys.MarshalAuthorizedKey(pub2, "bob@desktop")
+
+	// POST /api/v1/ssh-keys returns 201 Created
+	addReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ssh-keys", strings.NewReader(fmt.Sprintf(`{"label":"","public_key":%q}`, line1+"\n# comment\n"+line2)))
+	addReq.Header.Set("Content-Type", "application/json")
+	addResp, err := http.DefaultClient.Do(addReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var added []model.AuthorizedSSHKey
+	_ = json.NewDecoder(addResp.Body).Decode(&added)
+	addResp.Body.Close()
+	if addResp.StatusCode != http.StatusCreated || len(added) != 2 {
+		t.Fatalf("POST /api/v1/ssh-keys: status=%d added=%+v", addResp.StatusCode, added)
+	}
+
+	// GET /api/v1/ssh-key includes authorized_keys
+	infoAfter, err := client.SSHKeyInfo()
+	if err != nil || len(infoAfter.AuthorizedKeys) != 2 {
+		t.Fatalf("SSHKeyInfo after add: %+v err=%v", infoAfter, err)
+	}
+
+	// Invalid key returns 400 Bad Request
+	if _, err := client.AddAuthorizedSSHKeys(model.AddSSHKeyRequest{PublicKey: `command="id" ` + line1}); err == nil {
+		t.Fatal("expected error adding key with options injection")
+	}
+
+	// DELETE /api/v1/ssh-keys/{id} returns 204 No Content
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/ssh-keys/"+added[0].ID, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /api/v1/ssh-keys/{id}: expected 204, got %d", delResp.StatusCode)
+	}
+
+	// Delete second key by label via Client
+	if err := client.DeleteAuthorizedSSHKey("bob@desktop"); err != nil {
+		t.Fatalf("DeleteAuthorizedSSHKey by label: %v", err)
+	}
+	if err := client.DeleteAuthorizedSSHKey("missing-key"); err == nil {
+		t.Fatal("expected error deleting missing key")
+	}
+	keysAfter, err := client.ListAuthorizedSSHKeys()
+	if err != nil || len(keysAfter) != 0 {
+		t.Fatalf("expected 0 keys after delete, got %+v err=%v", keysAfter, err)
 	}
 }
 

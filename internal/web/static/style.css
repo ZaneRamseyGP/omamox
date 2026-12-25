@@ -1982,6 +1982,70 @@ a {
   align-items: center;
 }
 
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.link-btn:hover {
+  text-decoration: underline;
+  color: #9bb8ff;
+}
+
+/* SSH Keys Screen */
+.ssh-key-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ssh-keys-divider {
+  height: 1px;
+  background: var(--border);
+}
+
+.ssh-keys-empty {
+  padding: 18px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px dashed var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+
+.ssh-key-label-text {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.ssh-key-fp-cell {
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.ssh-key-date-cell {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ssh-key-actions-cell {
+  text-align: right;
+}
+
+.ssh-key-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .hidden { display: none !important; }
 
 /* Responsive */
@@ -2388,6 +2452,59 @@ a {
 
   .pool-standby-item {
     flex-wrap: wrap;
+  }
+
+  /* Responsive SSH Keys Table -> Stacked Cards on Mobile */
+  .ssh-keys-table thead {
+    display: none;
+  }
+  .ssh-keys-table,
+  .ssh-keys-table tbody,
+  .ssh-keys-table tr,
+  .ssh-keys-table td {
+    display: block;
+    width: 100%;
+  }
+  .ssh-keys-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ssh-keys-table tr {
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+  }
+  .ssh-keys-table td {
+    padding: 4px 0;
+    border-bottom: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .ssh-keys-table td::before {
+    content: attr(data-label);
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .ssh-keys-table td.ssh-key-fp-cell {
+    font-size: 11.5px;
+    text-align: right;
+  }
+  .ssh-keys-table td.ssh-key-actions-cell {
+    padding-top: 8px;
+    margin-top: 4px;
+    border-top: 1px solid var(--border);
+    justify-content: flex-end;
+  }
+  .ssh-keys-table td.ssh-key-actions-cell::before {
+    display: none;
   }
 
   .doctor-hint {

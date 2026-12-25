@@ -120,6 +120,7 @@ func (c Config) VMRunDir(n string) string  { return filepath.Join(c.RuntimeDir, 
 func (c Config) KeysDir() string           { return filepath.Join(c.DataDir, "keys") }
 func (c Config) PrivateKeyPath() string      { return filepath.Join(c.KeysDir(), "id_ed25519") }
 func (c Config) PublicKeyPath() string       { return filepath.Join(c.KeysDir(), "id_ed25519.pub") }
+func (c Config) AuthorizedKeysPath() string  { return filepath.Join(c.KeysDir(), "authorized_keys.json") }
 func (c Config) SSHConfigPath() string       { return filepath.Join(c.DataDir, "ssh_config") }
 func (c Config) TailscaleKeyPath() string    { return filepath.Join(c.KeysDir(), "tailscale.key") }
 func (c Config) TailscaleConfigPath() string { return filepath.Join(c.DataDir, "tailscale.json") }

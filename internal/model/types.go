@@ -250,12 +250,31 @@ type UpdateVMRequest struct {
 	Shares            []ShareMount  `json:"shares,omitempty"`
 }
 
-// SSHKeyInfo describes Omamox's managed Ed25519 SSH identity and SSH config path.
+// AuthorizedSSHKey represents a user-managed SSH public key injected into all newly created VMs.
+type AuthorizedSSHKey struct {
+	ID          string    `json:"id"`
+	Label       string    `json:"label"`
+	KeyType     string    `json:"key_type"`
+	PublicKey   string    `json:"public_key"`
+	Fingerprint string    `json:"fingerprint"`
+	AddedAt     time.Time `json:"added_at"`
+}
+
+// AddSSHKeyRequest adds one or more newline-separated SSH public keys to Omamox's authorized list.
+type AddSSHKeyRequest struct {
+	Label     string `json:"label"`
+	PublicKey string `json:"public_key"`
+}
+
+// SSHKeyInfo describes Omamox's managed Ed25519 SSH identity, SSH config path,
+// user-managed authorized public keys, and optional detected host SSH public key.
 type SSHKeyInfo struct {
-	PublicKey      string `json:"public_key"`
-	Fingerprint    string `json:"fingerprint"`
-	PrivateKeyPath string `json:"private_key_path"`
-	SSHConfigPath  string `json:"ssh_config_path"`
+	PublicKey      string             `json:"public_key"`
+	Fingerprint    string             `json:"fingerprint"`
+	PrivateKeyPath string             `json:"private_key_path"`
+	SSHConfigPath  string             `json:"ssh_config_path"`
+	AuthorizedKeys []AuthorizedSSHKey `json:"authorized_keys"`
+	HostSSHKey     string             `json:"host_ssh_key,omitempty"`
 }
 
 // TailscaleConfig describes Omamox's automatic Tailnet enrollment settings and host Tailscale status.

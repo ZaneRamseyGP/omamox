@@ -2,6 +2,8 @@ package manager
 
 import (
 	"bufio"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"omamox/internal/config"
 	"omamox/internal/model"
 	"omamox/internal/qemu"
+	"omamox/internal/sshkeys"
 )
 
 type mockGuestExecCall struct {
@@ -1210,6 +1213,182 @@ func TestManagerListSnapshotsMergesUEFIOVMFVarsRAMState(t *testing.T) {
 	}
 	if snaps[1].Name != "warm-uefi" || !snaps[1].HasRAM || snaps[1].VMSize != "768.0 MiB" {
 		t.Fatalf("expected warm-uefi to report merged RAM state from OVMF_VARS.qcow2, got %+v", snaps[1])
+	}
+}
+
+func TestManagerAuthorizedSSHKeysPersistenceDedupAndInjection(t *testing.T) {
+	t.Setenv("OMAMOX_TAILSCALE_AUTHKEY", "")
+	m, env := newTestManager(t)
+
+	// Generate deterministic test Ed25519 keys
+	genKey := func(comment string) (string, string) {
+		t.Helper()
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sshkeys.MarshalAuthorizedKey(pub, comment), sshkeys.FingerprintFromPublicKey(pub)
+	}
+	hostKeyLine, _ := genKey("host@omarchy")
+	key1Line, key1FP := genKey("alice@macbook")
+	key2Line, key2FP := genKey("bob@workstation")
+	key3Line, _ := genKey("")
+	perVMKeyLine, _ := genKey("oneoff@ci")
+
+	m.ops.hostSSHKey = func() string { return hostKeyLine + "\n" }
+
+	// 1. Initial SSHKeyInfo includes empty authorized_keys slice and HostSSHKey
+	info := m.SSHKeyInfo()
+	if info.AuthorizedKeys == nil || len(info.AuthorizedKeys) != 0 {
+		t.Fatalf("expected non-nil empty AuthorizedKeys, got %#v", info.AuthorizedKeys)
+	}
+	if info.HostSSHKey != hostKeyLine {
+		t.Fatalf("expected HostSSHKey=%q, got %q", hostKeyLine, info.HostSSHKey)
+	}
+
+	// 2. Reject invalid inputs cleanly
+	for _, bad := range []model.AddSSHKeyRequest{
+		{PublicKey: ""},
+		{PublicKey: "# only a comment\n   \n"},
+		{PublicKey: `command="id" ` + key1Line},
+		{PublicKey: "ssh-ed25519 not-valid-base64!!!"},
+		{Label: "bad\nlabel", PublicKey: key1Line},
+	} {
+		if _, err := m.AddAuthorizedSSHKeys(bad); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("AddAuthorizedSSHKeys(%+v) expected ErrInvalid, got %v", bad, err)
+		}
+	}
+
+	// 3. Add single key with explicit label -> persisted 0600
+	added1, err := m.AddAuthorizedSSHKeys(model.AddSSHKeyRequest{
+		Label:     "MacBook Pro",
+		PublicKey: key1Line,
+	})
+	if err != nil || len(added1) != 1 || added1[0].Label != "MacBook Pro" || added1[0].Fingerprint != key1FP || added1[0].KeyType != "ssh-ed25519" {
+		t.Fatalf("unexpected added1: %+v err=%v", added1, err)
+	}
+	if fi, err := os.Stat(m.Config().AuthorizedKeysPath()); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected authorized_keys.json mode 0600, got %v %v", fi, err)
+	}
+
+	// 4. Add multi-line batch with comments, blanks, duplicate of key1, key2 (comment fallback), key3 (no comment fallback)
+	batch := "# Header comment\n\n" + key1Line + "\n" + key2Line + "\n" + key2Line + "\n" + key3Line + "\n"
+	addedBatch, err := m.AddAuthorizedSSHKeys(model.AddSSHKeyRequest{PublicKey: batch})
+	if err != nil {
+		t.Fatalf("AddAuthorizedSSHKeys batch: %v", err)
+	}
+	if len(addedBatch) != 2 {
+		t.Fatalf("expected 2 new keys after dedup, got %+v", addedBatch)
+	}
+	if addedBatch[0].Label != "bob@workstation" || addedBatch[0].Fingerprint != key2FP {
+		t.Fatalf("expected comment fallback label bob@workstation, got %+v", addedBatch[0])
+	}
+	if addedBatch[1].Label == "" || !strings.HasPrefix(addedBatch[1].Label, "ed25519-") {
+		t.Fatalf("expected generated fallback label for commentless key, got %+v", addedBatch[1])
+	}
+
+	// Re-adding existing key returns empty slice without error
+	addedDup, err := m.AddAuthorizedSSHKeys(model.AddSSHKeyRequest{PublicKey: key1Line})
+	if err != nil || len(addedDup) != 0 {
+		t.Fatalf("expected 0 added on duplicate, got %+v err=%v", addedDup, err)
+	}
+
+	// 5. Verify persistence reloads cleanly in a new Manager instance
+	reloaded, err := newWithOps(m.Config(), m.ops)
+	if err != nil {
+		t.Fatalf("reload manager: %v", err)
+	}
+	defer reloaded.Close()
+	if got := reloaded.ListAuthorizedSSHKeys(); len(got) != 3 {
+		t.Fatalf("expected 3 reloaded keys, got %+v", got)
+	}
+
+	// 6. CreateVM injects managed key + all saved authorized keys + host key + per-VM extra key into seed.iso
+	vm, err := m.CreateVM(model.CreateVMRequest{
+		Name:         "keys-vm",
+		SSHPublicKey: perVMKeyLine,
+	})
+	if err != nil {
+		t.Fatalf("CreateVM keys-vm: %v", err)
+	}
+	seedRaw, err := os.ReadFile(m.VMPaths(vm.Name).SeedISO)
+	if err != nil {
+		t.Fatalf("read seed.iso: %v", err)
+	}
+	seedText := string(seedRaw)
+	for _, want := range []string{info.PublicKey, key1Line, key2Line, key3Line, hostKeyLine, perVMKeyLine} {
+		if !strings.Contains(seedText, want) {
+			t.Fatalf("keys-vm seed.iso missing key %q", want)
+		}
+	}
+
+	// 7. Warm standby pool claim injects saved authorized keys added even AFTER standby warmed
+	baseSrc := filepath.Join(t.TempDir(), "base.qcow2")
+	if err := os.WriteFile(baseSrc, []byte("mock-base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ImportImage(model.ImportImageRequest{Name: "base", SourcePath: baseSrc, TinyReady: true, Copy: true}); err != nil {
+		t.Fatalf("ImportImage: %v", err)
+	}
+	m.poolSyncInterval = 50 * time.Millisecond
+	m.StartPoolManager()
+	t1 := 1
+	imgBase := "base"
+	modeTiny := model.ModeTiny
+	presetSmall := "small"
+	if _, err := m.SetPoolConfig(model.UpdatePoolRequest{Target: &t1, Image: &imgBase, Mode: &modeTiny, Preset: &presetSmall}); err != nil {
+		t.Fatalf("SetPoolConfig: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := m.PoolStatus(); st.Ready == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if m.PoolStatus().Ready != 1 {
+		t.Fatalf("standby did not become ready: %+v", m.PoolStatus())
+	}
+
+	lateKeyLine, _ := genKey("late@ipad")
+	if _, err := m.AddAuthorizedSSHKeys(model.AddSSHKeyRequest{Label: "iPad", PublicKey: lateKeyLine}); err != nil {
+		t.Fatalf("AddAuthorizedSSHKeys late: %v", err)
+	}
+
+	claimed, err := m.CreateVM(model.CreateVMRequest{
+		Name:     "warm-keys-vm",
+		Image:    "base",
+		Mode:     model.ModeTiny,
+		Preset:   "small",
+		StartNow: true,
+	})
+	if err != nil || !claimed.ClaimedFromPool {
+		t.Fatalf("expected warm standby claim, got vm=%+v err=%v", claimed, err)
+	}
+	claimedSeed, _ := os.ReadFile(m.VMPaths(claimed.Name).SeedISO)
+	if !strings.Contains(string(claimedSeed), lateKeyLine) || !strings.Contains(string(claimedSeed), key1Line) {
+		t.Fatalf("claimed VM regenerated seed.iso missing saved authorized keys")
+	}
+	env.mu.Lock()
+	calls := append([]mockGuestExecCall(nil), env.guestExecCalls...)
+	env.mu.Unlock()
+	if len(calls) == 0 || !strings.Contains(calls[0].Stdin, lateKeyLine) || !strings.Contains(calls[0].Stdin, key1Line) {
+		t.Fatalf("warm claim guest-exec script missing saved authorized keys")
+	}
+	_, _ = m.DrainPool()
+
+	// 8. Delete by label and by ID, plus ErrNotFound on missing key
+	if err := m.DeleteAuthorizedSSHKey("MacBook Pro"); err != nil {
+		t.Fatalf("DeleteAuthorizedSSHKey by label: %v", err)
+	}
+	if err := m.DeleteAuthorizedSSHKey(addedBatch[0].ID); err != nil {
+		t.Fatalf("DeleteAuthorizedSSHKey by ID: %v", err)
+	}
+	if err := m.DeleteAuthorizedSSHKey("does-not-exist"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting missing key, got %v", err)
+	}
+	if remaining := m.ListAuthorizedSSHKeys(); len(remaining) != 2 {
+		t.Fatalf("expected 2 remaining keys, got %+v", remaining)
 	}
 }
 

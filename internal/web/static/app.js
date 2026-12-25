@@ -433,6 +433,15 @@
     if (state.view === 'tailnet') renderWorkspace();
   }
 
+  async function refreshSSHKeys() {
+    try {
+      const info = await api('GET', '/api/v1/ssh-key');
+      if (info) state.sshKey = info;
+    } catch (_) {}
+    renderSidebar();
+    if (state.view === 'ssh-key') renderWorkspace();
+  }
+
   async function refreshPool() {
     try {
       const p = await api('GET', '/api/v1/pool');
@@ -554,6 +563,17 @@
         return;
       }
 
+      if (msg.type === 'sshkeys.updated' && msg.payload) {
+        state.sshKey = msg.payload;
+        renderSidebar();
+        if (state.view === 'ssh-key') {
+          const form = document.getElementById('ssh-key-add-form');
+          const busy = form && (form.contains(document.activeElement) || form.dataset.dirty === 'true');
+          if (!busy) renderWorkspace();
+        }
+        return;
+      }
+
       if (msg.type === 'pool.updated' && msg.payload) {
         state.pool = msg.payload;
         patchPoolPill();
@@ -668,6 +688,8 @@
       refreshDoctor();
     } else if (state.view === 'images') {
       refreshImages();
+    } else if (state.view === 'ssh-key') {
+      refreshSSHKeys();
     } else if (state.view === 'tailnet') {
       refreshTailscale();
     }
@@ -698,6 +720,9 @@
       state.view = 'vm';
       state.selectedVM = name;
       state.vmTab = ['terminal', 'desktop', 'snapshots', 'config', 'logs'].includes(tab) ? tab : 'terminal';
+    } else if (parts[0] === 'ssh-keys') {
+      state.view = 'ssh-key';
+      state.selectedVM = null;
     } else if (['instances', 'images', 'ssh-key', 'tailnet', 'doctor'].includes(parts[0])) {
       state.view = parts[0];
       state.selectedVM = null;
@@ -807,6 +832,13 @@
 
     const imgCountEl = document.getElementById('nav-count-images');
     if (imgCountEl) imgCountEl.textContent = String(state.images.length);
+
+    const authKeys = (state.sshKey && Array.isArray(state.sshKey.authorized_keys)) ? state.sshKey.authorized_keys : [];
+    const keyCountEl = document.getElementById('nav-count-keys');
+    if (keyCountEl) {
+      keyCountEl.textContent = String(authKeys.length);
+      keyCountEl.classList.toggle('hidden', authKeys.length === 0);
+    }
 
     const docDot = document.getElementById('nav-doctor-dot');
     if (docDot && state.doctor.length > 0) {
@@ -994,7 +1026,7 @@
     const titles = {
       instances: 'Instances',
       images: 'Images & ISOs',
-      'ssh-key': 'Managed SSH Key',
+      'ssh-key': 'SSH Keys',
       tailnet: 'Tailnet Auto-Enrollment',
       doctor: 'Host Doctor'
     };
@@ -2413,43 +2445,207 @@
     });
   }
 
-  // ---- View 4: SSH Key ----
+  // ---- View 4: SSH Keys ----
+  function sshKeyIdentity(line) {
+    const parts = String(line || '').trim().split(/\s+/);
+    return parts.length >= 2 ? `${parts[0]} ${parts[1]}` : String(line || '').trim();
+  }
+
   function renderSSHKeyView(ws) {
     const k = state.sshKey || {};
+    const authKeys = Array.isArray(k.authorized_keys) ? k.authorized_keys : [];
+    const hostKey = (k.host_ssh_key || '').trim();
+    const hostKeyId = hostKey ? sshKeyIdentity(hostKey) : '';
+    const hostKeyAlreadyAdded = hostKeyId && authKeys.some((ak) => sshKeyIdentity(ak.public_key) === hostKeyId);
+    const canImportHostKey = Boolean(hostKey && !hostKeyAlreadyAdded);
+
     ws.innerHTML = `
-      <div class="panel" style="max-width:860px">
-        <div class="panel-head">
-          <div>
-            <h3 class="panel-title">Omamox Managed Ed25519 SSH Key</h3>
-            <p class="panel-sub">Auto-generated in pure Go and automatically injected into every VM's seed ISO for zero-config Web Terminal, CLI SSH, and 1-click Gliff.</p>
+      <div class="form-stack" style="max-width:920px;gap:16px">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">Authorized Public Keys for New VMs</h3>
+              <p class="panel-sub">All saved SSH public keys are automatically injected into every newly created VM (including warm standby pool claims).</p>
+            </div>
+            <span class="badge ${authKeys.length > 0 ? 'badge-green' : 'badge-muted'}">${authKeys.length} ${authKeys.length === 1 ? 'Key' : 'Keys'}</span>
           </div>
-          <span class="badge badge-green">Auto-Injected</span>
+
+          <form id="ssh-key-add-form" class="form-stack">
+            <div class="field">
+              <label for="ssh-key-label">Label (optional)</label>
+              <input class="input" id="ssh-key-label" name="label" maxlength="128" autocomplete="off"
+                placeholder="e.g. MacBook Pro — auto-fills from key comment if blank">
+            </div>
+            <div class="field">
+              <label for="ssh-key-input">SSH Public Key(s)</label>
+              <textarea class="textarea mono" id="ssh-key-input" name="public_key" rows="3" required
+                placeholder="Paste one or more ssh-ed25519 / ssh-rsa / ecdsa public keys (one per line)..."></textarea>
+            </div>
+            <div class="ssh-key-form-actions">
+              <button type="submit" class="btn btn-primary btn-sm" id="ssh-key-add-btn">Add Key(s)</button>
+              ${canImportHostKey ? `
+                <button type="button" class="btn btn-sm" id="ssh-key-import-host-btn" title="Import this host's detected ~/.ssh public key">
+                  + Import Host Key
+                </button>
+              ` : ''}
+            </div>
+          </form>
+
+          <div class="ssh-keys-divider"></div>
+
+          ${authKeys.length === 0
+            ? `
+              <div class="ssh-keys-empty">
+                No extra authorized SSH public keys saved yet. Paste a key above${canImportHostKey ? ' or click <strong>+ Import Host Key</strong>' : ''} so you can SSH from your laptop or other machines into every new VM.
+              </div>
+            `
+            : `
+              <div class="table-scroll">
+                <table class="data-table ssh-keys-table">
+                  <thead>
+                    <tr>
+                      <th>Label</th>
+                      <th>Type</th>
+                      <th>Fingerprint</th>
+                      <th>Added</th>
+                      <th style="text-align:right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${authKeys
+                      .map(
+                        (item) => `
+                          <tr>
+                            <td class="ssh-key-label-cell" data-label="Label">
+                              <span class="ssh-key-label-text">${esc(item.label || item.id)}</span>
+                            </td>
+                            <td data-label="Type">
+                              <span class="badge badge-cyan">${esc(item.key_type)}</span>
+                            </td>
+                            <td class="mono ssh-key-fp-cell" data-label="Fingerprint" title="${esc(item.fingerprint)}">
+                              ${esc(item.fingerprint)}
+                            </td>
+                            <td class="mono ssh-key-date-cell" data-label="Added">
+                              ${formatTimestamp(item.added_at)}
+                            </td>
+                            <td class="ssh-key-actions-cell" data-label="Actions">
+                              <div class="ssh-key-row-actions">
+                                <button type="button" class="btn btn-ghost btn-xs" data-copy-auth-key="${esc(item.id)}">Copy</button>
+                                <button type="button" class="btn btn-danger btn-xs" data-del-auth-key="${esc(item.id)}" data-del-auth-label="${esc(item.label || item.id)}">Remove</button>
+                              </div>
+                            </td>
+                          </tr>
+                        `
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>
+            `
+          }
         </div>
 
-        <div class="field">
-          <label>Public Key (authorized_keys format)</label>
-          <pre class="code-block" id="ssh-pubkey-pre">${esc(k.public_key || 'Not loaded')}</pre>
-          <div style="display:flex;gap:8px;margin-top:6px">
-            <button class="btn btn-primary btn-sm" id="btn-copy-pubkey">Copy Public Key</button>
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">Omamox Managed Key (Built-in)</h3>
+              <p class="panel-sub">Auto-generated Ed25519 identity always injected automatically into every VM for Web Terminal, <code class="mono">omamox ssh</code>, and 1-click Gliff.</p>
+            </div>
+            <span class="badge badge-green">Always Injected</span>
           </div>
-        </div>
 
-        <div class="kv-list" style="padding-top:8px;border-top:1px solid var(--border)">
-          <span class="kv-k">Fingerprint</span><span class="kv-v mono">${esc(k.fingerprint || '—')}</span>
-          <span class="kv-k">Private Key Path</span><span class="kv-v mono">${esc(k.private_key_path || '—')}</span>
-          <span class="kv-k">SSH Config Path</span><span class="kv-v mono">${esc(k.ssh_config_path || '—')}</span>
-        </div>
+          <div class="field">
+            <label>Public Key (authorized_keys format)</label>
+            <pre class="code-block" id="ssh-pubkey-pre">${esc(k.public_key || 'Not loaded')}</pre>
+            <div style="display:flex;gap:8px;margin-top:6px">
+              <button class="btn btn-sm" id="btn-copy-pubkey">Copy Public Key</button>
+            </div>
+          </div>
 
-        <div class="field" style="padding-top:8px;border-top:1px solid var(--border)">
-          <label>Using from your host shell</label>
-          <pre class="code-block">ssh omamox-&lt;instance&gt;
+          <div class="kv-list" style="padding-top:8px;border-top:1px solid var(--border)">
+            <span class="kv-k">Fingerprint</span><span class="kv-v mono">${esc(k.fingerprint || '—')}</span>
+            <span class="kv-k">Private Key Path</span><span class="kv-v mono">${esc(k.private_key_path || '—')}</span>
+            <span class="kv-k">SSH Config Path</span><span class="kv-v mono">${esc(k.ssh_config_path || '—')}</span>
+          </div>
+
+          <div class="field" style="padding-top:8px;border-top:1px solid var(--border)">
+            <label>Using from your host shell</label>
+            <pre class="code-block">ssh omamox-&lt;instance&gt;
 gliff omamox-&lt;instance&gt;
-gliff --headless omamox-&lt;instance&gt;</pre>
+omamox keys add --label laptop @~/.ssh/id_ed25519.pub</pre>
+          </div>
         </div>
       </div>
     `;
+
+    const addForm = ws.querySelector('#ssh-key-add-form');
+    if (addForm) {
+      addForm.addEventListener('input', () => { addForm.dataset.dirty = 'true'; });
+      addForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const fd = new FormData(addForm);
+        const label = String(fd.get('label') || '').trim();
+        const publicKey = String(fd.get('public_key') || '').trim();
+        if (!publicKey) return;
+        const addBtn = ws.querySelector('#ssh-key-add-btn');
+        withBusyButton(addBtn, 'Adding...', async () => {
+          const added = await api('POST', '/api/v1/ssh-keys', { label, public_key: publicKey });
+          addForm.dataset.dirty = 'false';
+          if (Array.isArray(added) && added.length > 0) {
+            toast(`Added ${added.length} authorized SSH key${added.length === 1 ? '' : 's'}`, 'success');
+          } else {
+            toast('Key is already authorized (duplicate skipped)', 'info');
+          }
+          await refreshSSHKeys();
+        }, 'Add key failed');
+      });
+    }
+
+    const importHostBtn = ws.querySelector('#ssh-key-import-host-btn');
+    if (importHostBtn && hostKey) {
+      importHostBtn.addEventListener('click', () => {
+        withBusyButton(importHostBtn, 'Importing...', async () => {
+          const defaultLabel = state.host?.hostname ? `${state.host.hostname} (Host)` : '';
+          const added = await api('POST', '/api/v1/ssh-keys', { label: defaultLabel, public_key: hostKey });
+          if (Array.isArray(added) && added.length > 0) {
+            toast('Imported host SSH key', 'success');
+          } else {
+            toast('Host SSH key is already authorized', 'info');
+          }
+          await refreshSSHKeys();
+        }, 'Import host key failed');
+      });
+    }
+
+    ws.querySelectorAll('[data-copy-auth-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const match = authKeys.find((ak) => ak.id === btn.dataset.copyAuthKey);
+        if (match && match.public_key) {
+          copyToClipboard(match.public_key, `Copied "${match.label || match.id}" public key`);
+        }
+      });
+    });
+
+    ws.querySelectorAll('[data-del-auth-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const keyId = btn.dataset.delAuthKey;
+        const keyLabel = btn.dataset.delAuthLabel || keyId;
+        openConfirmModal({
+          title: `Remove SSH key "${keyLabel}"?`,
+          message: 'New VMs will no longer receive this key automatically. Existing VMs are not modified.',
+          confirmText: 'Remove Key',
+          danger: true,
+          onConfirm: async () => {
+            await api('DELETE', `/api/v1/ssh-keys/${encodeURIComponent(keyId)}`);
+            toast(`Removed SSH key "${keyLabel}"`, 'success');
+            await refreshSSHKeys();
+          }
+        });
+      });
+    });
+
     ws.querySelector('#btn-copy-pubkey')?.addEventListener('click', () => {
-      copyToClipboard(k.public_key || '', 'SSH public key copied');
+      copyToClipboard(k.public_key || '', 'Managed SSH public key copied');
     });
   }
 
@@ -2689,6 +2885,8 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
     const defaultImg = prefill.image || (baseImages[0] ? baseImages[0].name : '');
     const defaultIso = prefill.iso || '';
     const keyFp = state.sshKey?.fingerprint ? state.sshKey.fingerprint.slice(0, 22) + '…' : 'Ed25519';
+    const authKeyCount = (state.sshKey && Array.isArray(state.sshKey.authorized_keys)) ? state.sshKey.authorized_keys.length : 0;
+    const sshBadgeText = authKeyCount > 0 ? `Managed Key + ${authKeyCount} Authorized` : 'Managed Key';
     const tsCfg = state.tailscale || { configured: false, tailscale_ssh: true };
     const tsAutoChecked = !!tsCfg.configured;
     const tsDefaultSSH = tsCfg.tailscale_ssh !== false;
@@ -2760,7 +2958,10 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
         <div class="account-box">
           <div class="account-box-head">
             <span>Instant Account Setup</span>
-            <span class="badge badge-green" title="Omamox automatically injects its managed Ed25519 SSH key">Managed SSH Key · ${esc(keyFp)}</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="badge badge-green" title="Omamox automatically injects its managed Ed25519 key (${esc(keyFp)}) plus ${authKeyCount} saved authorized key${authKeyCount === 1 ? '' : 's'}">${esc(sshBadgeText)}</span>
+              <button type="button" class="link-btn" id="nv-manage-keys-btn" title="Manage persistent SSH public keys injected into all new VMs">${authKeyCount > 0 ? 'Manage keys' : '+ Add SSH keys'}</button>
+            </div>
           </div>
           <div class="form-grid-2">
             <div class="field">
@@ -2831,8 +3032,8 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
               <div class="field"><label>Disk (GB)</label><input class="input mono" type="number" id="nv-disk" name="disk_gb" min="4" placeholder="From preset"></div>
             </div>
             <div class="field">
-              <label>Extra SSH Public Key (optional — managed key is always injected)</label>
-              <textarea class="textarea mono" name="ssh_public_key" placeholder="ssh-ed25519 AAAA..."></textarea>
+              <label for="nv-extra-ssh">Extra SSH Public Key(s) (optional — one-off for this VM only)</label>
+              <textarea class="textarea mono" id="nv-extra-ssh" name="ssh_public_key" rows="2" placeholder="Paste one or more ssh-ed25519 / ssh-rsa public keys for this VM only..."></textarea>
             </div>
             <div class="field">
               <div style="display:flex;justify-content:space-between;align-items:center">
@@ -2922,6 +3123,11 @@ gliff omarchy@dev1${hostTailnet ? `.${esc(hostTailnet)}` : '.&lt;tailnet&gt;'}</
     });
 
     card.querySelector('#nv-name').focus();
+
+    card.querySelector('#nv-manage-keys-btn')?.addEventListener('click', () => {
+      closeModal();
+      navigate('ssh-key');
+    });
 
     card.querySelectorAll('#nv-mode-picker [data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {

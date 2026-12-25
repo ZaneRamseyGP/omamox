@@ -27,6 +27,16 @@ const (
 	pemEndFooter   = "-----END OPENSSH PRIVATE KEY-----"
 )
 
+var supportedPublicKeyTypes = map[string]bool{
+	"ssh-ed25519":                        true,
+	"ssh-rsa":                            true,
+	"ecdsa-sha2-nistp256":                true,
+	"ecdsa-sha2-nistp384":                true,
+	"ecdsa-sha2-nistp521":                true,
+	"sk-ssh-ed25519@openssh.com":         true,
+	"sk-ecdsa-sha2-nistp256@openssh.com": true,
+}
+
 // KeyPair represents Omamox's managed Ed25519 SSH keypair on disk.
 type KeyPair struct {
 	PublicKey      string
@@ -147,6 +157,116 @@ func MarshalAuthorizedKey(pub ed25519.PublicKey, comment string) string {
 func FingerprintFromPublicKey(pub ed25519.PublicKey) string {
 	sum := sha256.Sum256(MarshalPublicKeyBlob(pub))
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
+}
+
+// ParsePublicKey strictly validates a single-line OpenSSH public key (rejecting
+// newlines, control characters, authorized_keys options injection, unsupported
+// algorithms, malformed base64, and mismatched wire blobs) and returns the key
+// type, canonical single-line key, SHA256 fingerprint, and optional comment.
+func ParsePublicKey(line string) (keyType, canonical, fingerprint, comment string, err error) {
+	if strings.ContainsAny(line, "\r\n\x00") {
+		return "", "", "", "", errors.New("ssh public key must be a single line without newlines or NUL bytes")
+	}
+	for _, r := range line {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return "", "", "", "", errors.New("ssh public key contains invalid control characters")
+		}
+	}
+
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", "", "", "", errors.New("empty ssh public key")
+	}
+
+	fields := strings.Fields(trimmed)
+	if len(fields) < 2 {
+		return "", "", "", "", errors.New("malformed ssh public key (expected '<type> <base64> [comment]')")
+	}
+
+	keyType = fields[0]
+	if !supportedPublicKeyTypes[keyType] {
+		return "", "", "", "", fmt.Errorf("unsupported or invalid ssh key type %q (options prefixes are not allowed)", keyType)
+	}
+
+	blob, err := base64.StdEncoding.DecodeString(fields[1])
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("invalid base64 in ssh public key: %w", err)
+	}
+	if len(blob) < 8 || len(blob) > 16384 {
+		return "", "", "", "", errors.New("invalid ssh public key blob size")
+	}
+
+	r := bytes.NewReader(blob)
+	embeddedType, err := readSSHString(r)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("malformed ssh public key blob: %w", err)
+	}
+	if string(embeddedType) != keyType {
+		return "", "", "", "", fmt.Errorf("ssh key type mismatch: header %q != blob %q", keyType, string(embeddedType))
+	}
+
+	switch keyType {
+	case "ssh-ed25519":
+		pub, err := readSSHString(r)
+		if err != nil || len(pub) != ed25519.PublicKeySize || r.Len() != 0 {
+			return "", "", "", "", errors.New("invalid ssh-ed25519 public key blob")
+		}
+	case "ssh-rsa":
+		e, err := readSSHString(r)
+		if err != nil || len(e) == 0 {
+			return "", "", "", "", errors.New("invalid ssh-rsa public key exponent")
+		}
+		n, err := readSSHString(r)
+		if err != nil || len(n) == 0 || r.Len() != 0 {
+			return "", "", "", "", errors.New("invalid ssh-rsa public key modulus")
+		}
+	case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+		wantCurve := strings.TrimPrefix(keyType, "ecdsa-sha2-")
+		curve, err := readSSHString(r)
+		if err != nil || string(curve) != wantCurve {
+			return "", "", "", "", fmt.Errorf("invalid %s curve identifier", keyType)
+		}
+		q, err := readSSHString(r)
+		if err != nil || len(q) == 0 || r.Len() != 0 {
+			return "", "", "", "", fmt.Errorf("invalid %s public key point", keyType)
+		}
+	case "sk-ssh-ed25519@openssh.com":
+		pub, err := readSSHString(r)
+		if err != nil || len(pub) != ed25519.PublicKeySize {
+			return "", "", "", "", errors.New("invalid sk-ssh-ed25519 public key blob")
+		}
+		app, err := readSSHString(r)
+		if err != nil || len(app) == 0 || r.Len() != 0 {
+			return "", "", "", "", errors.New("invalid sk-ssh-ed25519 application string")
+		}
+	case "sk-ecdsa-sha2-nistp256@openssh.com":
+		curve, err := readSSHString(r)
+		if err != nil || string(curve) != "nistp256" {
+			return "", "", "", "", errors.New("invalid sk-ecdsa-sha2-nistp256 curve identifier")
+		}
+		q, err := readSSHString(r)
+		if err != nil || len(q) == 0 {
+			return "", "", "", "", errors.New("invalid sk-ecdsa-sha2-nistp256 public key point")
+		}
+		app, err := readSSHString(r)
+		if err != nil || len(app) == 0 || r.Len() != 0 {
+			return "", "", "", "", errors.New("invalid sk-ecdsa-sha2-nistp256 application string")
+		}
+	}
+
+	sum := sha256.Sum256(blob)
+	fingerprint = "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
+
+	if len(fields) > 2 {
+		comment = strings.Join(fields[2:], " ")
+	}
+	b64 := base64.StdEncoding.EncodeToString(blob)
+	if comment != "" {
+		canonical = keyType + " " + b64 + " " + comment
+	} else {
+		canonical = keyType + " " + b64
+	}
+	return keyType, canonical, fingerprint, comment, nil
 }
 
 // FingerprintFromAuthorizedKey computes the OpenSSH SHA256 fingerprint from an
@@ -417,10 +537,17 @@ func MergeAuthorizedKeys(sources ...string) []string {
 	for _, src := range sources {
 		for _, line := range strings.Split(src, "\n") {
 			k := strings.TrimSpace(line)
-			if k == "" || strings.HasPrefix(k, "#") || seen[k] {
+			if k == "" || strings.HasPrefix(k, "#") {
 				continue
 			}
-			seen[k] = true
+			dedupKey := k
+			if fields := strings.Fields(k); len(fields) >= 2 && supportedPublicKeyTypes[fields[0]] {
+				dedupKey = fields[0] + " " + fields[1]
+			}
+			if seen[dedupKey] {
+				continue
+			}
+			seen[dedupKey] = true
 			out = append(out, k)
 		}
 	}

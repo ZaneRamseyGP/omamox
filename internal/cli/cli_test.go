@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"flag"
 	"io"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"omamox/internal/config"
 	"omamox/internal/manager"
 	"omamox/internal/model"
+	"omamox/internal/sshkeys"
 )
 
 func TestReorderFlags(t *testing.T) {
@@ -304,5 +307,88 @@ func TestVersionCommandAndFlag(t *testing.T) {
 		if got, want := strings.TrimSpace(out), "omamox 0.4.2-test"; got != want {
 			t.Fatalf("run(%v) output = %q, want %q", args, got, want)
 		}
+	}
+}
+
+func TestKeysCLICommands(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		DataDir:    filepath.Join(tmp, "data"),
+		RuntimeDir: filepath.Join(tmp, "run"),
+		ListenAddr: "127.0.0.1:0",
+		SocketPath: filepath.Join(tmp, "run", "omamoxd.sock"),
+	}
+	mgr, err := manager.New(cfg)
+	if err != nil {
+		t.Fatalf("manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	srv := api.NewServer(mgr, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := api.NewClient(cfg, ts.URL)
+
+	pub1, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line1 := sshkeys.MarshalAuthorizedKey(pub1, "alice@macbook")
+	line2 := sshkeys.MarshalAuthorizedKey(pub2, "bob@linux")
+
+	// 1. Empty list
+	out, err := captureStdout(t, func() error { return cmdKeys(client, nil) })
+	if err != nil || !strings.Contains(out, "No authorized SSH keys") {
+		t.Fatalf("cmdKeys empty: out=%q err=%v", out, err)
+	}
+
+	// 2. Add inline key with --label
+	out, err = captureStdout(t, func() error {
+		return cmdKeys(client, []string{"add", "--label", "MacBook Pro", line1})
+	})
+	if err != nil || !strings.Contains(out, "MacBook Pro") {
+		t.Fatalf("cmdKeys add inline: out=%q err=%v", out, err)
+	}
+
+	// 3. Add keys from @file (includes duplicate of line1 + comment + new line2)
+	keyFile := filepath.Join(tmp, "authorized.pub")
+	if err := os.WriteFile(keyFile, []byte("# team keys\n"+line1+"\n"+line2+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = captureStdout(t, func() error {
+		return cmdKeys(client, []string{"add", "@" + keyFile})
+	})
+	if err != nil || !strings.Contains(out, "bob@linux") {
+		t.Fatalf("cmdKeys add @file: out=%q err=%v", out, err)
+	}
+
+	// 4. List keys + omamox key shows managed key and authorized keys
+	out, err = captureStdout(t, func() error { return cmdKeys(client, []string{"ls"}) })
+	if err != nil || !strings.Contains(out, "MacBook Pro") || !strings.Contains(out, "bob@linux") {
+		t.Fatalf("cmdKeys ls: out=%q err=%v", out, err)
+	}
+	keyOut, err := captureStdout(t, func() error { return cmdKey(cfg, ts.URL, client, nil) })
+	if err != nil || !strings.Contains(keyOut, "Authorized Keys (2):") || !strings.Contains(keyOut, "MacBook Pro") {
+		t.Fatalf("cmdKey output: out=%q err=%v", keyOut, err)
+	}
+
+	// 5. Remove by label and by ID
+	keys, err := client.ListAuthorizedSSHKeys()
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("expected 2 keys, got %+v err=%v", keys, err)
+	}
+	if err := cmdKeys(client, []string{"rm", "MacBook Pro"}); err != nil {
+		t.Fatalf("cmdKeys rm by label: %v", err)
+	}
+	if err := cmdKeys(client, []string{"rm", keys[1].ID}); err != nil {
+		t.Fatalf("cmdKeys rm by ID: %v", err)
+	}
+	keys, err = client.ListAuthorizedSSHKeys()
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("expected 0 keys after rm, got %+v err=%v", keys, err)
 	}
 }

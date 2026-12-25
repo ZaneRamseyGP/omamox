@@ -36,6 +36,9 @@ type Backend interface {
 	Doctor() []model.DoctorCheck
 	Presets() []model.Preset
 	SSHKeyInfo() model.SSHKeyInfo
+	ListAuthorizedSSHKeys() []model.AuthorizedSSHKey
+	AddAuthorizedSSHKeys(req model.AddSSHKeyRequest) ([]model.AuthorizedSSHKey, error)
+	DeleteAuthorizedSSHKey(id string) error
 	TailscaleStatus() model.TailscaleConfig
 	SetTailscaleConfig(req model.UpdateTailscaleRequest) (model.TailscaleConfig, error)
 	ClearTailscaleKey() error
@@ -158,6 +161,20 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.Doctor())) })
 	s.mux.HandleFunc("GET /api/v1/presets", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.Presets())) })
 	s.mux.HandleFunc("GET /api/v1/ssh-key", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.mgr.SSHKeyInfo()) })
+	s.mux.HandleFunc("GET /api/v1/ssh-keys", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.ListAuthorizedSSHKeys()))
+	})
+	s.mux.HandleFunc("POST /api/v1/ssh-keys", jsonHandler(http.StatusCreated, func(_ *http.Request, req model.AddSSHKeyRequest) ([]model.AuthorizedSSHKey, error) {
+		added, err := s.mgr.AddAuthorizedSSHKeys(req)
+		return nonNilSlice(added), err
+	}))
+	s.mux.HandleFunc("DELETE /api/v1/ssh-keys/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.mgr.DeleteAuthorizedSSHKey(r.PathValue("id")); err != nil {
+			writeBackendError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	s.mux.HandleFunc("GET /api/v1/tailscale", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.mgr.TailscaleStatus()) })
 	s.mux.HandleFunc("PUT /api/v1/tailscale", jsonHandler(http.StatusOK, func(_ *http.Request, req model.UpdateTailscaleRequest) (model.TailscaleConfig, error) {
 		return s.mgr.SetTailscaleConfig(req)

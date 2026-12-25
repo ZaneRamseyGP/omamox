@@ -1,6 +1,14 @@
 package sshkeys
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -177,9 +185,148 @@ func TestSSHConfigAndInclude(t *testing.T) {
 
 func TestMergeAuthorizedKeys(t *testing.T) {
 	k1 := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIone omamox"
+	k1SameBlobDiffComment := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIone laptop"
 	k2 := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItwo user"
-	merged := MergeAuthorizedKeys(k1, "# comment\n\n"+k1+"\n"+k2, k2)
+	merged := MergeAuthorizedKeys(k1, "# comment\n\n"+k1+"\n"+k1SameBlobDiffComment+"\n"+k2, k2)
 	if len(merged) != 2 || merged[0] != k1 || merged[1] != k2 {
 		t.Fatalf("unexpected MergeAuthorizedKeys: %#v", merged)
 	}
+}
+
+func TestParsePublicKeyValidationAndFingerprints(t *testing.T) {
+	// 1. Valid Ed25519 key
+	pubEd, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edLine := MarshalAuthorizedKey(pubEd, "alice@macbook pro")
+	kt, canon, fp, comment, err := ParsePublicKey("  " + edLine + "  ")
+	if err != nil {
+		t.Fatalf("ParsePublicKey ed25519: %v", err)
+	}
+	if kt != "ssh-ed25519" || canon != edLine || comment != "alice@macbook pro" {
+		t.Fatalf("unexpected ed25519 parse: kt=%q canon=%q comment=%q", kt, canon, comment)
+	}
+	if wantFP := FingerprintFromPublicKey(pubEd); fp != wantFP {
+		t.Fatalf("ed25519 fingerprint mismatch: got %q want %q", fp, wantFP)
+	}
+
+	// 2. Valid RSA key in OpenSSH wire format
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rsaBuf bytes.Buffer
+	writeSSHString(&rsaBuf, []byte("ssh-rsa"))
+	writeSSHString(&rsaBuf, sshMPInt(big.NewInt(int64(rsaPriv.PublicKey.E))))
+	writeSSHString(&rsaBuf, sshMPInt(rsaPriv.PublicKey.N))
+	rsaLine := "ssh-rsa " + base64.StdEncoding.EncodeToString(rsaBuf.Bytes()) + " bob@workstation"
+	kt, canon, rsaFP, comment, err := ParsePublicKey(rsaLine)
+	if err != nil {
+		t.Fatalf("ParsePublicKey rsa: %v", err)
+	}
+	if kt != "ssh-rsa" || canon != rsaLine || comment != "bob@workstation" || !strings.HasPrefix(rsaFP, "SHA256:") {
+		t.Fatalf("unexpected rsa parse: kt=%q fp=%q comment=%q", kt, rsaFP, comment)
+	}
+
+	// 3. Valid ECDSA P-256 key in OpenSSH wire format
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecPoint, err := ecPriv.PublicKey.ECDH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ecBuf bytes.Buffer
+	writeSSHString(&ecBuf, []byte("ecdsa-sha2-nistp256"))
+	writeSSHString(&ecBuf, []byte("nistp256"))
+	writeSSHString(&ecBuf, ecPoint.Bytes())
+	ecLine := "ecdsa-sha2-nistp256 " + base64.StdEncoding.EncodeToString(ecBuf.Bytes())
+	kt, canon, ecFP, comment, err := ParsePublicKey(ecLine)
+	if err != nil {
+		t.Fatalf("ParsePublicKey ecdsa: %v", err)
+	}
+	if kt != "ecdsa-sha2-nistp256" || canon != ecLine || comment != "" || !strings.HasPrefix(ecFP, "SHA256:") {
+		t.Fatalf("unexpected ecdsa parse: kt=%q fp=%q comment=%q", kt, ecFP, comment)
+	}
+
+	// 4. Valid FIDO/SK Ed25519 key
+	var skBuf bytes.Buffer
+	writeSSHString(&skBuf, []byte("sk-ssh-ed25519@openssh.com"))
+	writeSSHString(&skBuf, pubEd)
+	writeSSHString(&skBuf, []byte("ssh:"))
+	skLine := "sk-ssh-ed25519@openssh.com " + base64.StdEncoding.EncodeToString(skBuf.Bytes()) + " yubikey"
+	if kt, _, skFP, comment, err := ParsePublicKey(skLine); err != nil || kt != "sk-ssh-ed25519@openssh.com" || comment != "yubikey" || !strings.HasPrefix(skFP, "SHA256:") {
+		t.Fatalf("ParsePublicKey sk-ed25519: kt=%q fp=%q comment=%q err=%v", kt, skFP, comment, err)
+	}
+
+	// Cross-check fingerprints with real ssh-keygen if installed on host
+	if bin, err := exec.LookPath("ssh-keygen"); err == nil {
+		tmp := t.TempDir()
+		for name, tc := range map[string]struct {
+			line string
+			fp   string
+		}{
+			"ed25519": {edLine, fp},
+			"rsa":     {rsaLine, rsaFP},
+			"ecdsa":   {ecLine, ecFP},
+		} {
+			p := filepath.Join(tmp, name+".pub")
+			if err := os.WriteFile(p, []byte(tc.line+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command(bin, "-lf", p).CombinedOutput()
+			if err != nil {
+				t.Fatalf("ssh-keygen -lf %s failed: %v: %s", name, err, string(out))
+			}
+			if !strings.Contains(string(out), tc.fp) {
+				t.Fatalf("ssh-keygen fingerprint mismatch for %s:\nssh-keygen: %s\nParsePublicKey: %s", name, string(out), tc.fp)
+			}
+		}
+	}
+
+	// 5. Rejections: options injection, newlines, control chars, algorithm mismatch, malformed blobs
+	var mismatchBuf bytes.Buffer
+	writeSSHString(&mismatchBuf, []byte("ssh-rsa"))
+	writeSSHString(&mismatchBuf, []byte{1, 0, 1})
+	writeSSHString(&mismatchBuf, []byte{1, 2, 3, 4})
+
+	var shortEdBuf bytes.Buffer
+	writeSSHString(&shortEdBuf, []byte("ssh-ed25519"))
+	writeSSHString(&shortEdBuf, []byte("too-short"))
+
+	badCases := []struct {
+		name string
+		line string
+	}{
+		{"empty", ""},
+		{"comment", "# ssh-ed25519 AAAA"},
+		{"single-field", "ssh-ed25519"},
+		{"options-injection", `command="/bin/sh",no-pty ` + edLine},
+		{"newline-injection", edLine + "\n" + edLine},
+		{"cr-injection", edLine + "\r"},
+		{"nul-injection", edLine + "\x00"},
+		{"esc-control-char", edLine + " \x1b[31mred"},
+		{"unsupported-algo", "ssh-dss " + base64.StdEncoding.EncodeToString(MarshalPublicKeyBlob(pubEd))},
+		{"bad-base64", "ssh-ed25519 !!!not-base64!!!"},
+		{"algo-mismatch", "ssh-ed25519 " + base64.StdEncoding.EncodeToString(mismatchBuf.Bytes())},
+		{"short-ed25519", "ssh-ed25519 " + base64.StdEncoding.EncodeToString(shortEdBuf.Bytes())},
+	}
+	for _, tc := range badCases {
+		if _, _, _, _, err := ParsePublicKey(tc.line); err == nil {
+			t.Errorf("ParsePublicKey(%s) unexpectedly succeeded for %q", tc.name, tc.line)
+		}
+	}
+}
+
+func sshMPInt(n *big.Int) []byte {
+	if n.Sign() == 0 {
+		return nil
+	}
+	b := n.Bytes()
+	if b[0]&0x80 != 0 {
+		return append([]byte{0}, b...)
+	}
+	return b
 }

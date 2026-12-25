@@ -123,6 +123,8 @@ func run(args []string) error {
 		return cmdImage(cfg, addrOverride, newClient(), rest)
 	case "key", "ssh-key":
 		return cmdKey(cfg, addrOverride, newClient(), rest)
+	case "keys", "ssh-keys":
+		return cmdKeys(newClient(), rest)
 	case "tailscale", "tailnet":
 		return cmdTailscale(newClient(), rest)
 	case "pool":
@@ -148,7 +150,8 @@ Daemon & Setup:
   daemon [--listen 127.0.0.1:8090] [--token secret]
                                        Start the Omamox daemon & embedded Web UI (alias: serve)
   doctor [--json]                      Check KVM, QEMU, OVMF, Gliff, and host readiness
-  key [--json]                         Show Omamox's managed Ed25519 SSH public key & config
+  key [--json]                         Show Omamox's managed Ed25519 SSH key & authorized keys
+  keys [ls|add|rm]                     Manage authorized SSH public keys injected into new VMs
   tailscale [status|set-key|clear-key] Configure automatic Tailnet enrollment for new VMs
   pool [status|set <0-5>|drain]        Manage the pre-warmed standby VM pool for sub-second launches
   systemd print|install                Generate or install ~/.config/systemd/user/omamox.service
@@ -1062,11 +1065,20 @@ func cmdKey(cfg config.Config, addrOverride string, client *api.Client, args []s
 		if kerr != nil {
 			return err
 		}
+		var authKeys []model.AuthorizedSSHKey
+		if raw, rerr := os.ReadFile(cfg.AuthorizedKeysPath()); rerr == nil {
+			_ = json.Unmarshal(raw, &authKeys)
+		}
+		if authKeys == nil {
+			authKeys = []model.AuthorizedSSHKey{}
+		}
 		info = model.SSHKeyInfo{
 			PublicKey:      kp.PublicKey,
 			Fingerprint:    kp.Fingerprint,
 			PrivateKeyPath: kp.PrivateKeyPath,
 			SSHConfigPath:  cfg.SSHConfigPath(),
+			AuthorizedKeys: authKeys,
+			HostSSHKey:     strings.TrimSpace(config.DefaultSSHPublicKey()),
 		}
 	}
 	if *asJSON {
@@ -1077,7 +1089,127 @@ func cmdKey(cfg config.Config, addrOverride string, client *api.Client, args []s
 	fmt.Printf("Private Key:  %s\n", info.PrivateKeyPath)
 	fmt.Printf("SSH Config:   %s\n", info.SSHConfigPath)
 	fmt.Printf("Public Key:\n%s\n", strings.TrimSpace(info.PublicKey))
-	return nil
+	fmt.Println()
+	if len(info.AuthorizedKeys) == 0 {
+		fmt.Println("Authorized Keys: 0 (add with: omamox keys add [--label name] <pubkey-or-@file>)")
+		return nil
+	}
+	fmt.Printf("Authorized Keys (%d):\n", len(info.AuthorizedKeys))
+	tw := newTabWriter()
+	fmt.Fprintln(tw, "  ID\tLABEL\tTYPE\tFINGERPRINT")
+	for _, k := range info.AuthorizedKeys {
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", k.ID, k.Label, k.KeyType, k.Fingerprint)
+	}
+	return tw.Flush()
+}
+
+func cmdKeys(client *api.Client, args []string) error {
+	sub := "ls"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub, rest = args[0], args[1:]
+	}
+
+	switch sub {
+	case "ls", "list":
+		fs := flag.NewFlagSet("keys ls", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		keys, err := client.ListAuthorizedSSHKeys()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(keys)
+		}
+		if len(keys) == 0 {
+			fmt.Println("No authorized SSH keys configured yet.")
+			fmt.Println("Add one with: omamox keys add --label laptop @~/.ssh/id_ed25519.pub")
+			return nil
+		}
+		tw := newTabWriter()
+		fmt.Fprintln(tw, "ID\tLABEL\tTYPE\tFINGERPRINT\tADDED")
+		for _, k := range keys {
+			added := "-"
+			if !k.AddedAt.IsZero() {
+				added = k.AddedAt.Local().Format("2006-01-02 15:04")
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", k.ID, k.Label, k.KeyType, k.Fingerprint, added)
+		}
+		return tw.Flush()
+
+	case "add":
+		fs := flag.NewFlagSet("keys add", flag.ContinueOnError)
+		label := fs.String("label", "", "Optional friendly label for the SSH key")
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox keys add [--label name] <pubkey-or-@file>")
+		}
+
+		var pubKeyText string
+		first := fs.Arg(0)
+		if fs.NArg() == 1 && strings.HasPrefix(first, "@") {
+			src := strings.TrimPrefix(first, "@")
+			if src == "" {
+				return errors.New("usage: omamox keys add [--label name] @<path-to-pubkey-file>")
+			}
+			var raw []byte
+			var err error
+			if src == "-" {
+				raw, err = io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+			} else {
+				raw, err = os.ReadFile(expandHome(src))
+			}
+			if err != nil {
+				return fmt.Errorf("read SSH public key from %s: %w", src, err)
+			}
+			pubKeyText = string(raw)
+		} else {
+			pubKeyText = strings.Join(fs.Args(), " ")
+		}
+
+		added, err := client.AddAuthorizedSSHKeys(model.AddSSHKeyRequest{
+			Label:     strings.TrimSpace(*label),
+			PublicKey: pubKeyText,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(added)
+		}
+		if len(added) == 0 {
+			fmt.Println("SSH key(s) already authorized (no new keys added).")
+			return nil
+		}
+		for _, k := range added {
+			fmt.Printf("Added %s (%s, %s, %s)\n", k.ID, k.Label, k.KeyType, k.Fingerprint)
+		}
+		return nil
+
+	case "rm", "delete", "remove":
+		fs := flag.NewFlagSet("keys rm", flag.ContinueOnError)
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox keys rm <id-or-label>")
+		}
+		target := fs.Arg(0)
+		if err := client.DeleteAuthorizedSSHKey(target); err != nil {
+			return err
+		}
+		fmt.Printf("Removed authorized SSH key %q\n", target)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown keys subcommand %q (expected ls, add, rm)", sub)
+	}
 }
 
 func cmdTailscale(client *api.Client, args []string) error {

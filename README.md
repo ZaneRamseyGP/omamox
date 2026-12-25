@@ -144,6 +144,9 @@ omamox image ls
 omamox pool set 2 --image base
 omamox tailscale status
 omamox key
+omamox keys add --label laptop @~/.ssh/id_ed25519.pub
+omamox keys ls
+omamox keys rm laptop
 omamox logs dev1 --lines 100
 omamox doctor
 omamox version

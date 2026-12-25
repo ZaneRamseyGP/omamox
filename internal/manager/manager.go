@@ -3,6 +3,8 @@ package manager
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,6 +68,7 @@ type backendOps struct {
 	lookPathGliff          func() (string, error)
 	spawnGliff             func(bin string, args []string) error
 	ensureSSHInclude       func(sshConfigPath string) error
+	hostSSHKey             func() string
 }
 
 func defaultBackendOps() backendOps {
@@ -90,6 +93,7 @@ func defaultBackendOps() backendOps {
 		lookPathGliff:          func() (string, error) { return exec.LookPath("gliff") },
 		spawnGliff:             spawnGliffDetached,
 		ensureSSHInclude:       sshkeys.EnsureUserSSHInclude,
+		hostSSHKey:             config.DefaultSSHPublicKey,
 	}
 }
 
@@ -101,9 +105,11 @@ type Manager struct {
 	sshKey *sshkeys.KeyPair
 	ops    backendOps
 
-	vmMu     sync.Mutex // serializes mutating VM & image operations
-	sshCfgMu sync.Mutex // serializes ssh_config file writes
-	tsMu     sync.Mutex // serializes Tailscale key & config file operations
+	vmMu       sync.Mutex // serializes mutating VM & image operations
+	sshCfgMu   sync.Mutex // serializes ssh_config file writes
+	authKeysMu sync.Mutex // serializes authorized_keys.json read/write operations
+	authKeys   []model.AuthorizedSSHKey
+	tsMu       sync.Mutex // serializes Tailscale key & config file operations
 
 	poolMu           sync.Mutex // serializes pool config, error, and warm trackers
 	poolCfg          model.PoolConfig
@@ -155,6 +161,7 @@ func newWithOps(cfg config.Config, ops backendOps) (*Manager, error) {
 		poolSyncInterval: defaultPoolSyncEvery,
 	}
 	m.poolCfg = m.loadPoolConfig()
+	m.authKeys = m.loadAuthorizedSSHKeys()
 
 	m.reconcileAll()
 	_ = m.syncSSHConfig()
@@ -266,13 +273,254 @@ func (m *Manager) Doctor() []model.DoctorCheck {
 // Presets returns the built-in Omarchy VM resource profiles.
 func (m *Manager) Presets() []model.Preset { return config.Presets() }
 
-// SSHKeyInfo returns Omamox's managed Ed25519 SSH identity metadata.
+// SSHKeyInfo returns Omamox's managed Ed25519 SSH identity metadata,
+// saved authorized public keys, and detected host SSH public key.
 func (m *Manager) SSHKeyInfo() model.SSHKeyInfo {
 	return model.SSHKeyInfo{
 		PublicKey:      m.sshKey.PublicKey,
 		Fingerprint:    m.sshKey.Fingerprint,
 		PrivateKeyPath: m.sshKey.PrivateKeyPath,
 		SSHConfigPath:  m.cfg.SSHConfigPath(),
+		AuthorizedKeys: m.ListAuthorizedSSHKeys(),
+		HostSSHKey:     m.hostDefaultSSHKey(),
+	}
+}
+
+func (m *Manager) hostDefaultSSHKey() string {
+	var raw string
+	if m.ops.hostSSHKey != nil {
+		raw = m.ops.hostSSHKey()
+	} else {
+		raw = config.DefaultSSHPublicKey()
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if _, canonical, _, _, err := sshkeys.ParsePublicKey(trimmed); err == nil {
+			return canonical
+		}
+		return trimmed
+	}
+	return ""
+}
+
+func (m *Manager) loadAuthorizedSSHKeys() []model.AuthorizedSSHKey {
+	b, err := os.ReadFile(m.cfg.AuthorizedKeysPath())
+	if err != nil {
+		return []model.AuthorizedSSHKey{}
+	}
+	var keys []model.AuthorizedSSHKey
+	if err := json.Unmarshal(b, &keys); err != nil || keys == nil {
+		return []model.AuthorizedSSHKey{}
+	}
+	return keys
+}
+
+func (m *Manager) saveAuthorizedSSHKeysLocked(keys []model.AuthorizedSSHKey) error {
+	if err := os.MkdirAll(m.cfg.KeysDir(), 0o700); err != nil {
+		return fmt.Errorf("create keys dir: %w", err)
+	}
+	_ = os.Chmod(m.cfg.KeysDir(), 0o700)
+	if keys == nil {
+		keys = []model.AuthorizedSSHKey{}
+	}
+	raw, err := json.MarshalIndent(keys, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return config.WriteFileAtomic(m.cfg.AuthorizedKeysPath(), raw, 0o600)
+}
+
+// ListAuthorizedSSHKeys returns all user-managed SSH public keys injected into new VMs.
+func (m *Manager) ListAuthorizedSSHKeys() []model.AuthorizedSSHKey {
+	m.authKeysMu.Lock()
+	defer m.authKeysMu.Unlock()
+	out := make([]model.AuthorizedSSHKey, len(m.authKeys))
+	copy(out, m.authKeys)
+	return out
+}
+
+// AddAuthorizedSSHKeys validates and saves one or more newline-separated SSH public keys,
+// skipping blank/comment lines, deduplicating by SHA256 fingerprint, and using the key's
+// comment as fallback label when req.Label is empty.
+func (m *Manager) AddAuthorizedSSHKeys(req model.AddSSHKeyRequest) ([]model.AuthorizedSSHKey, error) {
+	reqLabel := strings.TrimSpace(req.Label)
+	if strings.ContainsAny(reqLabel, "\r\n\x00") {
+		return nil, fmt.Errorf("%w: invalid key label (must not contain newlines or NUL bytes)", ErrInvalid)
+	}
+	for _, r := range reqLabel {
+		if r < 0x20 || r == 0x7f {
+			return nil, fmt.Errorf("%w: invalid key label (must not contain control characters)", ErrInvalid)
+		}
+	}
+	if len([]rune(reqLabel)) > 128 {
+		return nil, fmt.Errorf("%w: key label too long (max 128 characters)", ErrInvalid)
+	}
+
+	type parsedKey struct {
+		keyType     string
+		canonical   string
+		fingerprint string
+		comment     string
+	}
+	var parsed []parsedKey
+	normalized := strings.ReplaceAll(req.PublicKey, "\r\n", "\n")
+	for idx, rawLine := range strings.Split(normalized, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		kt, canonical, fp, comment, err := sshkeys.ParsePublicKey(rawLine)
+		if err != nil {
+			return nil, fmt.Errorf("%w: line %d: %v", ErrInvalid, idx+1, err)
+		}
+		parsed = append(parsed, parsedKey{
+			keyType:     kt,
+			canonical:   canonical,
+			fingerprint: fp,
+			comment:     comment,
+		})
+	}
+	if len(parsed) == 0 {
+		return nil, fmt.Errorf("%w: no SSH public keys provided", ErrInvalid)
+	}
+
+	m.authKeysMu.Lock()
+	existingFP := make(map[string]bool, len(m.authKeys)+len(parsed))
+	existingID := make(map[string]bool, len(m.authKeys)+len(parsed))
+	for _, k := range m.authKeys {
+		existingFP[k.Fingerprint] = true
+		existingID[k.ID] = true
+	}
+
+	next := make([]model.AuthorizedSSHKey, len(m.authKeys), len(m.authKeys)+len(parsed))
+	copy(next, m.authKeys)
+	added := make([]model.AuthorizedSSHKey, 0, len(parsed))
+	now := time.Now().UTC()
+
+	for _, pk := range parsed {
+		if existingFP[pk.fingerprint] {
+			continue
+		}
+		existingFP[pk.fingerprint] = true
+		id := randomAuthorizedKeyID(existingID)
+		existingID[id] = true
+
+		label := reqLabel
+		if label != "" && len(parsed) > 1 {
+			label = fmt.Sprintf("%s-%d", reqLabel, len(added)+1)
+		}
+		if label == "" {
+			label = strings.TrimSpace(pk.comment)
+			if len([]rune(label)) > 128 {
+				label = string([]rune(label)[:128])
+			}
+		}
+		if label == "" {
+			suffix := strings.TrimPrefix(id, "key-")
+			if len(suffix) > 6 {
+				suffix = suffix[:6]
+			}
+			label = shortSSHKeyType(pk.keyType) + "-" + suffix
+		}
+
+		entry := model.AuthorizedSSHKey{
+			ID:          id,
+			Label:       label,
+			KeyType:     pk.keyType,
+			PublicKey:   pk.canonical,
+			Fingerprint: pk.fingerprint,
+			AddedAt:     now,
+		}
+		next = append(next, entry)
+		added = append(added, entry)
+	}
+
+	if len(added) > 0 {
+		if err := m.saveAuthorizedSSHKeysLocked(next); err != nil {
+			m.authKeysMu.Unlock()
+			return nil, fmt.Errorf("write authorized keys: %w", err)
+		}
+		m.authKeys = next
+	}
+	m.authKeysMu.Unlock()
+
+	if len(added) > 0 {
+		m.emit("sshkeys.updated", "", m.SSHKeyInfo())
+	}
+	return added, nil
+}
+
+// DeleteAuthorizedSSHKey removes a saved authorized SSH public key matching id or label.
+func (m *Manager) DeleteAuthorizedSSHKey(id string) error {
+	target := strings.TrimSpace(id)
+	if target == "" {
+		return fmt.Errorf("%w: key id or label is required", ErrInvalid)
+	}
+
+	m.authKeysMu.Lock()
+	matchIdx := -1
+	for i, k := range m.authKeys {
+		if k.ID == target {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 {
+		for i, k := range m.authKeys {
+			if k.Label == target {
+				matchIdx = i
+				break
+			}
+		}
+	}
+	if matchIdx < 0 {
+		m.authKeysMu.Unlock()
+		return fmt.Errorf("%w: authorized ssh key %q not found", ErrNotFound, target)
+	}
+
+	next := make([]model.AuthorizedSSHKey, 0, len(m.authKeys)-1)
+	next = append(next, m.authKeys[:matchIdx]...)
+	next = append(next, m.authKeys[matchIdx+1:]...)
+	if err := m.saveAuthorizedSSHKeysLocked(next); err != nil {
+		m.authKeysMu.Unlock()
+		return fmt.Errorf("write authorized keys: %w", err)
+	}
+	m.authKeys = next
+	m.authKeysMu.Unlock()
+
+	m.emit("sshkeys.updated", "", m.SSHKeyInfo())
+	return nil
+}
+
+func randomAuthorizedKeyID(existing map[string]bool) string {
+	for range 16 {
+		var b [4]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			cand := "key-" + hex.EncodeToString(b[:])
+			if !existing[cand] {
+				return cand
+			}
+		}
+	}
+	return fmt.Sprintf("key-%08x", time.Now().UnixNano()&0xffffffff)
+}
+
+func shortSSHKeyType(keyType string) string {
+	switch keyType {
+	case "ssh-ed25519":
+		return "ed25519"
+	case "ssh-rsa":
+		return "rsa"
+	case "sk-ssh-ed25519@openssh.com":
+		return "sk-ed25519"
+	case "sk-ecdsa-sha2-nistp256@openssh.com":
+		return "sk-ecdsa"
+	default:
+		return strings.TrimPrefix(keyType, "ecdsa-sha2-")
 	}
 }
 
@@ -1882,7 +2130,14 @@ func (m *Manager) maybeEnsureUserSSHInclude() {
 }
 
 func (m *Manager) authorizedKeysForVM(extraKey string) []string {
-	return sshkeys.MergeAuthorizedKeys(m.sshKey.PublicKey, extraKey, config.DefaultSSHPublicKey())
+	saved := m.ListAuthorizedSSHKeys()
+	sources := make([]string, 0, len(saved)+3)
+	sources = append(sources, m.sshKey.PublicKey)
+	for _, k := range saved {
+		sources = append(sources, k.PublicKey)
+	}
+	sources = append(sources, extraKey, m.hostDefaultSSHKey())
+	return sshkeys.MergeAuthorizedKeys(sources...)
 }
 
 func (m *Manager) resolveISOPath(ref string) (string, error) {
