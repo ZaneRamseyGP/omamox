@@ -457,8 +457,16 @@ if [ "$FIRST_BOOT" = "true" ] && [ -n "$VM_PASS" ]; then
   passwd -u "$VM_USER" 2>/dev/null || true
 fi
 mkdir -p /etc/sudoers.d
-echo "$VM_USER ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/90-omamox-$VM_USER"
-chmod 0440 "/etc/sudoers.d/90-omamox-$VM_USER"
+VM_UID=$(id -u "$VM_USER" 2>/dev/null || true)
+if [ -n "$VM_UID" ]; then
+  printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$VM_USER" > "/etc/sudoers.d/99-omarchy-permanent-nopasswd-$VM_UID"
+  chown root:root "/etc/sudoers.d/99-omarchy-permanent-nopasswd-$VM_UID"
+  chmod 0440 "/etc/sudoers.d/99-omarchy-permanent-nopasswd-$VM_UID"
+  rm -f "/etc/sudoers.d/90-omamox-$VM_USER"
+else
+  printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$VM_USER" > "/etc/sudoers.d/90-omamox-$VM_USER"
+  chmod 0440 "/etc/sudoers.d/90-omamox-$VM_USER"
+fi
 
 # 3. SSH keys & sshd (never use synchronous --now inside omamox-firstboot.service to avoid Before=sshd.service deadlock)
 USER_HOME=$(getent passwd "$VM_USER" | cut -d: -f6)
@@ -498,6 +506,16 @@ fi
 
 # 4. Configure Omarchy Cloud / Tiny / Full mode
 if [ "$IS_OMARCHY_CLOUD" = "true" ]; then
+  if [ -n "$USER_HOME" ]; then
+    mkdir -p "$USER_HOME/.local/state/omarchy"
+    if [ "$VM_TINY" = "true" ]; then
+      rm -f "$USER_HOME/.local/state/omarchy/cloud-full"
+    else
+      : > "$USER_HOME/.local/state/omarchy/cloud-full"
+      rm -f "$USER_HOME/.local/state/omarchy/tiny"
+    fi
+    chown -R "$VM_USER:$VM_USER" "$USER_HOME/.local"
+  fi
   if [ -x /usr/local/bin/omarchy-cloud-setup ]; then
     /usr/local/bin/omarchy-cloud-setup || true
   fi

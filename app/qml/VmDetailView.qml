@@ -7,12 +7,13 @@ Item {
     id: root
 
     property var vm: App.selectedVm
-    property int activeTab: 0 // 0=Terminal, 1=Snapshots, 2=Overview
+    property int activeTab: 0 // 0=Terminal, 1=Desktop, 2=Snapshots, 3=Overview
     property int nextTermTabId: 1
     property int currentTermIdx: -1
     property int activeVmTabCount: 0
     property var autoOpenedVms: ({})
     property string lastHostId: App.activeHostId
+    property string connectedDesktopVm: ""
 
     signal requestSaveAsTemplate(string vmName)
     signal requestDeleteVm(string vmName, bool running)
@@ -36,6 +37,21 @@ Item {
     function currentTerm() {
         return termRepeater.itemAt(currentTermIdx)
     }
+
+    function syncDesktopConnection() {
+        if (activeTab === 1 && vm && vm.name && isRunning) {
+            if (connectedDesktopVm !== vm.name || desktopView.backend === "idle") {
+                connectedDesktopVm = vm.name
+                desktopView.start(App.desktopSpec(vm.name))
+            }
+            desktopView.forceActiveFocus()
+        } else if (connectedDesktopVm.length > 0 && (activeTab !== 1 || !isRunning || !vm || vm.name !== connectedDesktopVm)) {
+            connectedDesktopVm = ""
+            desktopView.stop()
+        }
+    }
+
+    onActiveTabChanged: syncDesktopConnection()
 
     function refreshActiveVmTabCount() {
         var name = (vm && vm.name) ? vm.name : ""
@@ -90,6 +106,10 @@ Item {
         } else {
             delete autoOpenedVms[targetName]
         }
+        if (!targetName || connectedDesktopVm === targetName) {
+            connectedDesktopVm = ""
+            desktopView.stop()
+        }
         currentTermIdx = -1
         refreshActiveVmTabCount()
     }
@@ -102,6 +122,7 @@ Item {
                 autoOpenedVms[vm.name] = true
                 addTerminalTab("ssh")
             }
+            syncDesktopConnection()
         }
         function onVmDeleted(name) {
             closeTabsForVm(name)
@@ -218,7 +239,7 @@ Item {
         anchors.fill: parent
         spacing: 0
 
-        // Header: identity on the left, view switcher in the middle, the few essential controls on the right
+        // Header: identity on the left, Terminal | Desktop switcher in the middle, Stop/Start + overflow menu on the right
         Item {
             Layout.fillWidth: true
             implicitHeight: 48
@@ -286,21 +307,16 @@ Item {
             OmSegmentedControl {
                 id: viewTabs
                 anchors.verticalCenter: parent.verticalCenter
-                // Centered, but yields to a long identity on the left and never crowds the actions on the right
                 x: Math.min(Math.max((parent.width - width) / 2, identity.x + identity.implicitWidth + 16),
                             headerActions.x - width - 16)
                 compact: true
                 model: [
                     { value: 0, label: "Terminal" },
-                    { value: 1, label: App.snapshots.length > 0 ? "Snapshots  " + App.snapshots.length : "Snapshots" },
-                    { value: 2, label: "Overview" }
+                    { value: 1, label: "Desktop" }
                 ]
-                value: root.activeTab
+                value: root.activeTab <= 1 ? root.activeTab : -1
                 onActivated: function(tab) {
                     root.activeTab = tab
-                    if (tab === 1 && vm && vm.name) {
-                        App.refreshSnapshots(vm.name)
-                    }
                 }
             }
 
@@ -321,16 +337,8 @@ Item {
                 }
 
                 OmButton {
-                    text: "Control"
-                    variant: "primary"
-                    compact: true
-                    enabled: root.isRunning
-                    tip: "Open remote desktop with Gliff"
-                    onClicked: App.launchControl(vm.name, false)
-                }
-
-                OmButton {
                     text: root.isRunning ? "Stop" : (root.isPaused ? "Resume" : "Start")
+                    variant: root.isRunning ? "default" : "primary"
                     compact: true
                     onClicked: {
                         if (root.isRunning) App.stopVm(vm.name, false)
@@ -353,6 +361,23 @@ Item {
                         y: parent.height + 6
                         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
 
+                        OmMenuItem {
+                            text: App.snapshots.length > 0 ? ("Snapshots (" + App.snapshots.length + ")") : "Snapshots"
+                            onTriggered: {
+                                root.activeTab = 2
+                                if (vm && vm.name) App.refreshSnapshots(vm.name)
+                            }
+                        }
+                        OmMenuItem {
+                            text: "Overview"
+                            onTriggered: root.activeTab = 3
+                        }
+                        OmMenuSeparator {}
+                        OmMenuItem {
+                            text: "Open in Gliff Window"
+                            enabled: root.isRunning
+                            onTriggered: App.launchControl(vm.name, false)
+                        }
                         OmMenuItem {
                             text: "Restart"
                             enabled: root.isRunning
@@ -403,7 +428,6 @@ Item {
             ColumnLayout {
                 spacing: 0
 
-                // Slim session strip, flush with the terminal surface
                 Item {
                     Layout.fillWidth: true
                     implicitHeight: 32
@@ -529,7 +553,6 @@ Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
 
-                    // Inset so terminal text lines up with the header and session strip
                     Item {
                         anchors.fill: parent
                         anchors.leftMargin: 10
@@ -579,7 +602,6 @@ Item {
                         }
                     }
 
-                    // Empty state when VM is stopped/starting or no tabs open
                     ColumnLayout {
                         anchors.centerIn: parent
                         spacing: 16
@@ -621,7 +643,139 @@ Item {
                 }
             }
 
-            // TAB 1: Snapshots
+            // TAB 1: Embedded Desktop (Gliff over SSH when available, QEMU VNC fallback otherwise)
+            ColumnLayout {
+                spacing: 0
+
+                Item {
+                    Layout.fillWidth: true
+                    implicitHeight: 32
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 16
+                        anchors.rightMargin: 10
+                        spacing: 8
+
+                        OmDot {
+                            implicitWidth: 7
+                            implicitHeight: 7
+                            status: desktopView.backend === "gliff" || desktopView.backend === "vnc"
+                                ? "running"
+                                : (desktopView.backend === "connecting" ? "starting"
+                                   : (desktopView.backend === "error" ? "error" : "stopped"))
+                        }
+
+                        Text {
+                            text: desktopView.statusText.length > 0
+                                ? desktopView.statusText
+                                : (root.isRunning ? "Ready to connect" : ((vm.name || "") + " is " + (vm.state || "stopped")))
+                            font.family: Theme.monoFont
+                            font.pixelSize: 11
+                            color: Theme.muted
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+
+                        OmButton {
+                            implicitHeight: 22
+                            visible: root.isRunning && desktopView.backend === "vnc" && desktopView.gliffAvailable
+                            text: "Try Gliff"
+                            variant: "ghost"
+                            muted: true
+                            compact: true
+                            onClicked: desktopView.switchBackend("gliff")
+                        }
+
+                        OmButton {
+                            implicitHeight: 22
+                            visible: root.isRunning && desktopView.backend === "gliff" && desktopView.vncAvailable
+                            text: "QEMU VNC"
+                            variant: "ghost"
+                            muted: true
+                            compact: true
+                            onClicked: desktopView.switchBackend("vnc")
+                        }
+
+                        OmButton {
+                            implicitHeight: 22
+                            visible: root.isRunning
+                            text: "Reconnect"
+                            variant: "ghost"
+                            muted: true
+                            compact: true
+                            onClicked: desktopView.reconnect()
+                        }
+
+                        OmButton {
+                            implicitHeight: 22
+                            visible: root.isRunning && desktopView.gliffAvailable
+                            text: "Pop Out"
+                            variant: "ghost"
+                            muted: true
+                            compact: true
+                            tip: "Open in standalone Gliff window"
+                            onClicked: App.launchControl(vm.name, false)
+                        }
+                    }
+                }
+
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+
+                    DesktopView {
+                        id: desktopView
+                        anchors.fill: parent
+                        backgroundColor: Theme.background
+                        visible: root.isRunning
+                    }
+
+                    // Overlay while connecting, errored, or stopped
+                    ColumnLayout {
+                        anchors.centerIn: parent
+                        spacing: 14
+                        visible: !root.isRunning || (!desktopView.hasFrame && desktopView.backend !== "gliff" && desktopView.backend !== "vnc")
+
+                        Text {
+                            Layout.alignment: Qt.AlignHCenter
+                            text: !root.isRunning
+                                ? ((vm.name || "") + " is " + (vm.state || "stopped"))
+                                : (desktopView.statusText.length > 0 ? desktopView.statusText : "Connecting to desktop…")
+                            font.family: Theme.uiFont
+                            font.pixelSize: 14
+                            color: desktopView.backend === "error" ? Theme.red : Theme.muted
+                        }
+
+                        RowLayout {
+                            Layout.alignment: Qt.AlignHCenter
+                            spacing: 8
+
+                            OmButton {
+                                visible: !root.isRunning
+                                text: "Start Instance"
+                                variant: "primary"
+                                onClicked: App.startVm(vm.name)
+                            }
+
+                            OmButton {
+                                visible: root.isRunning && desktopView.backend === "error"
+                                text: "Retry"
+                                variant: "primary"
+                                onClicked: desktopView.reconnect()
+                            }
+
+                            OmButton {
+                                visible: root.isRunning && desktopView.backend === "error" && desktopView.vncAvailable
+                                text: "Use QEMU VNC"
+                                onClicked: desktopView.switchBackend("vnc")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 2: Snapshots (opened from ⋯ menu)
             OmPage {
                 OmSectionHeader {
                     title: "Snapshots"
@@ -696,7 +850,7 @@ Item {
                 }
             }
 
-            // TAB 2: Overview
+            // TAB 3: Overview (opened from ⋯ menu)
             OmPage {
                 OmSectionHeader { title: "Instance" }
 

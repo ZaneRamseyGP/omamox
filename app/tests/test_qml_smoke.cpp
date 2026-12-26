@@ -1,3 +1,4 @@
+#include "desktop_item.h"
 #include "omamox_controller.h"
 #include "terminal_item.h"
 #include "theme_manager.h"
@@ -20,6 +21,7 @@ private slots:
         QQuickStyle::setStyle(QStringLiteral("Basic"));
         Q_INIT_RESOURCE(qml);
         qmlRegisterType<TerminalItem>("Omamox", 1, 0, "TerminalView");
+        qmlRegisterType<DesktopItem>("Omamox", 1, 0, "DesktopView");
 
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());

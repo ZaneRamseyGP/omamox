@@ -18,6 +18,8 @@ find_package(Qt6 REQUIRED COMPONENTS
 )
 
 find_package(ghostty-vt REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libswscale libavutil)
 
 find_package(Qt6 OPTIONAL_COMPONENTS Test)
 
@@ -36,6 +38,12 @@ set(OMAMOX_CORE_SOURCES
     src/pty_process.cpp
     src/terminal_item.h
     src/terminal_item.cpp
+    src/gliff_client.h
+    src/gliff_client.cpp
+    src/vnc_client.h
+    src/vnc_client.cpp
+    src/desktop_item.h
+    src/desktop_item.cpp
 )
 
 add_library(omamox_core STATIC
@@ -55,6 +63,7 @@ target_link_libraries(omamox_core PUBLIC
     Qt6::QuickControls2
     Qt6::Network
     ghostty-vt::ghostty-vt
+    PkgConfig::FFMPEG
     util
 )
 

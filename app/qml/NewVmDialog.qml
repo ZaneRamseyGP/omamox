@@ -12,6 +12,7 @@ OmDialog {
     property var selectedRecipePorts: []
     property bool advancedExpanded: false
 
+    readonly property bool disposableMode: App.altHeld
     readonly property var sources: sourceKind === "iso" ? App.installerIsos : App.baseTemplates
     readonly property string presetSummary: {
         for (var i = 0; i < App.presets.length; ++i) {
@@ -61,9 +62,8 @@ OmDialog {
         nameField.text = ""
         userField.text = "omarchy"
         passField.text = ""
-        ephemeralCheck.checked = false
         uefiCheck.checked = true
-        advancedExpanded = false
+        advancedExpanded = (preselectedKind === "iso")
         selectedRecipeName = ""
         selectedRecipePorts = []
 
@@ -121,7 +121,7 @@ OmDialog {
         }
     }
 
-    width: Math.min(560, parent ? parent.width - 48 : 560)
+    width: Math.min(520, parent ? parent.width - 48 : 520)
     height: Math.min(implicitHeight, parent ? parent.height - 48 : implicitHeight)
     horizontalPadding: 0
     verticalPadding: 0
@@ -142,7 +142,7 @@ OmDialog {
             uefi: uefiCheck.checked,
             username: userField.text.trim(),
             password: passField.text,
-            ephemeral: ephemeralCheck.checked,
+            ephemeral: dlg.disposableMode,
             startNow: true,
             isolateNetwork: isolateCheck.checked,
             pureTailscaleSsh: pureTsCheck.checked,
@@ -171,82 +171,26 @@ OmDialog {
             spacing: 16
 
             OmField {
-                visible: App.recipes.length > 0
-                label: "Start from a recipe"
-
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 6
-
-                    Repeater {
-                        model: App.recipes
-                        delegate: RecipeChip {
-                            required property var modelData
-
-                            text: modelData.title || modelData.name || ""
-                            active: dlg.selectedRecipeName === modelData.name
-                            onClicked: dlg.applyRecipe(modelData)
-
-                            OmToolTip {
-                                visible: parent.hovered && text.length > 0
-                                text: modelData.description || ""
-                            }
-                        }
-                    }
-                }
-            }
-
-            OmField {
                 label: "Name"
 
                 OmTextField {
                     id: nameField
                     Layout.fillWidth: true
-                    placeholderText: ephemeralCheck.checked ? "Auto-generated (scratch-xxxx)" : "e.g. devbox-1"
+                    placeholderText: dlg.disposableMode ? "Auto-generated (scratch-xxxx)" : "e.g. devbox-1"
                     onAccepted: dlg.accept()
                 }
             }
 
             OmField {
-                label: "Source"
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    OmSegmentedControl {
-                        implicitHeight: 32
-                        model: [
-                            { value: "base", label: "Base Template" },
-                            { value: "iso", label: "Installer ISO" }
-                        ]
-                        value: dlg.sourceKind
-                        onActivated: function(kind) {
-                            dlg.sourceKind = kind
-                            sourceCombo.currentIndex = 0
-                        }
-                    }
-
-                    OmComboBox {
-                        id: sourceCombo
-                        Layout.fillWidth: true
-                        model: dlg.sources
-                        textRole: "name"
-                        placeholder: dlg.sourceKind === "iso" ? "No installer ISOs imported" : "No base templates imported"
-                        detailFor: function(image) { return image.description || "" }
-                    }
-                }
-            }
-
-            OmField {
                 label: "Mode"
+                hint: dlg.selectedMode === "tiny" ? "Hyprland only · ~400 MB" : "Full Quickshell desktop"
 
                 OmSegmentedControl {
                     Layout.fillWidth: true
                     fill: true
                     model: [
-                        { value: "tiny", label: "Cloud / Tiny" },
-                        { value: "full", label: "Full Desktop" }
+                        { value: "tiny", label: "Tiny" },
+                        { value: "full", label: "Full" }
                     ]
                     value: dlg.selectedMode
                     onActivated: function(mode) { dlg.selectedMode = mode }
@@ -271,58 +215,9 @@ OmDialog {
                 }
             }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                OmField {
-                    Layout.fillWidth: false
-                    Layout.preferredWidth: 180
-                    label: "Username"
-
-                    OmTextField {
-                        id: userField
-                        Layout.fillWidth: true
-                        text: "omarchy"
-                        placeholderText: "omarchy"
-                        onAccepted: dlg.accept()
-                    }
-                }
-
-                OmField {
-                    label: "Password (optional)"
-
-                    OmTextField {
-                        id: passField
-                        Layout.fillWidth: true
-                        echoMode: TextInput.Password
-                        placeholderText: "Passwordless SSH by default"
-                        onAccepted: dlg.accept()
-                    }
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 24
-
-                OmCheckBox {
-                    id: uefiCheck
-                    text: "UEFI firmware"
-                    checked: true
-                }
-
-                OmCheckBox {
-                    id: ephemeralCheck
-                    text: "Disposable scratch instance (--rm)"
-                }
-
-                Item { Layout.fillWidth: true }
-            }
-
             OmDivider { Layout.fillWidth: true }
 
-            // Collapsible Advanced / DevBox section
+            // Collapsible Advanced section (Source, Recipes, Credentials, UEFI, Isolation, Tailscale, Cloud-init)
             Item {
                 Layout.fillWidth: true
                 implicitHeight: 20
@@ -347,7 +242,7 @@ OmDialog {
                     Text {
                         Layout.fillWidth: true
                         Layout.leftMargin: 4
-                        text: "Isolation · Tailscale · Cloud-init"
+                        text: "Image · Recipes · Isolation · Cloud-init"
                         font.family: Theme.uiFont
                         font.pixelSize: 12
                         color: Theme.muted
@@ -369,9 +264,103 @@ OmDialog {
                 visible: dlg.advancedExpanded
                 spacing: 14
 
+                OmField {
+                    label: "Source"
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        OmSegmentedControl {
+                            implicitHeight: 32
+                            model: [
+                                { value: "base", label: "Template" },
+                                { value: "iso", label: "ISO" }
+                            ]
+                            value: dlg.sourceKind
+                            onActivated: function(kind) {
+                                dlg.sourceKind = kind
+                                sourceCombo.currentIndex = 0
+                            }
+                        }
+
+                        OmComboBox {
+                            id: sourceCombo
+                            Layout.fillWidth: true
+                            model: dlg.sources
+                            textRole: "name"
+                            placeholder: dlg.sourceKind === "iso" ? "No installer ISOs imported" : "No base templates imported"
+                            detailFor: function(image) { return image.description || "" }
+                        }
+                    }
+                }
+
+                OmField {
+                    visible: App.recipes.length > 0
+                    label: "Recipes"
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Repeater {
+                            model: App.recipes
+                            delegate: RecipeChip {
+                                required property var modelData
+
+                                text: modelData.title || modelData.name || ""
+                                active: dlg.selectedRecipeName === modelData.name
+                                onClicked: dlg.applyRecipe(modelData)
+
+                                OmToolTip {
+                                    visible: parent.hovered && text.length > 0
+                                    text: modelData.description || ""
+                                }
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    OmField {
+                        Layout.fillWidth: false
+                        Layout.preferredWidth: 160
+                        label: "Username"
+
+                        OmTextField {
+                            id: userField
+                            Layout.fillWidth: true
+                            text: "omarchy"
+                            placeholderText: "omarchy"
+                            onAccepted: dlg.accept()
+                        }
+                    }
+
+                    OmField {
+                        label: "Password (optional)"
+
+                        OmTextField {
+                            id: passField
+                            Layout.fillWidth: true
+                            echoMode: TextInput.Password
+                            placeholderText: "Passwordless SSH & sudo by default"
+                            onAccepted: dlg.accept()
+                        }
+                    }
+                }
+
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 2
+
+                    OmCheckBox {
+                        id: uefiCheck
+                        text: "UEFI firmware (OVMF)"
+                        checked: true
+                    }
 
                     OmCheckBox {
                         id: isolateCheck
@@ -424,8 +413,9 @@ OmDialog {
             onClicked: dlg.reject()
         },
         OmButton {
-            text: "Launch VM"
+            text: dlg.disposableMode ? "Launch Disposable VM" : "Launch VM"
             variant: "primary"
+            tip: "Hold Alt to launch a disposable scratch VM"
             onClicked: dlg.accept()
         }
     ]

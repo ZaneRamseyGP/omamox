@@ -41,6 +41,7 @@ class OmamoxController : public QObject {
 
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
     Q_PROPERTY(bool toastIsError READ toastIsError NOTIFY toastChanged)
+    Q_PROPERTY(bool altHeld READ altHeld NOTIFY altHeldChanged)
 
 public:
     explicit OmamoxController(const QString& hostsConfigPath = QString(),
@@ -74,6 +75,8 @@ public:
 
     QString toastMessage() const { return m_toastMessage; }
     bool toastIsError() const { return m_toastIsError; }
+    bool altHeld() const { return m_altHeld; }
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
     // Host management
     Q_INVOKABLE void selectHost(const QString& id);
@@ -118,6 +121,7 @@ public:
     Q_INVOKABLE QString sshCommandForVm(const QVariantMap& vm) const;
     Q_INVOKABLE QString gliffCommandForVm(const QVariantMap& vm) const;
     Q_INVOKABLE QVariantMap terminalCommand(const QString& vmName, const QString& mode = QStringLiteral("ssh")) const;
+    Q_INVOKABLE QVariantMap desktopSpec(const QString& vmName) const;
     Q_INVOKABLE QString formatBytes(double bytes) const;
 
 signals:
@@ -136,6 +140,7 @@ signals:
     void defaultsChanged();
     void recordingChanged();
     void toastChanged();
+    void altHeldChanged();
     void vmCreated(const QString& name);
     void vmDeleted(const QString& name);
 
@@ -199,6 +204,7 @@ private:
 
     QString m_toastMessage;
     bool m_toastIsError = false;
+    bool m_altHeld = false;
 
     // Must be last so in-flight requests are aborted before controller state is destroyed.
     ApiClient m_api;

@@ -3,9 +3,11 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QKeyEvent>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QProcess>
@@ -77,10 +79,35 @@ OmamoxController::OmamoxController(const QString& hostsConfigPath, bool autoStar
         showToast(m_hostStore.lastError(), true);
     }
 
+    if (auto* guiApp = qApp) {
+        guiApp->installEventFilter(this);
+    }
+
     if (autoStartPolling) {
         refreshAll();
         m_pollTimer.start();
     }
+}
+
+bool OmamoxController::eventFilter(QObject* watched, QEvent* event) {
+    const QEvent::Type t = event->type();
+    if (t == QEvent::KeyPress || t == QEvent::KeyRelease) {
+        auto* ke = static_cast<QKeyEvent*>(event);
+        bool held = (ke->modifiers() & Qt::AltModifier) != 0;
+        if (ke->key() == Qt::Key_Alt) {
+            held = (t == QEvent::KeyPress);
+        }
+        if (held != m_altHeld) {
+            m_altHeld = held;
+            emit altHeldChanged();
+        }
+    } else if (t == QEvent::ApplicationDeactivate || t == QEvent::WindowDeactivate) {
+        if (m_altHeld) {
+            m_altHeld = false;
+            emit altHeldChanged();
+        }
+    }
+    return QObject::eventFilter(watched, event);
 }
 
 void OmamoxController::applyTargetHost() {
@@ -1030,6 +1057,92 @@ QVariantMap OmamoxController::terminalCommand(const QString& vmName, const QStri
 
     out.insert(QStringLiteral("program"), QStringLiteral("ssh"));
     out.insert(QStringLiteral("args"), args);
+    return out;
+}
+
+QVariantMap OmamoxController::desktopSpec(const QString& vmName) const {
+    QVariantMap out;
+    const QVariantMap vm = findVmByName(vmName);
+    if (vm.isEmpty()) {
+        out.insert(QStringLiteral("error"), QStringLiteral("VM not found"));
+        return out;
+    }
+
+    const HostConfig host = m_hostStore.activeHost();
+    const VmSshTarget t = vmSshTarget(vm);
+    const QString osType = vm.value(QStringLiteral("os_type")).toString().toLower();
+    const bool isWindows = osType == QLatin1String("windows") || vm.value(QStringLiteral("windows")).toBool();
+    const bool isoOnly = !vm.value(QStringLiteral("iso")).toString().isEmpty() && vm.value(QStringLiteral("image")).toString().isEmpty();
+    out.insert(QStringLiteral("preferVnc"), isWindows || isoOnly);
+
+    // 1. Gliff over SSH (ssh -T ... gliff-server --stdio --headless) when guest can run Hyprland
+    if (!isWindows) {
+        if (t.useTailscale) {
+            if (!t.tailscaleHost.isEmpty()) {
+                if (t.useTailscaleSsh) {
+                    out.insert(QStringLiteral("gliffProgram"), QStringLiteral("tailscale"));
+                    out.insert(QStringLiteral("gliffArgs"), QStringList{
+                        QStringLiteral("ssh"),
+                        QStringLiteral("%1@%2").arg(t.user, t.tailscaleHost),
+                        QStringLiteral("gliff-server --stdio --headless"),
+                    });
+                } else {
+                    out.insert(QStringLiteral("gliffProgram"), QStringLiteral("ssh"));
+                    out.insert(QStringLiteral("gliffArgs"), QStringList{
+                        QStringLiteral("-T"),
+                        QStringLiteral("-o"), QStringLiteral("BatchMode=yes"),
+                        QStringLiteral("-o"), QStringLiteral("ConnectTimeout=4"),
+                        QStringLiteral("-o"), QStringLiteral("ServerAliveInterval=15"),
+                        QStringLiteral("-o"), QStringLiteral("StrictHostKeyChecking=accept-new"),
+                        QStringLiteral("%1@%2").arg(t.user, t.tailscaleHost),
+                        QStringLiteral("gliff-server --stdio --headless"),
+                    });
+                }
+            }
+        } else {
+            QStringList args{QStringLiteral("-T"), QStringLiteral("-o"), QStringLiteral("BatchMode=yes")};
+            const QString sshCfg = localSshConfigPath();
+            if (QFileInfo::exists(sshCfg)) {
+                args << QStringLiteral("-F") << sshCfg;
+            }
+            args << QStringLiteral("-o") << QStringLiteral("ConnectTimeout=4")
+                 << QStringLiteral("-o") << QStringLiteral("ServerAliveInterval=15")
+                 << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
+                 << QStringLiteral("-o") << QStringLiteral("UserKnownHostsFile=/dev/null")
+                 << QStringLiteral("omamox-%1").arg(vmName)
+                 << QStringLiteral("gliff-server --stdio --headless");
+            out.insert(QStringLiteral("gliffProgram"), QStringLiteral("ssh"));
+            out.insert(QStringLiteral("gliffArgs"), args);
+        }
+    }
+
+    // 2. QEMU VNC fallback: direct local Unix socket or remote daemon /ws/vnc WebSocket
+    if (host.isLocal) {
+        const QString runtimeName = vm.value(QStringLiteral("runtime_name")).toString().trimmed().isEmpty()
+            ? vmName
+            : vm.value(QStringLiteral("runtime_name")).toString().trimmed();
+        QString runRoot = qEnvironmentVariable("OMAMOX_RUNTIME_DIR").trimmed();
+        if (runRoot.isEmpty()) {
+            const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
+            runRoot = xdg.isEmpty()
+                ? QStringLiteral("/tmp/omamox")
+                : QDir(xdg).filePath(QStringLiteral("omamox"));
+        }
+        out.insert(QStringLiteral("vncLocalSocket"),
+                   QDir(runRoot).filePath(QStringLiteral("vms/%1/vnc.sock").arg(runtimeName)));
+    } else if (!host.url.isEmpty()) {
+        QString base = host.url.trimmed();
+        while (base.endsWith(QLatin1Char('/'))) base.chop(1);
+        if (base.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
+            base.replace(0, 8, QStringLiteral("wss://"));
+        } else if (base.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)) {
+            base.replace(0, 7, QStringLiteral("ws://"));
+        }
+        out.insert(QStringLiteral("vncWsUrl"),
+                   QStringLiteral("%1/api/v1/vms/%2/ws/vnc").arg(base, urlEncodeSegment(vmName)));
+        out.insert(QStringLiteral("vncToken"), host.token);
+    }
+
     return out;
 }
 

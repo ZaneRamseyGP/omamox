@@ -1,3 +1,4 @@
+#include "desktop_item.h"
 #include "omamox_controller.h"
 #include "terminal_item.h"
 #include "theme_manager.h"
@@ -17,6 +18,7 @@ int main(int argc, char* argv[]) {
 
     Q_INIT_RESOURCE(qml);
     qmlRegisterType<omamox::TerminalItem>("Omamox", 1, 0, "TerminalView");
+    qmlRegisterType<omamox::DesktopItem>("Omamox", 1, 0, "DesktopView");
 
     omamox::ThemeManager theme;
     omamox::OmamoxController controller;

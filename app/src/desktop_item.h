@@ -1,0 +1,93 @@
+#pragma once
+
+#include "gliff_client.h"
+#include "vnc_client.h"
+
+#include <QColor>
+#include <QImage>
+#include <QPoint>
+#include <QQuickPaintedItem>
+#include <QRectF>
+#include <QString>
+#include <QTimer>
+#include <QVariantMap>
+
+namespace omamox {
+
+class DesktopItem : public QQuickPaintedItem {
+    Q_OBJECT
+    Q_PROPERTY(QColor backgroundColor READ backgroundColor WRITE setBackgroundColor NOTIFY appearanceChanged)
+    Q_PROPERTY(QString backend READ backend NOTIFY stateChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
+    Q_PROPERTY(bool hasFrame READ hasFrame NOTIFY stateChanged)
+    Q_PROPERTY(bool gliffAvailable READ gliffAvailable NOTIFY stateChanged)
+    Q_PROPERTY(bool vncAvailable READ vncAvailable NOTIFY stateChanged)
+
+public:
+    explicit DesktopItem(QQuickItem* parent = nullptr);
+    ~DesktopItem() override;
+
+    QColor backgroundColor() const { return m_bg; }
+    void setBackgroundColor(const QColor& c);
+
+    QString backend() const { return m_backend; }
+    QString statusText() const { return m_statusText; }
+    bool hasFrame() const { return !m_frame.isNull(); }
+    bool gliffAvailable() const { return !m_gliffProgram.isEmpty(); }
+    bool vncAvailable() const { return !m_vncLocalSocket.isEmpty() || !m_vncWsUrl.isEmpty(); }
+
+    Q_INVOKABLE void start(const QVariantMap& spec);
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void reconnect();
+    Q_INVOKABLE void switchBackend(const QString& mode);
+
+    void paint(QPainter* painter) override;
+
+signals:
+    void appearanceChanged();
+    void stateChanged();
+
+protected:
+    void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
+    void hoverMoveEvent(QHoverEvent* ev) override;
+    void mouseMoveEvent(QMouseEvent* ev) override;
+    void mousePressEvent(QMouseEvent* ev) override;
+    void mouseReleaseEvent(QMouseEvent* ev) override;
+    void wheelEvent(QWheelEvent* ev) override;
+    void keyPressEvent(QKeyEvent* ev) override;
+    void keyReleaseEvent(QKeyEvent* ev) override;
+
+private:
+    void startGliff();
+    void startVnc(const QString& fallbackReason = QString());
+    void setState(const QString& backend, const QString& status);
+    QRectF targetRect() const;
+    bool mapPoint(const QPointF& itemPos, double* outX, double* outY) const;
+    uint8_t qtButtonsToVncMask(Qt::MouseButtons buttons) const;
+
+    GliffClient m_gliff;
+    VncClient m_vnc;
+    QTimer m_resizeTimer;
+
+    QColor m_bg{QStringLiteral("#1a1b26")};
+    QImage m_frame;
+    QImage m_cursorShape;
+    QPoint m_cursorHotspot;
+    double m_cursorX = 0.0;
+    double m_cursorY = 0.0;
+    bool m_cursorVisible = false;
+
+    QVariantMap m_spec;
+    QString m_gliffProgram;
+    QStringList m_gliffArgs;
+    QString m_vncLocalSocket;
+    QString m_vncWsUrl;
+    QString m_vncToken;
+    bool m_preferVnc = false;
+    bool m_allowFallback = true;
+
+    QString m_backend = QStringLiteral("idle");
+    QString m_statusText;
+};
+
+} // namespace omamox

@@ -943,12 +943,26 @@ func TestOmarchyCloudSeedAndProvisioning(t *testing.T) {
 		`[ -n "$CURRENT_INSTANCE_ID" ] || [ ! -f /etc/ssh/ssh_host_ed25519_key ]`,
 		"ssh-keygen -q -t ed25519",
 		"for grp in wheel video render seat docker; do",
+		"99-omarchy-permanent-nopasswd-$VM_UID",
+		"cloud-full",
 		"/usr/local/bin/omarchy-cloud-setup || true",
 		`[ "$IS_OMARCHY_CLOUD" != "true" ]`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("BuildProvisionScript missing Omarchy Cloud logic %q:\n%s", want, script)
 		}
+	}
+
+	// Full mode on Cloud sets VM_TINY=false so the script arms ~/.local/state/omarchy/cloud-full.
+	fullScript := BuildProvisionScript(ProvisionOptions{
+		InstanceID:        "iid-cloud-full",
+		Hostname:          "cloud-full",
+		Username:          "omarchy",
+		Mode:              model.ModeFull,
+		PasswordlessLogin: true,
+	})
+	if !strings.Contains(fullScript, "VM_TINY=false") {
+		t.Fatalf("expected VM_TINY=false in full mode script")
 	}
 }
 
