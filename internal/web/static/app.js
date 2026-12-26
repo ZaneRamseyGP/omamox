@@ -1756,7 +1756,7 @@
       if (tab.ws !== ws) return;
       tab.ws = null;
       tab.status = 'disconnected';
-      tab.term.writeln('\r\n\x1b[38;2;247;118;142m● Connection closed.\x1b[0m \x1b[38;2;137;147;184mClick Reconnect or Serial.\x1b[0m');
+      tab.term.writeln('\r\n\x1b[38;2;247;118;142m● Connection closed.\x1b[0m \x1b[38;2;137;147;184mClick Reconnect, or use Serial Rescue if SSH is unreachable.\x1b[0m');
       renderTermTabsList(tab.vmName);
     };
   }
@@ -1817,8 +1817,8 @@
         <div class="term-header">
           <div class="term-header-left">
             <div class="term-tabs-list" id="term-tabs-list"></div>
-            <button type="button" class="btn btn-xs" id="term-add-ssh" title="Open new SSH terminal tab">+ SSH</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="term-add-serial" title="Open or switch to Serial console">Serial</button>
+            <button type="button" class="btn btn-xs" id="term-add-ssh" title="Open new SSH terminal tab">+</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="term-add-serial" title="Fallback serial console (ttyS0) when SSH is unreachable" hidden>Serial Rescue</button>
           </div>
           <div class="term-header-right">
             <button type="button" class="btn btn-ghost btn-xs" id="term-reconnect-btn" title="Reconnect active terminal">↻<span class="hide-mobile"> Reconnect</span></button>
@@ -1944,6 +1944,15 @@
 
     const reconBtn = document.getElementById('term-reconnect-btn');
     if (reconBtn) reconBtn.disabled = store.tabs.length === 0;
+
+    const serialBtn = document.getElementById('term-add-serial');
+    if (serialBtn) {
+      const active = getActiveTermTab(vmName);
+      const vm = getVM(vmName);
+      const vmLive = vm && (vm.state === 'running' || vm.state === 'starting');
+      const sshFailed = active && active.mode === 'ssh' && (active.status === 'error' || active.status === 'disconnected');
+      serialBtn.hidden = !(vmLive && sshFailed);
+    }
   }
 
   function mountActiveTermTab(vmName) {
@@ -1957,10 +1966,10 @@
         <div class="term-empty-state">
           <div class="term-empty-icon">&gt;_</div>
           <div class="term-empty-title">No active terminal sessions</div>
-          <div class="term-empty-sub">Open a managed SSH session or attach directly to the serial console for <code class="mono">${esc(vmName)}</code>.</div>
+          <div class="term-empty-sub">Open a managed SSH terminal for <code class="mono">${esc(vmName)}</code>.</div>
           <div class="term-empty-actions">
-            <button type="button" class="btn btn-primary btn-sm" id="term-empty-ssh">+ SSH</button>
-            <button type="button" class="btn btn-sm" id="term-empty-serial">Serial</button>
+            <button type="button" class="btn btn-primary btn-sm" id="term-empty-ssh">+ New Terminal</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="term-empty-serial" title="Fallback serial console (ttyS0) when SSH is unreachable">Serial Rescue</button>
           </div>
         </div>
       `;
