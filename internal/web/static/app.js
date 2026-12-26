@@ -3867,8 +3867,9 @@
 
     const tag = (document.activeElement?.tagName || '').toLowerCase();
     const inEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || document.activeElement?.isContentEditable;
+    const inInteractiveVM = state.view === 'vm' && (state.vmTab === 'terminal' || state.vmTab === 'screen');
     const inVNC = document.activeElement?.id === 'vnc-canvas';
-    if (inEditable || inVNC) return;
+    if (inEditable || inInteractiveVM || inVNC) return;
 
     if (e.key === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();

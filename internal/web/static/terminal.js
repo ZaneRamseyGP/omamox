@@ -1811,6 +1811,7 @@
 
       this._onMouseDown = (e) => {
         if (Date.now() - this._lastTouchTime < 500) return;
+        e.preventDefault();
         this.focus();
         const { col, row } = this._cellFromMouseEvent(e);
 
