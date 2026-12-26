@@ -222,6 +222,10 @@ func (c *Client) ClearTailscaleKey() (model.TailscaleConfig, error) {
 	return doVal[model.TailscaleConfig](c, false, http.MethodDelete, "/api/v1/tailscale", nil)
 }
 
+func (c *Client) AuthStatus() (AuthStatus, error) {
+	return doVal[AuthStatus](c, false, http.MethodGet, "/api/v1/auth/status", nil)
+}
+
 func (c *Client) AuthQR() (AuthQR, error) {
 	return doVal[AuthQR](c, false, http.MethodGet, "/api/v1/auth/qr", nil)
 }

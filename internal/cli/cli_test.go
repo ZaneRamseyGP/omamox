@@ -59,12 +59,17 @@ func TestParseSharesAndPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	shares, err := parseShares([]string{"code:~/Work", "docs:/tmp/docs:ro"})
+	shares, err := parseShares([]string{"code:~/Work", "docs:/tmp/docs:ro", "~/Work", "/tmp/My Project:ro", "~/sub/Work"})
 	if err != nil {
 		t.Fatalf("parseShares: %v", err)
 	}
 	wantWork := filepath.Join(home, "Work")
-	if len(shares) != 2 || shares[0].Tag != "code" || shares[0].HostPath != wantWork || shares[0].ReadOnly || !shares[1].ReadOnly {
+	if len(shares) != 5 ||
+		shares[0].Tag != "code" || shares[0].HostPath != wantWork || shares[0].ReadOnly ||
+		!shares[1].ReadOnly ||
+		shares[2].Tag != "work" || shares[2].HostPath != wantWork || shares[2].ReadOnly ||
+		shares[3].Tag != "my-project" || shares[3].HostPath != "/tmp/My Project" || !shares[3].ReadOnly ||
+		shares[4].Tag != "work-2" {
 		t.Fatalf("unexpected shares: %+v (want %s)", shares, wantWork)
 	}
 
@@ -461,9 +466,16 @@ func TestTokenCommand(t *testing.T) {
 func TestSSHRejectsRemoteAddr(t *testing.T) {
 	cfg := config.Config{ListenAddr: "127.0.0.1:8090"}
 	client := api.NewClient(cfg, "http://remote.example:8090")
-	err := cmdSSH("http://remote.example:8090", client, []string{"dev1"})
+	err := cmdSSH(cfg, "http://remote.example:8090", client, []string{"dev1"})
 	if err == nil || !strings.Contains(err.Error(), "Web UI Terminal") {
 		t.Fatalf("expected remote addr rejection with hint, got: %v", err)
+	}
+	// --serial delegates to console (which also rejects remote addr)
+	for _, args := range [][]string{{"--serial", "dev1"}, {"dev1", "--serial"}} {
+		err := cmdSSH(cfg, "http://remote.example:8090", client, args)
+		if err == nil || !strings.Contains(err.Error(), "serial.sock") {
+			t.Fatalf("cmdSSH(%v) expected console delegation error, got: %v", args, err)
+		}
 	}
 }
 
@@ -549,6 +561,7 @@ func TestVersionCommandAndFlag(t *testing.T) {
 
 func TestKeysCLICommands(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
 	cfg := config.Config{
 		DataDir:    filepath.Join(tmp, "data"),
 		RuntimeDir: filepath.Join(tmp, "run"),
@@ -734,6 +747,12 @@ func TestNewCLICommands(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(model.VM{Name: "scratch-run", State: model.StateRunning, Mode: model.ModeTiny})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run/ssh-ready":
 			_ = json.NewEncoder(w).Encode(api.SSHReadyStatus{Ready: true, Host: "127.0.0.1", Port: 22201})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run/gliff":
+			_ = json.NewEncoder(w).Encode(model.GliffInfo{GliffAvailable: true, SSHAlias: "omamox-scratch-run"})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/scratch-run/stop":
+			_ = json.NewEncoder(w).Encode(model.VM{Name: "scratch-run", State: model.StateStopped})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/scratch-run":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/scratch-run/gliff":
 			_ = json.NewEncoder(w).Encode(model.GliffInfo{GliffAvailable: true, Launched: true, SSHAlias: "omamox-scratch-run"})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/dev1/clone":
@@ -888,12 +907,20 @@ func TestNewCLICommands(t *testing.T) {
 		t.Fatalf("cmdShutdown: out=%q called=%v err=%v", out, shutdownCalled, err)
 	}
 
-	// 11. run --rm --gliff
+	// 11. run --rm --gliff (runs gliff foreground, waits for exit, then cleans up)
+	origGliffRunner := runVMGliffForeground
+	var gliffAlias string
+	runVMGliffForeground = func(ctx context.Context, info *model.GliffInfo, headless bool) error {
+		gliffAlias = info.SSHAlias
+		return nil
+	}
+	defer func() { runVMGliffForeground = origGliffRunner }()
+
 	out, err = captureStdout(t, func() error {
 		return cmdRun("", client, []string{"scratch-run", "--rm", "--gliff", "--gpu"})
 	})
-	if err != nil || !lastCreateReq.Ephemeral || !lastCreateReq.GPUAccel || !strings.Contains(out, "Launched Gliff -> omamox-scratch-run") {
-		t.Fatalf("cmdRun --rm --gliff: out=%q req=%+v err=%v", out, lastCreateReq, err)
+	if err != nil || !lastCreateReq.Ephemeral || !lastCreateReq.GPUAccel || gliffAlias != "omamox-scratch-run" || !strings.Contains(out, "Launched Gliff -> omamox-scratch-run") {
+		t.Fatalf("cmdRun --rm --gliff: out=%q alias=%q req=%+v err=%v", out, gliffAlias, lastCreateReq, err)
 	}
 }
 
@@ -920,6 +947,13 @@ func TestRunEphemeralCleanupOnCancelAndError(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(model.VM{Name: req.Name, State: model.StateRunning, Ephemeral: req.Ephemeral, Mode: req.Mode, Preset: req.Preset})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/vms/") && strings.HasSuffix(r.URL.Path, "/ssh-ready"):
 			_ = json.NewEncoder(w).Encode(api.SSHReadyStatus{Ready: sshReady})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/gliff"):
+			if failGliff {
+				http.Error(w, `{"error":"gliff crashed"}`, http.StatusInternalServerError)
+				return
+			}
+			name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/vms/"), "/gliff")
+			_ = json.NewEncoder(w).Encode(model.GliffInfo{GliffAvailable: true, SSHAlias: "omamox-" + name})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/vms/"):
 			if !vmExists {
 				http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
@@ -977,7 +1011,7 @@ func TestRunEphemeralCleanupOnCancelAndError(t *testing.T) {
 	sshReady, failGliff = true, true
 	mu.Unlock()
 	if err := cmdRunWithContext(context.Background(), "", client, []string{"scratch-gliff-err", "--rm", "--gliff"}); err == nil {
-		t.Fatal("expected error when LaunchGliff fails")
+		t.Fatal("expected error when GliffInfo fails")
 	}
 	mu.Lock()
 	gotStops = append([]string(nil), forceStops...)
@@ -985,5 +1019,213 @@ func TestRunEphemeralCleanupOnCancelAndError(t *testing.T) {
 	mu.Unlock()
 	if len(gotStops) != 1 || gotStops[0] != "scratch-gliff-err" || len(gotDeletes) != 1 || gotDeletes[0] != "scratch-gliff-err" {
 		t.Fatalf("expected force stop & delete of scratch-gliff-err, got stops=%v deletes=%v", gotStops, gotDeletes)
+	}
+
+	// 3. Foreground --rm --gliff waits until Gliff closes, then destroys disposable VM immediately.
+	origRunner := runVMGliffForeground
+	gliffEntered := make(chan struct{})
+	closeGliff := make(chan struct{})
+	runVMGliffForeground = func(ctx context.Context, info *model.GliffInfo, headless bool) error {
+		close(gliffEntered)
+		<-closeGliff
+		return nil
+	}
+	defer func() { runVMGliffForeground = origRunner }()
+
+	mu.Lock()
+	forceStops, deletes = nil, nil
+	sshReady, failGliff = true, false
+	mu.Unlock()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- cmdRunWithContext(context.Background(), "", client, []string{"scratch-gliff-fg", "--rm", "--gliff"})
+	}()
+
+	<-gliffEntered
+	// While Gliff window is still open, VM must NOT be deleted yet.
+	time.Sleep(40 * time.Millisecond)
+	mu.Lock()
+	earlyDeletes := len(deletes)
+	mu.Unlock()
+	if earlyDeletes != 0 {
+		t.Fatalf("expected VM kept alive while foreground Gliff is open, got %d deletes", earlyDeletes)
+	}
+
+	// Close Gliff window -> cmdRun immediately destroys the ephemeral VM.
+	close(closeGliff)
+	if err := <-runDone; err != nil {
+		t.Fatalf("cmdRun --rm --gliff foreground: %v", err)
+	}
+	mu.Lock()
+	gotDeletes = append([]string(nil), deletes...)
+	mu.Unlock()
+	if len(gotDeletes) != 1 || gotDeletes[0] != "scratch-gliff-fg" {
+		t.Fatalf("expected ephemeral VM deleted on Gliff exit, got deletes=%v", gotDeletes)
+	}
+}
+
+func TestV1OpenPanelStatusAndShortcuts(t *testing.T) {
+	t.Setenv("OMAMOX_TOKEN", "")
+	t.Setenv("OMAMOX_ADDR", "")
+
+	// Use short temp dir so Unix socket path fits within 108 bytes.
+	root, err := os.MkdirTemp("", "omxcli-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	cfg := config.Config{
+		DataDir:    filepath.Join(root, "data"),
+		RuntimeDir: filepath.Join(root, "run"),
+		ListenAddr: "127.0.0.1:0",
+		SocketPath: filepath.Join(root, "run", "omamoxd.sock"),
+	}
+
+	// 1. panel-status when daemon is stopped -> {"daemon_running":false} with exit 0
+	out, err := captureStdout(t, func() error {
+		return cmdPanelStatus(cfg, "", api.NewClient(cfg, ""), []string{"--json"})
+	})
+	if err != nil {
+		t.Fatalf("cmdPanelStatus offline: %v", err)
+	}
+	var off map[string]any
+	if err := json.Unmarshal([]byte(out), &off); err != nil || off["daemon_running"] != false {
+		t.Fatalf("expected daemon_running=false JSON, got %q err=%v", out, err)
+	}
+
+	// 2. open when daemon stopped and no systemctl service -> helpful hint
+	emptyBin := t.TempDir()
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", emptyBin)
+	if err := cmdOpen(cfg, "", "", func() *api.Client { return api.NewClient(cfg, "") }, []string{"--print"}); err == nil || !strings.Contains(err.Error(), "omamox daemon") {
+		t.Fatalf("expected daemon hint when stopped, got: %v", err)
+	}
+	t.Setenv("PATH", origPath)
+
+	// 3. Start a real lightweight API server on a real Unix socket + TCP listener
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freePortAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	cfg.ListenAddr = freePortAddr
+	mgr, err := manager.New(cfg)
+	if err != nil {
+		t.Fatalf("manager.New: %v", err)
+	}
+	defer mgr.Close()
+
+	baseFile := filepath.Join(root, "base.qcow2")
+	if err := os.WriteFile(baseFile, []byte("mock-base"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ImportImage(model.ImportImageRequest{Name: "base", SourcePath: baseFile, TinyReady: true, Copy: true}); err != nil {
+		t.Fatalf("ImportImage: %v", err)
+	}
+
+	tok, err := api.EnsureAPIToken(cfg.APITokenPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := api.NewServer(mgr, nil)
+	srv.SetToken(tok)
+	ctx, cancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.ListenAndServe(ctx) }()
+	defer func() {
+		cancel()
+		<-srvDone
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !dialUnixSocketReady(cfg.SocketPath) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !dialUnixSocketReady(cfg.SocketPath) {
+		t.Fatalf("unix socket %s did not become ready", cfg.SocketPath)
+	}
+
+	// Verify open --print discovers daemon's real ListenAddr even when client cfg has default port!
+	clientCfg := cfg
+	clientCfg.ListenAddr = config.DefaultListenAddr
+	mkClient := func() *api.Client { return api.NewClient(clientCfg, "") }
+
+	gotURL, err := captureStdout(t, func() error {
+		return cmdOpen(clientCfg, "", "", mkClient, []string{"--print"})
+	})
+	wantBase := "http://" + freePortAddr + "/#unlock=" + tok
+	if err != nil || strings.TrimSpace(gotURL) != wantBase {
+		t.Fatalf("open --print: got %q want %q err=%v", strings.TrimSpace(gotURL), wantBase, err)
+	}
+
+	gotNewURL, err := captureStdout(t, func() error {
+		return cmdOpen(clientCfg, "", "", mkClient, []string{"--new", "--print"})
+	})
+	if err != nil || strings.TrimSpace(gotNewURL) != wantBase+"&next=new" {
+		t.Fatalf("open --new --print: got %q err=%v", strings.TrimSpace(gotNewURL), err)
+	}
+
+	gotVMURL, err := captureStdout(t, func() error {
+		return cmdOpen(clientCfg, "", "", mkClient, []string{"dev1", "--print"})
+	})
+	if err != nil || strings.TrimSpace(gotVMURL) != wantBase+"&next=vm/dev1/terminal" {
+		t.Fatalf("open dev1 --print: got %q err=%v", strings.TrimSpace(gotVMURL), err)
+	}
+
+	// 4. panel-status when daemon is running -> compact JSON with daemon_running:true, vms, pool, host, has_base_image:true
+	psOut, err := captureStdout(t, func() error {
+		return cmdPanelStatus(clientCfg, "", mkClient(), nil)
+	})
+	if err != nil {
+		t.Fatalf("cmdPanelStatus online: %v", err)
+	}
+	var ps panelStatusPayload
+	if err := json.Unmarshal([]byte(psOut), &ps); err != nil {
+		t.Fatalf("decode panel-status: %v (%q)", err, psOut)
+	}
+	if !ps.DaemonRunning || !ps.HasBaseImage || ps.DefaultBaseImage != "base" || ps.Pool == nil || ps.Host == nil || ps.VMs == nil {
+		t.Fatalf("unexpected panel-status payload: %+v", ps)
+	}
+
+	// 5. --full and --size s|m|l shortcuts + conflict checks
+	var gotReq model.CreateVMRequest
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms" {
+			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(model.VM{Name: gotReq.Name, Mode: gotReq.Mode, Preset: gotReq.Preset, State: model.StateStopped})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockSrv.Close()
+	mockClient := api.NewClient(cfg, mockSrv.URL)
+
+	if _, err := captureStdout(t, func() error {
+		return cmdNew(mockClient, []string{"desk1", "--full", "--size", "l", "--no-start"})
+	}); err != nil || gotReq.Mode != "full" || gotReq.Preset != "large" {
+		t.Fatalf("cmdNew --full --size l: req=%+v err=%v", gotReq, err)
+	}
+	if err := cmdNew(mockClient, []string{"bad1", "--full", "--mode", "tiny"}); err == nil {
+		t.Fatal("expected error for --full with --mode tiny")
+	}
+	if err := cmdNew(mockClient, []string{"bad2", "--size", "m", "--preset", "small"}); err == nil {
+		t.Fatal("expected error for --size with --preset")
+	}
+	if err := cmdNew(mockClient, []string{"bad3", "--size", "xxl"}); err == nil {
+		t.Fatal("expected error for invalid --size")
+	}
+
+	// 6. daemon doctor subcommand works
+	docOut, err := captureStdout(t, func() error {
+		return cmdDaemon(clientCfg, "", "", mkClient, []string{"doctor", "--json"})
+	})
+	if err != nil || !strings.Contains(docOut, `"name"`) {
+		t.Fatalf("daemon doctor --json: out=%q err=%v", docOut, err)
 	}
 }

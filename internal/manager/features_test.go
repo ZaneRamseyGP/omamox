@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,8 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"omamox/internal/config"
 	"omamox/internal/model"
 	"omamox/internal/qemu"
+	"omamox/internal/sshkeys"
 )
 
 func waitPullJobDone(t *testing.T, m *Manager, id string) *model.PullJob {
@@ -907,5 +911,215 @@ func TestStopAllVMsGracefulAndStandbyDrain(t *testing.T) {
 	// Saved pool target must remain 1 (not wiped to 0!)
 	if st := m.PoolStatus(); st.Target != 1 {
 		t.Fatalf("expected StopAllVMs to preserve pool target=1, got %d", st.Target)
+	}
+}
+
+func TestAutoAuthorizeHostSSHKeyFirstBoot(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := sshkeys.MarshalAuthorizedKey(pub, "dhh@omarchy")
+	hostKeyFP := sshkeys.FingerprintFromPublicKey(pub)
+
+	root := t.TempDir()
+	cfg := config.Config{
+		DataDir:    filepath.Join(root, "data"),
+		RuntimeDir: filepath.Join(root, "run"),
+		ListenAddr: "127.0.0.1:0",
+		SocketPath: filepath.Join(root, "run", "omamoxd.sock"),
+	}
+	ops := defaultBackendOps()
+	ops.ensureSSHInclude = func(string) error { return nil }
+	ops.hostSSHKey = func() string { return hostKeyLine + "\n" }
+
+	// 1. First boot with no authorized_keys.json auto-authorizes host key as "Host Key" (0600)
+	m1, err := newWithOps(cfg, ops)
+	if err != nil {
+		t.Fatalf("first boot newWithOps: %v", err)
+	}
+	keys := m1.ListAuthorizedSSHKeys()
+	if len(keys) != 1 || keys[0].Label != "Host Key" || keys[0].Fingerprint != hostKeyFP {
+		_ = m1.Close()
+		t.Fatalf("expected auto-authorized Host Key, got %+v", keys)
+	}
+	if fi, err := os.Stat(cfg.AuthorizedKeysPath()); err != nil || fi.Mode().Perm() != 0o600 {
+		_ = m1.Close()
+		t.Fatalf("expected 0600 authorized_keys.json, got %v err=%v", fi, err)
+	}
+
+	// 2. User intentionally deletes all keys -> next restart must NOT re-add Host Key
+	if err := m1.DeleteAuthorizedSSHKey("Host Key"); err != nil {
+		_ = m1.Close()
+		t.Fatalf("DeleteAuthorizedSSHKey: %v", err)
+	}
+	_ = m1.Close()
+
+	m2, err := newWithOps(cfg, ops)
+	if err != nil {
+		t.Fatalf("second boot newWithOps: %v", err)
+	}
+	defer m2.Close()
+	if got := m2.ListAuthorizedSSHKeys(); len(got) != 0 {
+		t.Fatalf("expected cleared authorized_keys.json preserved on restart, got %+v", got)
+	}
+
+	// 3. Invalid host key is ignored gracefully on first boot
+	badRoot := t.TempDir()
+	badCfg := config.Config{
+		DataDir:    filepath.Join(badRoot, "data"),
+		RuntimeDir: filepath.Join(badRoot, "run"),
+		ListenAddr: "127.0.0.1:0",
+		SocketPath: filepath.Join(badRoot, "run", "omamoxd.sock"),
+	}
+	badOps := ops
+	badOps.hostSSHKey = func() string { return "not-a-valid-ssh-key\n" }
+	m3, err := newWithOps(badCfg, badOps)
+	if err != nil {
+		t.Fatalf("invalid host key should not fail startup: %v", err)
+	}
+	defer m3.Close()
+	if got := m3.ListAuthorizedSSHKeys(); len(got) != 0 {
+		t.Fatalf("expected 0 keys for invalid host key, got %+v", got)
+	}
+}
+
+func TestAutoNameEphemeralAndAutoGPUForFullMode(t *testing.T) {
+	m, env := newTestManager(t)
+
+	// 1. Empty name with Ephemeral=true auto-generates scratch-<4hex>
+	vm1, err := m.CreateVM(model.CreateVMRequest{Ephemeral: true, Mode: model.ModeTiny})
+	if err != nil {
+		t.Fatalf("CreateVM ephemeral unnamed: %v", err)
+	}
+	if !strings.HasPrefix(vm1.Name, "scratch-") || len(vm1.Name) != len("scratch-")+4 {
+		t.Fatalf("expected scratch-<4hex>, got %q", vm1.Name)
+	}
+	if _, err := hex.DecodeString(strings.TrimPrefix(vm1.Name, "scratch-")); err != nil {
+		t.Fatalf("expected hex suffix in %q: %v", vm1.Name, err)
+	}
+
+	// Non-ephemeral empty name is still rejected
+	if _, err := m.CreateVM(model.CreateVMRequest{Ephemeral: false}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for non-ephemeral empty name, got %v", err)
+	}
+
+	// 2. Full mode auto-enables GPUAccel only when caps.GPUAccelAvailable is true
+	vmFullNoCaps, err := m.CreateVM(model.CreateVMRequest{Name: "full-nocaps", Mode: model.ModeFull})
+	if err != nil {
+		t.Fatalf("CreateVM full-nocaps: %v", err)
+	}
+	if vmFullNoCaps.GPUAccel {
+		t.Fatalf("expected GPUAccel=false when GPUAccelAvailable=false")
+	}
+
+	env.mu.Lock()
+	env.gpuAccelAvailable = true
+	env.mu.Unlock()
+
+	vmFullAuto, err := m.CreateVM(model.CreateVMRequest{Name: "full-autogpu", Mode: model.ModeFull})
+	if err != nil {
+		t.Fatalf("CreateVM full-autogpu: %v", err)
+	}
+	if !vmFullAuto.GPUAccel {
+		t.Fatalf("expected GPUAccel=true automatically for full mode when GPUAccelAvailable=true")
+	}
+
+	vmTinyNoGPU, err := m.CreateVM(model.CreateVMRequest{Name: "tiny-nogpu", Mode: model.ModeTiny})
+	if err != nil {
+		t.Fatalf("CreateVM tiny-nogpu: %v", err)
+	}
+	if vmTinyNoGPU.GPUAccel {
+		t.Fatalf("expected GPUAccel=false for tiny mode even when GPUAccelAvailable=true")
+	}
+}
+
+func TestSealVMAutoPrepRunningAndUnresponsiveQGA(t *testing.T) {
+	m, env := newTestManager(t)
+
+	// 1. Running VM with responsive QGA: auto-prep via GuestExec -> graceful QGA shutdown -> seal!
+	vm, err := m.CreateVM(model.CreateVMRequest{Name: "live-tpl", StartNow: true})
+	if err != nil {
+		t.Fatalf("CreateVM live-tpl: %v", err)
+	}
+	paths := m.VMPaths(vm.Name)
+	env.mu.Lock()
+	env.guestShutdownFn = func(sockPath, mode string) error {
+		if sockPath != paths.QGASock || mode != "powerdown" {
+			return errors.New("unexpected shutdown args")
+		}
+		env.mu.Lock()
+		env.alivePIDs[vm.PID] = false
+		if ln := env.liveQMP[paths.QMPSock]; ln != nil {
+			_ = ln.Close()
+			delete(env.liveQMP, paths.QMPSock)
+		}
+		env.mu.Unlock()
+		return nil
+	}
+	env.mu.Unlock()
+
+	img, err := m.SealVM(vm.Name, model.SealVMRequest{
+		ImageName:   "auto-base",
+		Description: "Auto-prepped base",
+		TinyReady:   true,
+	})
+	if err != nil {
+		t.Fatalf("SealVM running with QGA: %v", err)
+	}
+	if img.Name != "auto-base" || img.Kind != model.ImageKindBase {
+		t.Fatalf("unexpected sealed image: %+v", img)
+	}
+	env.mu.Lock()
+	execCalls := append([]mockGuestExecCall(nil), env.guestExecCalls...)
+	shutCalls := append([]string(nil), env.guestShutdownCalls...)
+	env.mu.Unlock()
+	if len(execCalls) != 1 || execCalls[0].Path != "/bin/bash" {
+		t.Fatalf("expected 1 auto-prep GuestExec bash call, got %+v", execCalls)
+	}
+	script := execCalls[0].Stdin
+	for _, want := range []string{"omamox-firstboot", "omamox-firstboot.service", "tailscaled.state", "ssh_host_*", "/etc/machine-id", "sync"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("auto-prep script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "pacman -S --needed --noconfirm qemu-guest-agent") || strings.Contains(script, "mkinitcpio") {
+		t.Fatalf("auto-prep script should not run top-level pacman -S or mkinitcpio")
+	}
+	if len(shutCalls) != 1 || shutCalls[0] != "powerdown" {
+		t.Fatalf("expected graceful QGA powerdown after auto-prep, got %v", shutCalls)
+	}
+	afterVM, err := m.GetVM(vm.Name)
+	if err != nil || afterVM.State != model.StateStopped {
+		t.Fatalf("expected sealed VM stopped after auto-seal, got %+v err=%v", afterVM, err)
+	}
+
+	// 2. Running VM with unresponsive QGA fails with ErrConflict and leaves VM running
+	vm2, err := m.CreateVM(model.CreateVMRequest{Name: "no-qga-tpl", StartNow: true})
+	if err != nil {
+		t.Fatalf("CreateVM no-qga-tpl: %v", err)
+	}
+	env.mu.Lock()
+	env.guestPingErr = errors.New("qga timeout")
+	env.mu.Unlock()
+	if _, err := m.SealVM(vm2.Name, model.SealVMRequest{ImageName: "no-qga-base"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict when QGA is unresponsive, got %v", err)
+	}
+	if st, err := m.GetVM(vm2.Name); err != nil || st.State != model.StateRunning {
+		t.Fatalf("expected VM still running after QGA ping failure, got %+v err=%v", st, err)
+	}
+
+	// 3. Running VM where GuestExec returns non-zero fails without shutting down VM
+	env.mu.Lock()
+	env.guestPingErr = nil
+	env.guestExecFn = func(sockPath, path string, args []string, stdin []byte) (int, string, string, error) {
+		return 1, "", "prep failed\n", nil
+	}
+	env.mu.Unlock()
+	if _, err := m.SealVM(vm2.Name, model.SealVMRequest{ImageName: "fail-prep-base"}); err == nil || !strings.Contains(err.Error(), "prep failed") {
+		t.Fatalf("expected auto-prep exit error, got %v", err)
+	}
+	if st, err := m.GetVM(vm2.Name); err != nil || st.State != model.StateRunning {
+		t.Fatalf("expected VM still running after prep failure, got %+v err=%v", st, err)
 	}
 }

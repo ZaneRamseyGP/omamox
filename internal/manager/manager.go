@@ -216,6 +216,7 @@ func newWithOps(cfg config.Config, ops backendOps) (*Manager, error) {
 	}
 	m.poolCfg = m.loadPoolConfig()
 	m.authKeys = m.loadAuthorizedSSHKeys()
+	m.maybeAutoAuthorizeHostSSHKey()
 
 	m.reconcileAll()
 	_ = m.syncSSHConfig()
@@ -436,6 +437,37 @@ func (m *Manager) loadAuthorizedSSHKeys() []model.AuthorizedSSHKey {
 		return []model.AuthorizedSSHKey{}
 	}
 	return keys
+}
+
+// maybeAutoAuthorizeHostSSHKey saves the host's default SSH public key (e.g. ~/.ssh/id_ed25519.pub)
+// as "Host Key" on first boot when authorized_keys.json does not yet exist on disk.
+// It never overrides an existing file (including one the user intentionally emptied).
+func (m *Manager) maybeAutoAuthorizeHostSSHKey() {
+	if _, err := os.Stat(m.cfg.AuthorizedKeysPath()); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	raw := m.hostDefaultSSHKey()
+	if raw == "" {
+		return
+	}
+	kt, canonical, fp, _, err := sshkeys.ParsePublicKey(raw)
+	if err != nil {
+		return
+	}
+	entry := model.AuthorizedSSHKey{
+		ID:          randomAuthorizedKeyID(nil),
+		Label:       "Host Key",
+		KeyType:     kt,
+		PublicKey:   canonical,
+		Fingerprint: fp,
+		AddedAt:     time.Now().UTC(),
+	}
+	m.authKeysMu.Lock()
+	defer m.authKeysMu.Unlock()
+	if err := m.saveAuthorizedSSHKeysLocked([]model.AuthorizedSSHKey{entry}); err != nil {
+		return
+	}
+	m.authKeys = []model.AuthorizedSSHKey{entry}
 }
 
 func (m *Manager) saveAuthorizedSSHKeysLocked(keys []model.AuthorizedSSHKey) error {
@@ -2164,7 +2196,9 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	return &cloned, nil
 }
 
-// SealVM flattens a stopped (or confirmed-dead error) VM's disk into a compressed standalone base template image.
+// SealVM flattens a stopped (or confirmed-dead error) VM's disk into a compressed standalone base
+// template image. If the VM is currently running and qemu-guest-agent responds, SealVM automatically
+// runs guest first-boot prep & identity cleanup via GuestExec and gracefully shuts down the VM first.
 func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, error) {
 	imgName := strings.TrimSpace(req.ImageName)
 	if err := validateName(imgName, "image_name"); err != nil {
@@ -2179,12 +2213,6 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 		return nil, err
 	}
 	vm = m.reconcileAndPublishLocked(vm)
-	if vm.State != model.StateStopped && vm.State != model.StateError {
-		return nil, fmt.Errorf("%w: stop VM %q before sealing it into a base image", ErrConflict, name)
-	}
-	if vm.PID > 0 && m.ops.processAlive(vm.PID, vm.EffectiveRuntimeName()) {
-		return nil, fmt.Errorf("%w: VM %q process is still alive; stop it before sealing", ErrConflict, name)
-	}
 
 	m.catMu.Lock()
 	if _, err := m.store.GetImage(imgName); err == nil {
@@ -2206,6 +2234,38 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 			m.catMu.Unlock()
 		}
 	}()
+
+	if vm.State == model.StateRunning {
+		paths := m.vmPathsFor(vm)
+		if err := m.guestPing(paths.QGASock, 3*time.Second); err != nil {
+			return nil, fmt.Errorf("%w: VM %q is running and qemu-guest-agent is not responding (%v); stop VM before sealing", ErrConflict, name, err)
+		}
+		exitCode, _, stderr, execErr := m.guestExec(
+			paths.QGASock,
+			"/bin/bash",
+			[]string{"-s"},
+			[]byte(sealAutoPrepScript()),
+			60*time.Second,
+		)
+		if execErr != nil {
+			return nil, fmt.Errorf("auto-prep guest %q before sealing: %w", name, execErr)
+		}
+		if exitCode != 0 {
+			return nil, fmt.Errorf("auto-prep guest %q exited with code %d: %s", name, exitCode, strings.TrimSpace(stderr))
+		}
+		stopped, err := m.stopVMLocked(name, false, false)
+		if err != nil {
+			return nil, fmt.Errorf("gracefully shut down %q after auto-prep: %w", name, err)
+		}
+		vm = stopped
+	}
+
+	if vm.State != model.StateStopped && vm.State != model.StateError {
+		return nil, fmt.Errorf("%w: stop VM %q before sealing it into a base image", ErrConflict, name)
+	}
+	if vm.PID > 0 && m.ops.processAlive(vm.PID, vm.EffectiveRuntimeName()) {
+		return nil, fmt.Errorf("%w: VM %q process is still alive; stop it before sealing", ErrConflict, name)
+	}
 
 	destPath := filepath.Join(m.cfg.ImagesDir(), imgName+".qcow2")
 	if err := m.ops.convertToBase(m.vmPathsFor(vm).Disk, destPath); err != nil {
@@ -2249,6 +2309,57 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 	m.emit("image.updated", "", img)
 	m.wakePool()
 	return img, nil
+}
+
+// sealAutoPrepScript builds the non-interactive root guest prep & identity cleanup
+// script executed via qemu-guest-agent before sealing a running VM into a base template.
+func sealAutoPrepScript() string {
+	lines := strings.Split(qemu.GoldenImagePrepScript(), "\n")
+	out := make([]string, 0, len(lines)+4)
+	inHeredoc := false
+	skipMkinitcpio := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if inHeredoc {
+			out = append(out, line)
+			if trimmed == "EOF" {
+				inHeredoc = false
+			}
+			continue
+		}
+		if strings.Contains(line, "<<'EOF'") {
+			inHeredoc = true
+			out = append(out, strings.ReplaceAll(line, "| sudo tee", "| tee"))
+			continue
+		}
+		if strings.HasPrefix(trimmed, "sudo pacman -S ") {
+			continue
+		}
+		if strings.Contains(trimmed, "command -v mkinitcpio") {
+			skipMkinitcpio = true
+			continue
+		}
+		if skipMkinitcpio {
+			if trimmed == "fi" {
+				skipMkinitcpio = false
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "echo \"Ready!") {
+			continue
+		}
+		clean := strings.ReplaceAll(line, "| sudo tee", "| tee")
+		if idx := strings.Index(clean, "sudo "); idx >= 0 && strings.TrimSpace(clean[:idx]) == "" {
+			clean = clean[:idx] + clean[idx+len("sudo "):]
+		}
+		if strings.HasPrefix(strings.TrimSpace(clean), "systemctl enable ") {
+			clean = "systemctl enable omamox-firstboot.service omamox-tailscale.service qemu-guest-agent.service 2>/dev/null || true\n" +
+				"systemctl enable sshd.service 2>/dev/null || true"
+		}
+		out = append(out, clean)
+	}
+	out = append(out, "sync")
+	return strings.Join(out, "\n") + "\n"
 }
 
 // VMLogs returns the last N lines of a VM's QEMU log file (clamped to 2000 lines).

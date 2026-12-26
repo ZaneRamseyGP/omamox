@@ -60,6 +60,7 @@ type mockEnv struct {
 	gliffBin           string
 	gliffInvoked       [][]string
 	sshIncludeCalls    int
+	gpuAccelAvailable  bool
 }
 
 func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
@@ -90,13 +91,18 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 
 	ops := backendOps{
 		detect: func() qemu.Capabilities {
+			env.mu.Lock()
+			gpuAvail := env.gpuAccelAvailable
+			gliffBin := env.gliffBin
+			env.mu.Unlock()
 			return qemu.Capabilities{
-				QEMUBinary:     "/usr/bin/qemu-system-x86_64",
-				QEMUVersion:    "QEMU emulator version 9.1.0",
-				DefaultMachine: "pc-q35-9.1",
-				QEMUImgBinary:  "/usr/bin/qemu-img",
-				GliffBinary:    env.gliffBin,
-				KVM:            true,
+				QEMUBinary:        "/usr/bin/qemu-system-x86_64",
+				QEMUVersion:       "QEMU emulator version 9.1.0",
+				DefaultMachine:    "pc-q35-9.1",
+				QEMUImgBinary:     "/usr/bin/qemu-img",
+				GliffBinary:       gliffBin,
+				KVM:               true,
+				GPUAccelAvailable: gpuAvail,
 			}
 		},
 		detectHostTailscale: func() qemu.HostTailscaleStatus {
@@ -328,6 +334,7 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 			env.sshIncludeCalls++
 			return nil
 		},
+		hostSSHKey: func() string { return "" },
 	}
 
 	m, err := newWithOps(cfg, ops)

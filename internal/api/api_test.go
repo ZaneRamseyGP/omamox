@@ -1484,13 +1484,16 @@ func TestTCPTokenAuthCookieLoginLogoutAndUnixExempt(t *testing.T) {
 		t.Fatalf("expected cleared cookie on logout: status=%d cookies=%+v", resp.StatusCode, logoutCookies)
 	}
 
-	// 8. Unix socket handler is exempt from token auth and reports auth_required=false
+	// 8. Unix socket handler is exempt from token auth and reports auth_required=false + listen_addr
 	unixRec := httptest.NewRecorder()
 	srv.unixHandler().ServeHTTP(unixRec, httptest.NewRequest(http.MethodGet, "http://omamox.local/api/v1/auth/status", nil))
 	var unixSt AuthStatus
 	_ = json.NewDecoder(unixRec.Body).Decode(&unixSt)
-	if unixRec.Code != http.StatusOK || unixSt.AuthRequired || !unixSt.Authenticated {
+	if unixRec.Code != http.StatusOK || unixSt.AuthRequired || !unixSt.Authenticated || unixSt.ListenAddr == "" {
 		t.Fatalf("unexpected unix auth status: code=%d %+v", unixRec.Code, unixSt)
+	}
+	if st.ListenAddr != "" {
+		t.Fatalf("TCP auth status should not expose listen_addr, got %q", st.ListenAddr)
 	}
 	unixHostRec := httptest.NewRecorder()
 	srv.unixHandler().ServeHTTP(unixHostRec, httptest.NewRequest(http.MethodGet, "http://omamox.local/api/v1/host", nil))

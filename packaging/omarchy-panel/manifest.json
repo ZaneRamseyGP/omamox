@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "dhh.omamox",
+  "name": "Omamox",
+  "version": "1.0.0",
+  "author": "Omacom",
+  "license": "MIT",
+  "description": "Omamox VM status, 1-click Scratch Tiny launches, and quick Gliff/SSH access in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Omamox",
+    "description": "Launch disposable Omarchy Tiny VMs, open Gliff or SSH, and control running instances.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 30
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 5,
+        "max": 3600,
+        "step": 5,
+        "defaultValue": 30
+      }
+    ]
+  }
+}

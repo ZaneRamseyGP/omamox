@@ -849,8 +849,26 @@ type validatedCreateSpec struct {
 	explicitDisk int
 }
 
+func (m *Manager) generateUniqueScratchName() string {
+	m.catMu.Lock()
+	defer m.catMu.Unlock()
+	for range 32 {
+		var b [2]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			cand := "scratch-" + hex.EncodeToString(b[:])
+			if !m.vmNameOrRuntimeExistsLocked(cand) {
+				return cand
+			}
+		}
+	}
+	return fmt.Sprintf("scratch-%04x", time.Now().UnixNano()&0xffff)
+}
+
 func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCreateSpec, error) {
 	name := strings.TrimSpace(req.Name)
+	if name == "" && req.Ephemeral {
+		name = m.generateUniqueScratchName()
+	}
 	if err := validateName(name, "vm name"); err != nil {
 		return validatedCreateSpec{}, err
 	}
@@ -926,6 +944,11 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 		storedPubKey = m.sshKey.PublicKey
 	}
 
+	gpuAccel := req.GPUAccel
+	if !gpuAccel && mode == model.ModeFull && m.ops.detect != nil && m.ops.detect().GPUAccelAvailable {
+		gpuAccel = true
+	}
+
 	return validatedCreateSpec{
 		name:         name,
 		image:        strings.TrimSpace(req.Image),
@@ -952,7 +975,7 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 		autoStart:    req.AutoStart,
 		startNow:     req.StartNow,
 		ephemeral:    req.Ephemeral,
-		gpuAccel:     req.GPUAccel,
+		gpuAccel:     gpuAccel,
 		notes:        req.Notes,
 		explicitDisk: req.DiskGB,
 	}, nil

@@ -9,11 +9,12 @@ Run Omamox on a bare-metal **Omarchy Tiny** box to turn a spare NUC or workstati
 ## Highlights
 
 - **Single binary, zero Go dependencies**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, pure-Go QR code generator, live Omarchy theme sync, and offline Web UI compiled into one `omamox` binary (`x86_64` & `aarch64`).
-- **Omarchy Tiny & Full Omarchy**: Defaults to lean `--mode tiny` instances (~350 MB idle), or switch to `--mode full` (optionally with `--gpu` 3D `virtio-gpu-gl`) whenever you want a complete Hyprland desktop.
-- **Instant access, zero friction**: Passwordless auto-login is ON by default, and Omamox generates a managed Ed25519 SSH key injected into every VM (`omamox ssh <name>`, `omamox run --rm`, `omamox exec`, `omamox cp`).
-- **One-click Gliff + embedded VNC**: Stream a VM's native Hyprland desktop straight onto your screen with `omamox gliff <name>` (or `--headless`), or use the built-in browser VNC screen for ISO installs and recovery.
-- **Built-in Web Terminal (Desktop & Mobile) & Phone QR Unlock**: Multi-tab SSH PTY terminal with one-click reconnect, instant snapshots, live Omarchy theme sync, touch keybar (`ESC`, `TAB`, `CTRL`, arrows), and a pure-SVG QR code for 1-scan phone unlock.
-- **Sub-second warm standby pool & disposable scratch VMs**: Keep 1–5 pre-booted, paused standbys ready so `omamox run --rm` or `omamox new` launches in under a second and cleans up automatically on exit.
+- **Omarchy Tiny & Full Omarchy**: Defaults to lean Tiny instances (~350 MB idle), or pass `--full` (auto-enabling 3D `virtio-gpu-gl` when supported) for a complete Hyprland desktop.
+- **Zero-friction desktop & SSH access**: `omamox open` auto-starts the daemon and unlocks the Web UI in your browser with no token copy-paste; your host `~/.ssh/id_ed25519.pub` is auto-authorized on first boot alongside Omamox's managed Ed25519 key.
+- **1-click Scratch Tiny & native Omarchy Bar Panel**: Launch disposable Tiny instances straight into Gliff (`omamox run --rm --gliff`, auto-destroyed when the Gliff window closes) or Terminal (`omamox run --rm`), directly from the CLI, Web UI, or the native Quickshell Omarchy bar panel (`packaging/omarchy-panel/`).
+- **One-click Gliff + embedded VNC**: Stream a VM's native Hyprland desktop onto your screen with `omamox gliff <name>` (or `--headless`), or use the built-in browser Screen view for ISO installs and recovery.
+- **Built-in Web Terminal (Desktop & Mobile) & Phone Access QR**: Multi-tab SSH/Serial terminal, live Omarchy theme sync, mobile touch keybar, and 1-scan Phone Access QR with inline Tailnet HTTPS Serve setup.
+- **Sub-second warm standby & automatic golden image sealing**: Keep a pre-booted, paused Tiny standby ready for <1s launches, and run `omamox image seal <vm> base` directly on a running VM to auto-prep, shut down, and seal it in one step.
 - **Automatic Tailnet enrollment (OAuth + Serve)**: Configure Tailscale OAuth (`set-oauth`) to mint single-use ephemeral keys with hostname prefixes (`set-prefix`), toggle `tailscale serve` in 1 click, and cleanly log out deleted VMs.
 - **Live & offline snapshots, branching & portable backups**: Take RAM+disk snapshots via QMP (`savevm`), branch VMs directly from any snapshot (`omamox clone dev1@snap1 dev2`), and export/import portable `.tar.gz` VM archives.
 
@@ -49,19 +50,16 @@ Run Omamox on a bare-metal **Omarchy Tiny** box to turn a spare NUC or workstati
 
 ```bash
 # 1. Check KVM, QEMU, OVMF, and host readiness
-omamox doctor
+omamox daemon doctor
 
-# 2. Start the daemon & embedded Web UI (http://127.0.0.1:8090)
-omamox daemon
+# 2. Install & enable the systemd user service (or run 'omamox daemon' in the foreground)
+omamox daemon install
 
-# Or install and enable the systemd user services (VMs survive daemon restarts & shut down gracefully on poweroff)
-omamox systemd install
-
-# 3. View the auto-generated API token to unlock the Web UI in your browser
-omamox token
+# 3. Open the embedded Web UI (auto-starts omamox.service & unlocks automatically)
+omamox open
 ```
 
-**Authentication is enabled automatically on TCP** to protect the host against QEMU guest loopback access (`10.0.2.2`) and DNS rebinding. On first start, the daemon generates a `0600` token at `~/.local/share/omamox/keys/api.token` (reused across restarts so browsers stay unlocked via an `HttpOnly; SameSite=Strict` cookie). Local CLI commands talk over the Unix socket (`omamoxd.sock`) and require no token.
+**Authentication is enabled automatically on TCP** to protect the host against QEMU guest loopback access (`10.0.2.2`) and DNS rebinding. On first start, the daemon generates a `0600` token at `~/.local/share/omamox/keys/api.token` and auto-authorizes your host `~/.ssh/id_ed25519.pub`. `omamox open` reads the local token and hands your browser a scrubbed `#unlock=` session cookie automatically; local CLI commands talk over the Unix socket (`omamoxd.sock`) with zero auth prompts.
 
 Running on a headless bare-metal **Omarchy Tiny** box on your LAN or behind a custom hostname?
 
@@ -69,33 +67,30 @@ Running on a headless bare-metal **Omarchy Tiny** box on your LAN or behind a cu
 omamox daemon --listen 0.0.0.0:8090 --allow-hosts omamox.lan
 ```
 
-## Golden Tiny Image & Warm Standby Pool
+## Golden Tiny Image & Instant Scratch VMs
 
-Install Omarchy once, seal it into a golden base image, and every new VM boots from an instant copy-on-write `qcow2` overlay:
+Install Omarchy once, seal it into a golden `base` image, and every new VM boots from an instant copy-on-write `qcow2` overlay:
 
 ```bash
-# 1. Pull the official Omarchy ISO (or import a local ISO/qcow2) and boot a template VM
+# 1. Pull the official Omarchy ISO and boot a template VM
 omamox image pull omarchy-iso
-omamox new template --mode tiny --iso omarchy-4.6.3 --disk 30
-omamox screen template
+omamox new template --iso omarchy-4.6.3 --disk 30
+omamox open template
 
-# 2. Inside the installed VM, run the first-boot prep script once
-#    (installs qemu-guest-agent, openssh, tailscale; enables fast boot)
-omamox image prep-script
-
-# 3. Stop the template and seal it as your reusable "base" image
-omamox stop template
-omamox image seal template base --desc "Omarchy golden image" --tiny-ready
+# 2. Seal directly from the running template (auto-preps first-boot units, resets identity, shuts down, and seals)
+omamox image seal template base --desc "Omarchy golden image"
 ```
 
-Want **sub-second launches**? Turn on the pre-warmed standby pool. Omamox keeps booted, paused VMs waiting in the background — when you run `omamox new` or click **⚡ Quick Tiny**, it claims a standby, resumes it via QMP, live-provisions hostname/user/SSH keys/Tailscale via `qemu-guest-agent`, and refills the pool automatically:
+Once `base` is sealed, turn on **Keep 1 Tiny warm for instant launch** in Web UI **Settings** (or `omamox pool set 1 --image base`) for sub-second launches:
 
 ```bash
-omamox pool set 2 --image base --preset small --mode tiny
-omamox new dev1 --image base     # Claimed from standby pool in <1s
-omamox pool status
-omamox pool drain                # Set target to 0 and clean up standbys
+omamox run --rm              # Claim warm Tiny -> SSH shell -> auto-destroy on exit
+omamox run --rm --gliff      # Claim warm Tiny -> native Gliff window -> auto-destroy when closed
 ```
+
+## Native Omarchy Bar Panel
+
+Omamox ships a native Quickshell bar panel plugin in [`packaging/omarchy-panel/`](packaging/omarchy-panel/) (installed to `/usr/share/omamox/omarchy-panel/` by the Arch `PKGBUILD`). It polls `omamox panel-status` over the local Unix socket and puts **1-click Scratch Tiny (Gliff or Terminal)**, running instance controls (`Gliff`, `SSH`, `Stop`/`Start`), and **`+ New Instance`** / **`Open Web UI`** right in your Omarchy bar.
 
 ## Tailnet (Remote UI + Auto-Joining VMs)
 
@@ -126,53 +121,35 @@ Once enrolled, Omamox surfaces each VM's `100.x.y.z` IP, MagicDNS hostname, and 
 ## CLI Cheatsheet
 
 ```bash
-# Create & run instances (tiny mode + passwordless login ON by default)
-omamox new dev1 --image base --preset small --wait
-omamox new desk1 --mode full --gpu --image base --preset medium --share code:~/Work --port 3000:3000
-omamox run --rm --image base          # Disposable scratch VM: claim/boot, SSH in, auto-delete on exit
+# Run & create instances (Tiny + passwordless login ON by default; --full auto-enables 3D GPU)
+omamox run --rm                       # Disposable scratch Tiny -> SSH -> auto-delete on exit
+omamox run --rm --gliff               # Disposable scratch Tiny -> Gliff window -> auto-delete when closed
+omamox new dev1 --image base --size s --wait
+omamox new desk1 --full --size m --image base --share ~/Work --port 3000:3000
 
-# Inspect, execute, copy & lifecycle
-omamox ls                             # Shows live CPU %, RSS RAM, and [scratch] badges
-omamox inspect dev1
-omamox exec dev1 -- uname -a          # Run a guest command via qemu-guest-agent (preserves exit code)
-omamox cp ./app.tar.gz dev1:/tmp/     # Copy files to/from a VM via managed SSH config
-omamox start|stop|restart|pause|resume|kill dev1
-omamox clone dev1 dev2 --start
-omamox clone dev1@before-upgrade dev2 # Branch a new VM directly from a snapshot
-omamox export dev1 dev1.omamox.tar.gz # Export stopped VM to portable .tar.gz
+# Inspect & lifecycle
+omamox ls                             # Live CPU %, RSS RAM, and [scratch] badges
+omamox start|stop|restart|rm dev1
+omamox snap create|ls|restore|rm dev1 [snap]
+omamox clone dev1@before-upgrade dev2 --start
+omamox export dev1 dev1.omamox.tar.gz
 omamox import dev1.omamox.tar.gz --name dev1-restored
-omamox shutdown                       # Gracefully stop all running VMs
-omamox rm dev1 --force
 
-# Access
-omamox ssh dev1                       # Zero-config SSH via managed Ed25519 key
-omamox gliff dev1                     # One-click native Hyprland remote desktop
-omamox gliff dev1 --headless          # Private virtual Hyprland display
-omamox console dev1                   # Direct serial console (Ctrl-] to detach)
-omamox screen dev1                    # Open Web UI Desktop & VNC view
+# Access & desktop
+omamox ssh dev1 [-- <cmd...>]         # Zero-config SSH via managed Ed25519 key
+omamox ssh --serial dev1              # Direct serial console (Ctrl-] to detach)
+omamox gliff dev1 [--headless]        # Native Hyprland remote desktop via Gliff
+omamox cp [-r] ./app.tar.gz dev1:/tmp/
+omamox open [dev1|--new] [--print]    # Zero-token local Web UI launch
 
-# Snapshots (live RAM+disk when running, disk-only when stopped)
-omamox snap create dev1 before-upgrade
-omamox snap ls dev1
-omamox snap restore dev1 before-upgrade
-omamox snap rm dev1 before-upgrade
-
-# Images, pool, Tailnet, keys & diagnostics
-omamox image pull omarchy-iso         # Pull official Omarchy ISO (or any https:// .iso/.qcow2/.zst URL)
+# Images, Tailnet, keys & daemon
+omamox image pull omarchy-iso         # Pull official Omarchy ISO (or any https:// image)
+omamox image seal template base       # Auto-preps & shuts down running VM, then seals
 omamox image ls
-omamox pool set 2 --image base
 omamox tailscale serve on|off
 omamox tailscale set-oauth <id> --tags tag:omamox --prefix host1
-omamox tailscale set-prefix host1
-omamox tailscale status
-omamox key
-omamox keys add --label laptop @~/.ssh/id_ed25519.pub
-omamox keys ls
-omamox keys rm laptop
-omamox logs dev1 --lines 100
-omamox token                          # Print TCP API token to unlock the Web UI
-omamox doctor
-omamox version
+omamox keys [ls|add|rm]
+omamox daemon [install|doctor]
 ```
 
 ## Requirements & Building from Source
@@ -193,7 +170,7 @@ make test
 sudo make install
 ```
 
-Arch packaging files (`PKGBUILD`, `omamox.service`, `omamox-shutdown.service`, `Omamox.desktop`) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64`.
+Arch packaging files (`PKGBUILD`, `omamox.service`, `omamox-shutdown.service`, `Omamox.desktop`) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64` (including packaging `packaging/omarchy-panel/*` into `/usr/share/omamox/omarchy-panel/`).
 
 ### Environment Variables
 

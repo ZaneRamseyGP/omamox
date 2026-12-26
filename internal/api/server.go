@@ -44,8 +44,9 @@ type unixConnCtxKey struct{}
 // AuthStatus reports whether the current transport requires token auth and whether
 // the caller is currently authenticated.
 type AuthStatus struct {
-	AuthRequired  bool `json:"auth_required"`
-	Authenticated bool `json:"authenticated"`
+	AuthRequired  bool   `json:"auth_required"`
+	Authenticated bool   `json:"authenticated"`
+	ListenAddr    string `json:"listen_addr,omitempty"`
 }
 
 // SSHReadyStatus reports whether a VM's SSH daemon is accepting connections from the host.
@@ -681,7 +682,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if isUnixRequest(r) {
-		writeJSON(w, http.StatusOK, AuthStatus{AuthRequired: false, Authenticated: true})
+		writeJSON(w, http.StatusOK, AuthStatus{
+			AuthRequired:  false,
+			Authenticated: true,
+			ListenAddr:    localListenHostPort(s.mgr.Config().ListenAddr),
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, AuthStatus{AuthRequired: true, Authenticated: s.isAuthenticated(r)})
