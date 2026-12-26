@@ -139,8 +139,8 @@ Item {
   function launchScratchGliff() {
     if (!canLaunchScratch) return false
     lastError = ""
-    Util.execArgv([omamoxBin, "run", "--rm", "--gliff"])
-    showActionStatus("Launching Scratch Tiny in Gliff…")
+    Util.execArgv([omamoxBin, "run", "--rm", "--control"])
+    showActionStatus("Launching Scratch Tiny · Control…")
     kickSettle()
     return true
   }
@@ -158,8 +158,8 @@ Item {
     var name = String(vmName || "").trim()
     if (!installed || name === "") return false
     lastError = ""
-    Util.execArgv([omamoxBin, "gliff", name])
-    showActionStatus("Opening " + name + " in Gliff…")
+    Util.execArgv([omamoxBin, "control", name])
+    showActionStatus("Opening Control for " + name + "…")
     return true
   }
 

@@ -241,6 +241,7 @@ Panel {
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function refresh(): string { omamox.refresh(); return "ok" }
+    function scratchControl(): string { return omamox.launchScratchGliff() ? "ok" : "unavailable" }
     function scratchGliff(): string { return omamox.launchScratchGliff() ? "ok" : "unavailable" }
     function scratchTerminal(): string { return omamox.launchScratchTerminal() ? "ok" : "unavailable" }
     function status(): string { return omamox.statusText }
@@ -298,7 +299,7 @@ Panel {
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "r" || t === "R") omamox.refresh()
-        else if (t === "g" || t === "G") root.triggerScratchGliff()
+        else if (t === "c" || t === "C" || t === "g" || t === "G") root.triggerScratchGliff()
         else if (t === "t" || t === "T") root.triggerScratchTerminal()
         else if (t === "n" || t === "N") root.triggerNewInstance()
         else if (t === "o" || t === "O") root.triggerOpenWebUI()
@@ -367,8 +368,8 @@ Panel {
               width: parent.width
               sectionName: "scratchGliff"
               glyph: "⚡"
-              title: "Scratch Tiny · Gliff"
-              subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Disposable GUI · destroys on close")
+              title: "Scratch Tiny · Control"
+              subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Disposable desktop via Gliff · destroys on close")
               enabledAction: omamox.canLaunchScratch
               onTriggered: root.triggerScratchGliff()
             }
@@ -689,8 +690,8 @@ Panel {
 
         InlinePillButton {
           visible: vmRow.isRunning
-          label: "Gliff"
-          tooltipText: "Open " + vmRow.vmName + " in Gliff"
+          label: "Control"
+          tooltipText: "Control " + vmRow.vmName + " desktop via Gliff"
           hasCursor: root.hasVmStop(vmRow.rowIndex, "gliff")
           enabled: !vmRow.isPending
           onHovered: function(on) { if (on) root.setVmCursor(vmRow.rowIndex, "gliff") }

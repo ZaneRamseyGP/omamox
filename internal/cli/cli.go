@@ -134,8 +134,8 @@ func run(args []string) error {
 		return cmdExec(newClient(), rest)
 	case "cp":
 		return cmdCP(addrOverride, newClient(), rest)
-	case "gliff":
-		return cmdGliff(newClient(), rest)
+	case "control", "gliff":
+		return cmdControl(newClient(), rest)
 	case "console":
 		return cmdConsole(cfg, addrOverride, newClient(), rest)
 	case "screen", "vnc", "desktop":
@@ -180,19 +180,19 @@ Usage:
   omamox [--addr host:port] [--token secret] <command> [arguments]
 
 Instances:
-  run [<name>] [--rm] [--gliff] [flags]  Launch (or claim warm), attach via SSH or Gliff (--rm auto-deletes)
-  new <name> [--full] [--size s|m|l]     Create a new Omarchy Tiny (default) or Full Omarchy VM
-  ls [--json]                            List instances with live CPU %, RAM RSS, and endpoints
-  start|stop|restart|rm <vm>             Control instance power state or delete an instance
-  snap ls|create|restore|rm <vm> [s]     Manage live (RAM+disk) and offline snapshots
-  clone <src>[@<snap>] <dst> [--start]   Clone an instance (or branch from a snapshot)
-  export|import <vm|archive>             Export or import portable .tar.gz VM archives
+  run [<name>] [--rm] [--control] [flags] Launch (or claim warm), attach via SSH or Control (--rm auto-deletes)
+  new <name> [--full] [--size s|m|l]      Create a new Omarchy Tiny (default) or Full Omarchy VM
+  ls [--json]                             List instances with live CPU %, RAM RSS, and endpoints
+  start|stop|restart|rm <vm>              Control instance power state or delete an instance
+  snap ls|create|restore|rm <vm> [s]      Manage live (RAM+disk) and offline snapshots
+  clone <src>[@<snap>] <dst> [--start]    Clone an instance (or branch from a snapshot)
+  export|import <vm|archive>              Export or import portable .tar.gz VM archives
 
 Access & Desktop:
-  ssh <vm> [--serial] [-- <cmd...>]      SSH into a VM (or --serial for direct serial console)
-  gliff <vm> [--headless]                One-click native Hyprland remote desktop via Gliff
-  cp [-r] <src> <dst>                    Copy files to/from a VM (<vm>:<path>)
-  open [<vm>|--new] [--print]            Open the Web UI (auto-starts daemon & auto-unlocks)
+  ssh <vm> [--serial] [-- <cmd...>]       SSH into a VM (or --serial for direct serial console)
+  control <vm> [--headless] [--print]     Control a VM's remote desktop via Gliff
+  cp [-r] <src> <dst>                     Copy files to/from a VM (<vm>:<path>)
+  open [<vm>|--new] [--print]             Open the Web UI (auto-starts daemon & auto-unlocks)
 
 Images, Tailnet & Daemon:
   image ls|pull|import|seal|rm ...       Manage base templates & ISOs (seal auto-preps running VMs)
@@ -726,8 +726,8 @@ func cmdNew(client *api.Client, args []string) error {
 	if vm.LastError != "" {
 		fmt.Fprintf(os.Stderr, "  Warning: %s\n", vm.LastError)
 	}
-	fmt.Printf("  SSH:    omamox ssh %s  (ssh omamox-%s)\n", vm.Name, vm.Name)
-	fmt.Printf("  Gliff:  omamox gliff %s\n", vm.Name)
+	fmt.Printf("  SSH:     omamox ssh %s  (ssh omamox-%s)\n", vm.Name, vm.Name)
+	fmt.Printf("  Control: omamox control %s\n", vm.Name)
 	if vm.Tailscale {
 		details := "ssh: on"
 		if !vm.TailscaleSSH {
@@ -776,7 +776,7 @@ var runVMGliffForeground = runGliffForegroundCmd
 func runGliffForegroundCmd(ctx context.Context, info *model.GliffInfo, headless bool) error {
 	gliffBin, err := exec.LookPath("gliff")
 	if err != nil {
-		return errors.New("gliff binary not found in PATH (install gliff or run without --gliff for SSH)")
+		return errors.New("gliff binary not found in PATH (install gliff or run without --control for SSH)")
 	}
 	gliffArgs := []string{info.SSHAlias}
 	if headless {
@@ -805,8 +805,10 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 	size := fs.String("size", "", "Hardware size shortcut: s, m, l")
 	image := fs.String("image", "", "Base image name (defaults to 'base' if available)")
 	gpu := fs.Bool("gpu", false, "Enable 3D GPU acceleration via virtio-gpu-gl")
-	gliff := fs.Bool("gliff", false, "Open native Hyprland desktop via Gliff instead of SSH")
-	headless := fs.Bool("headless", false, "Launch Gliff in headless private virtual display mode")
+	var useControl bool
+	fs.BoolVar(&useControl, "control", false, "Control the VM's remote desktop via Gliff instead of SSH")
+	fs.BoolVar(&useControl, "gliff", false, "Alias for --control")
+	headless := fs.Bool("headless", false, "Stream desktop in headless private virtual display mode via Gliff")
 	username := fs.String("user", config.DefaultUsername, "Guest username")
 	waitTimeout := fs.Duration("wait-timeout", 60*time.Second, "Maximum time to wait for SSH readiness")
 	if err := parseFlags(fs, before); err != nil {
@@ -821,8 +823,8 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 	if err != nil {
 		return err
 	}
-	if !*gliff && isRemoteAddr(addrOverride) {
-		return errors.New("omamox run requires local access for interactive SSH; pass --gliff or use 'omamox new' + Web UI Terminal for remote daemons")
+	if !useControl && isRemoteAddr(addrOverride) {
+		return errors.New("omamox run requires local access for interactive SSH; pass --control or use 'omamox new' + Web UI Terminal for remote daemons")
 	}
 
 	name := ""
@@ -894,14 +896,14 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 		return err
 	}
 
-	if *gliff {
+	if useControl {
 		if *rm && !isRemoteAddr(addrOverride) {
 			info, err := client.GliffInfo(vm.Name)
 			if err != nil {
 				cleanup(true)
 				return err
 			}
-			fmt.Printf("Launched Gliff -> %s\n", info.SSHAlias)
+			fmt.Printf("Controlling %s via Gliff (%s)\n", vm.Name, info.SSHAlias)
 			runErr := runVMGliffForeground(ctx, info, *headless)
 			cleanup(ctx.Err() != nil || runErr != nil)
 			if ctx.Err() != nil {
@@ -916,11 +918,11 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 			return err
 		}
 		if info.Launched {
-			fmt.Printf("Launched Gliff -> %s\n", info.SSHAlias)
+			fmt.Printf("Controlling %s via Gliff (%s)\n", vm.Name, info.SSHAlias)
 		} else if !info.GliffAvailable {
 			fmt.Printf("Gliff is not installed locally. Run from a machine with Gliff:\n  %s\n", info.Command)
 		} else {
-			fmt.Printf("Gliff command: %s\n", info.Command)
+			fmt.Printf("Control command: %s\n", info.Command)
 		}
 		if *rm {
 			fmt.Fprintf(os.Stderr, "Note: ephemeral instance %s will auto-delete when stopped.\n", vm.Name)
@@ -1046,7 +1048,7 @@ func cmdInspect(client *api.Client, args []string) error {
 		}
 	}
 	fmt.Printf("SSH Alias:          omamox-%s\n", vm.Name)
-	fmt.Printf("Gliff:              omamox gliff %s\n", vm.Name)
+	fmt.Printf("Control:            omamox control %s\n", vm.Name)
 	if vm.DiskActual > 0 {
 		fmt.Printf("Disk Usage:         %s actual / %s virtual\n", formatBytes(uint64(vm.DiskActual)), formatBytes(uint64(vm.DiskVirtual)))
 	}
@@ -1386,15 +1388,15 @@ func cmdCP(addrOverride string, client *api.Client, args []string) error {
 	return nil
 }
 
-func cmdGliff(client *api.Client, args []string) error {
-	fs := flag.NewFlagSet("gliff", flag.ContinueOnError)
-	headless := fs.Bool("headless", false, "Launch Gliff in headless private virtual display mode")
+func cmdControl(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("control", flag.ContinueOnError)
+	headless := fs.Bool("headless", false, "Stream desktop in headless private virtual display mode via Gliff")
 	printOnly := fs.Bool("print", false, "Print the Gliff command instead of launching")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return errors.New("usage: omamox gliff <name> [--headless] [--print]")
+		return errors.New("usage: omamox control <name> [--headless] [--print]")
 	}
 	name := fs.Arg(0)
 
@@ -1423,14 +1425,14 @@ func cmdGliff(client *api.Client, args []string) error {
 		if *headless {
 			modeStr = "headless"
 		}
-		fmt.Printf("Launched Gliff (%s) -> %s\n", modeStr, info.SSHAlias)
+		fmt.Printf("Controlling %s (%s via Gliff) -> %s\n", name, modeStr, info.SSHAlias)
 		return nil
 	}
 	if !info.GliffAvailable {
 		fmt.Printf("Gliff is not installed locally. Run from a machine with Gliff:\n  %s\n", chooseCmd(info))
 		return nil
 	}
-	fmt.Printf("Gliff command: %s\n", chooseCmd(info))
+	fmt.Printf("Control command: %s\n", chooseCmd(info))
 	return nil
 }
 

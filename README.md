@@ -11,8 +11,8 @@ Run Omamox on a bare-metal **Omarchy Tiny** box to turn a spare NUC or workstati
 - **Single binary, zero Go dependencies**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, pure-Go QR code generator, live Omarchy theme sync, and offline Web UI compiled into one `omamox` binary (`x86_64` & `aarch64`).
 - **Omarchy Tiny & Full Omarchy**: Defaults to lean Tiny instances (~350 MB idle), or pass `--full` (auto-enabling 3D `virtio-gpu-gl` when supported) for a complete Hyprland desktop.
 - **Zero-friction desktop & SSH access**: `omamox open` auto-starts the daemon and unlocks the Web UI in your browser with no token copy-paste; your host `~/.ssh/id_ed25519.pub` is auto-authorized on first boot alongside Omamox's managed Ed25519 key.
-- **1-click Scratch Tiny & native Omarchy Bar Panel**: Launch disposable Tiny instances straight into Gliff (`omamox run --rm --gliff`, auto-destroyed when the Gliff window closes) or Terminal (`omamox run --rm`), directly from the CLI, Web UI, or the native Quickshell Omarchy bar panel (`packaging/omarchy-panel/`).
-- **One-click Gliff + embedded VNC**: Stream a VM's native Hyprland desktop onto your screen with `omamox gliff <name>` (or `--headless`), or use the built-in browser Screen view for ISO installs and recovery.
+- **1-click Scratch Tiny & native Omarchy Bar Panel**: Launch disposable Tiny instances straight into remote desktop Control (`omamox run --rm --control`, auto-destroyed when the Gliff window closes) or Terminal (`omamox run --rm`), directly from `omarchy vm` / `omamox`, the Web UI, or the native Quickshell Omarchy bar panel (`packaging/omarchy-panel/`).
+- **One-click Control (via Gliff) + embedded VNC**: Control a VM's native Hyprland desktop on your screen with `omamox control <name>` (or `omarchy vm control <name>` / `--headless`), or use the built-in browser Screen view for ISO installs and recovery.
 - **Built-in Web Terminal (Desktop & Mobile) & Phone Access QR**: Multi-tab SSH/Serial terminal, live Omarchy theme sync, mobile touch keybar, and 1-scan Phone Access QR with inline Tailnet HTTPS Serve setup.
 - **Sub-second warm standby & automatic golden image sealing**: Keep a pre-booted, paused Tiny standby ready for <1s launches, and run `omamox image seal <vm> base` directly on a running VM to auto-prep, shut down, and seal it in one step.
 - **Automatic Tailnet enrollment (OAuth + Serve)**: Configure Tailscale OAuth (`set-oauth`) to mint single-use ephemeral keys with hostname prefixes (`set-prefix`), toggle `tailscale serve` in 1 click, and cleanly log out deleted VMs.
@@ -20,7 +20,7 @@ Run Omamox on a bare-metal **Omarchy Tiny** box to turn a spare NUC or workstati
 
 ## Screenshots
 
-### Omarchy 4.6.3 Live — One-Click Gliff & Embedded VNC
+### Omarchy 4.6.3 Live — One-Click Control (via Gliff) & Embedded VNC
 
 ![Desktop and Gliff view running Omarchy 4.6.3](docs/screenshots/desktop-gliff.png)
 
@@ -88,12 +88,12 @@ Once a base image is imported, turn on **Keep 1 Tiny warm for instant launch** i
 
 ```bash
 omamox run --rm              # Claim warm instance -> SSH shell -> auto-destroy on exit
-omamox run --rm --gliff      # Claim warm instance -> native Gliff window -> auto-destroy when closed
+omamox run --rm --control    # Claim warm instance -> native desktop via Gliff -> auto-destroy when closed
 ```
 
 ## Native Omarchy Bar Panel
 
-Omamox ships a native Quickshell bar panel plugin in [`packaging/omarchy-panel/`](packaging/omarchy-panel/) (installed to `/usr/share/omamox/omarchy-panel/` by the Arch `PKGBUILD`). It polls `omamox panel-status` over the local Unix socket and puts **1-click Scratch Tiny (Gliff or Terminal)**, running instance controls (`Gliff`, `SSH`, `Stop`/`Start`), and **`+ New Instance`** / **`Open Web UI`** right in your Omarchy bar.
+Omamox ships a native Quickshell bar panel plugin in [`packaging/omarchy-panel/`](packaging/omarchy-panel/) (installed to `/usr/share/omamox/omarchy-panel/` by the Arch `PKGBUILD`). It polls `omamox panel-status` over the local Unix socket and puts **1-click Scratch Tiny (Control or Terminal)**, running instance controls (`Control`, `SSH`, `Stop`/`Start`), and **`+ New Instance`** / **`Open Web UI`** right in your Omarchy bar.
 
 ## Tailnet (Remote UI + Auto-Joining VMs)
 
@@ -123,10 +123,12 @@ Once enrolled, Omamox surfaces each VM's `100.x.y.z` IP, MagicDNS hostname, and 
 
 ## CLI Cheatsheet
 
+Every `omamox` subcommand is also available natively as **`omarchy vm ...`** via the `omarchy-vm` wrapper installed alongside `omamox` (for example, `omarchy vm ls`, `omarchy vm new dev1`, `omarchy vm control dev1`, `omarchy vm run --rm --control`, `omarchy vm open`).
+
 ```bash
 # Run & create instances (Tiny + passwordless login ON by default; --full auto-enables 3D GPU)
 omamox run --rm                       # Disposable scratch Tiny -> SSH -> auto-delete on exit
-omamox run --rm --gliff               # Disposable scratch Tiny -> Gliff window -> auto-delete when closed
+omamox run --rm --control             # Disposable scratch Tiny -> Control via Gliff -> auto-delete when closed
 omamox new dev1 --image base --size s --wait
 omamox new desk1 --full --size m --image base --share ~/Work --port 3000:3000
 
@@ -141,7 +143,7 @@ omamox import dev1.omamox.tar.gz --name dev1-restored
 # Access & desktop
 omamox ssh dev1 [-- <cmd...>]         # Zero-config SSH via managed Ed25519 key
 omamox ssh --serial dev1              # Direct serial console (Ctrl-] to detach)
-omamox gliff dev1 [--headless]        # Native Hyprland remote desktop via Gliff
+omamox control dev1 [--headless]      # Control a VM's remote desktop via Gliff
 omamox cp [-r] ./app.tar.gz dev1:/tmp/
 omamox open [dev1|--new] [--print]    # Zero-token local Web UI launch
 
@@ -170,10 +172,10 @@ Build and install from source (Go 1.24+):
 ```bash
 make build
 make test
-sudo make install
+sudo make install PREFIX=/usr   # Installs omamox + omarchy-vm (enables 'omarchy vm ...')
 ```
 
-Arch packaging files (`PKGBUILD`, `omamox.service`, `omamox-shutdown.service`, `omamox.desktop` — presented as **Virtual Omarchy**) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64` (including packaging `packaging/omarchy-panel/*` into `/usr/share/omamox/omarchy-panel/`).
+Arch packaging files (`PKGBUILD`, `omarchy-vm`, `omamox.service`, `omamox-shutdown.service`, `omamox.desktop` — presented as **Virtual Omarchy**) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64` (including packaging `packaging/omarchy-panel/*` into `/usr/share/omamox/omarchy-panel/`).
 
 ### Environment Variables
 

@@ -43,6 +43,7 @@ check() {
 package() {
   cd "${pkgname}-${pkgver}"
   install -Dm755 bin/omamox "${pkgdir}/usr/bin/omamox"
+  install -Dm755 packaging/arch/omarchy-vm "${pkgdir}/usr/bin/omarchy-vm"
   install -Dm644 packaging/arch/omamox.service "${pkgdir}/usr/lib/systemd/user/omamox.service"
   install -Dm644 packaging/arch/omamox-shutdown.service "${pkgdir}/usr/lib/systemd/user/omamox-shutdown.service"
   install -Dm644 packaging/arch/omamox.desktop "${pkgdir}/usr/share/applications/omamox.desktop"

@@ -748,7 +748,12 @@ func TestNewCLICommands(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run/ssh-ready":
 			_ = json.NewEncoder(w).Encode(api.SSHReadyStatus{Ready: true, Host: "127.0.0.1", Port: 22201})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run/gliff":
-			_ = json.NewEncoder(w).Encode(model.GliffInfo{GliffAvailable: true, SSHAlias: "omamox-scratch-run"})
+			_ = json.NewEncoder(w).Encode(model.GliffInfo{
+				GliffAvailable:  true,
+				SSHAlias:        "omamox-scratch-run",
+				Command:         "gliff omamox-scratch-run",
+				HeadlessCommand: "gliff --headless omamox-scratch-run",
+			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms/scratch-run/stop":
 			_ = json.NewEncoder(w).Encode(model.VM{Name: "scratch-run", State: model.StateStopped})
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/scratch-run":
@@ -907,7 +912,7 @@ func TestNewCLICommands(t *testing.T) {
 		t.Fatalf("cmdShutdown: out=%q called=%v err=%v", out, shutdownCalled, err)
 	}
 
-	// 11. run --rm --gliff (runs gliff foreground, waits for exit, then cleans up)
+	// 11. run --rm --control (and backwards-compatible --gliff alias)
 	origGliffRunner := runVMGliffForeground
 	var gliffAlias string
 	runVMGliffForeground = func(ctx context.Context, info *model.GliffInfo, headless bool) error {
@@ -917,10 +922,38 @@ func TestNewCLICommands(t *testing.T) {
 	defer func() { runVMGliffForeground = origGliffRunner }()
 
 	out, err = captureStdout(t, func() error {
-		return cmdRun("", client, []string{"scratch-run", "--rm", "--gliff", "--gpu"})
+		return cmdRun("", client, []string{"scratch-run", "--rm", "--control", "--gpu"})
 	})
-	if err != nil || !lastCreateReq.Ephemeral || !lastCreateReq.GPUAccel || gliffAlias != "omamox-scratch-run" || !strings.Contains(out, "Launched Gliff -> omamox-scratch-run") {
-		t.Fatalf("cmdRun --rm --gliff: out=%q alias=%q req=%+v err=%v", out, gliffAlias, lastCreateReq, err)
+	if err != nil || !lastCreateReq.Ephemeral || !lastCreateReq.GPUAccel || gliffAlias != "omamox-scratch-run" || !strings.Contains(out, "Controlling scratch-run via Gliff (omamox-scratch-run)") {
+		t.Fatalf("cmdRun --rm --control: out=%q alias=%q req=%+v err=%v", out, gliffAlias, lastCreateReq, err)
+	}
+
+	gliffAlias = ""
+	out, err = captureStdout(t, func() error {
+		return cmdRun("", client, []string{"scratch-run", "--rm", "--gliff"})
+	})
+	if err != nil || gliffAlias != "omamox-scratch-run" || !strings.Contains(out, "Controlling scratch-run via Gliff") {
+		t.Fatalf("cmdRun --rm --gliff alias: out=%q alias=%q err=%v", out, gliffAlias, err)
+	}
+
+	// 12. control command + hidden gliff alias (launch & --print)
+	out, err = captureStdout(t, func() error {
+		return cmdControl(client, []string{"scratch-run", "--print", "--headless"})
+	})
+	if err != nil || strings.TrimSpace(out) != "gliff --headless omamox-scratch-run" {
+		t.Fatalf("cmdControl --print --headless: out=%q err=%v", out, err)
+	}
+	out, err = captureStdout(t, func() error {
+		return run([]string{"--addr", ts.URL, "control", "scratch-run"})
+	})
+	if err != nil || !strings.Contains(out, "Controlling scratch-run (desktop via Gliff)") {
+		t.Fatalf("run control: out=%q err=%v", out, err)
+	}
+	out, err = captureStdout(t, func() error {
+		return run([]string{"--addr", ts.URL, "gliff", "scratch-run"})
+	})
+	if err != nil || !strings.Contains(out, "Controlling scratch-run (desktop via Gliff)") {
+		t.Fatalf("run gliff alias: out=%q err=%v", out, err)
 	}
 }
 

@@ -17,6 +17,7 @@ vet:
 
 install: build
 	install -Dm755 bin/omamox $(DESTDIR)$(PREFIX)/bin/omamox
+	install -Dm755 packaging/arch/omarchy-vm $(DESTDIR)$(PREFIX)/bin/omarchy-vm
 
 clean:
 	rm -rf bin omamox coverage.out

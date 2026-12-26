@@ -402,22 +402,17 @@
     openDropdownMenu(
       anchorEl,
       `
-        <div class="dropdown-header">
-          <strong>Gliff</strong>
-          <span>Stream native Hyprland desktop over SSH</span>
-        </div>
-        <div class="dropdown-sep"></div>
         <button type="button" class="dropdown-item" data-act="gliff-normal">
           <div>
-            <strong>Launch Gliff</strong>
-            <span class="sub">Native Hyprland session via SSH</span>
+            <strong>Control Desktop</strong>
+            <span class="sub">Stream native desktop via Gliff</span>
           </div>
           <span class="badge badge-cyan">1-click</span>
         </button>
         <button type="button" class="dropdown-item" data-act="gliff-headless">
           <div>
-            <strong>Launch Gliff Headless</strong>
-            <span class="sub">Private dynamic virtual display</span>
+            <strong>Control Headless</strong>
+            <span class="sub">Private virtual display via Gliff</span>
           </div>
         </button>
         <div class="dropdown-sep"></div>
@@ -1245,14 +1240,14 @@
       const info = await api('POST', `/api/v1/vms/${encodeURIComponent(vmName)}/gliff`, { headless });
       state.gliffCache[vmName] = info;
       if (info && info.launched) {
-        toast(`Launched Gliff${headless ? ' (Headless)' : ''} for ${vmName}`, 'success');
+        toast(`Launched Control${headless ? ' (Headless)' : ''} for ${vmName} via Gliff`, 'success');
       } else {
         const cmd = headless ? info?.headless_command : info?.command;
         toast(`Gliff binary not detected locally — command copied: ${cmd || `gliff omamox-${vmName}`}`, 'warn', 5000);
         if (cmd) copyToClipboard(cmd, 'Gliff command copied');
       }
     } catch (err) {
-      toast(`Gliff launch failed: ${err.message}`, 'error');
+      toast(`Control launch failed: ${err.message}`, 'error');
     }
   }
 
@@ -1363,7 +1358,7 @@
 
       right.innerHTML = `
         ${isRunning ? `
-          <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Gliff — stream native Hyprland desktop over SSH">Gliff ▾</button>
+          <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Stream native desktop via Gliff">Control ▾</button>
           <button type="button" class="btn btn-sm" data-vm-act="restart" data-vm="${esc(vm.name)}" title="Reboot guest">Restart</button>
           <button type="button" class="btn btn-warn btn-sm" data-vm-act="stop" data-vm="${esc(vm.name)}" title="Graceful shutdown">Stop</button>
           <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More power actions" title="More power actions">⋯</button>
@@ -1462,7 +1457,7 @@
         <section class="empty-onboarding">
           <div class="onboarding-hero">
             <h2>Ready to launch your first Omarchy instance</h2>
-            <p>Spin up lightweight <strong>Omarchy Tiny</strong> (lean headless) or <strong>Full Omarchy</strong> desktop VMs with automatic SSH keys, passwordless auto-login, live snapshots, and 1-click Gliff.</p>
+            <p>Spin up lightweight <strong>Omarchy Tiny</strong> (lean headless) or <strong>Full Omarchy</strong> desktop VMs with automatic SSH keys, passwordless auto-login, live snapshots, and 1-click Control via Gliff.</p>
           </div>
           <div class="onboarding-steps">
             <div class="onboarding-step">
@@ -1571,7 +1566,7 @@
     const hasCPU = isRunning && typeof vm.cpu_percent === 'number' && vm.cpu_percent > 0;
     const computeLabel = hasRSS ? 'Host RAM' : 'Compute';
     const computeVal = hasRSS
-      ? `${formatCompactBytes(vm.mem_rss_bytes)} / ${formatCompactMemMB(vm.memory_mb)} host`
+      ? `${formatCompactBytes(vm.mem_rss_bytes)} / ${formatCompactMemMB(vm.memory_mb)}`
       : `${vm.vcpus}C · ${formatMemoryMB(vm.memory_mb)}`;
     const computeSub = hasRSS
       ? `${(vm.cpu_percent || 0).toFixed(1)}% CPU · ${vm.vcpus} vCPU`
@@ -1634,7 +1629,7 @@
           <div class="vm-card-actions-left">
             ${isRunning ? `
               <button type="button" class="btn btn-primary btn-sm" data-open-vm="${esc(vm.name)}" data-open-tab="terminal">&gt;_ Terminal</button>
-              <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Gliff — stream native Hyprland desktop over SSH">Gliff ▾</button>
+              <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Stream native desktop via Gliff">Control ▾</button>
             ` : isPaused ? `
               <button type="button" class="btn btn-success btn-sm" data-vm-act="resume" data-vm="${esc(vm.name)}">▶ Resume</button>
               <button type="button" class="btn btn-sm" data-open-vm="${esc(vm.name)}" data-open-tab="settings">Settings</button>
@@ -1786,9 +1781,10 @@
       try { oldWs.close(); } catch (_) {}
     }
 
+    let clearReconnectBanner = !!opts.reconnect;
     if (tab.term) {
       tab.term.reset();
-      if (opts.reconnect) {
+      if (clearReconnectBanner) {
         tab.term.writeln('\x1b[38;2;122;162;247m● Reconnecting...\x1b[0m');
       }
     }
@@ -1812,8 +1808,18 @@
     ws.binaryType = 'arraybuffer';
     tab.ws = ws;
 
+    const flushReconnectBanner = (showReconnected) => {
+      if (!clearReconnectBanner || !tab.term) return;
+      clearReconnectBanner = false;
+      tab.term.reset();
+      if (showReconnected) {
+        tab.term.writeln('\x1b[38;2;158;206;106m● Reconnected\x1b[0m');
+      }
+    };
+
     const markReady = () => {
       tab.status = 'connected';
+      if (tab.mode === 'serial') flushReconnectBanner(true);
       renderTermTabsList(tab.vmName);
       if (window.innerWidth > 768 && state.selectedVM === tab.vmName && state.vmTab === 'terminal') {
         tab.term.focus();
@@ -1834,6 +1840,7 @@
     ws.onmessage = (ev) => {
       if (tab.ws !== ws) return;
       if (ev.data instanceof ArrayBuffer) {
+        flushReconnectBanner(false);
         tab.term.write(new Uint8Array(ev.data));
       } else if (typeof ev.data === 'string') {
         if (ev.data.startsWith('{')) {
@@ -1845,6 +1852,7 @@
             }
           } catch (_) {}
         }
+        flushReconnectBanner(false);
         tab.term.write(ev.data);
       }
     };
@@ -1924,7 +1932,13 @@
             <button type="button" class="btn btn-ghost btn-xs" id="term-add-serial" title="Fallback serial console (ttyS0) when SSH is unreachable" hidden>Serial Rescue</button>
           </div>
           <div class="term-header-right">
-            <button type="button" class="btn btn-ghost btn-xs" id="term-reconnect-btn" title="Reconnect active terminal">↻<span class="hide-mobile"> Reconnect</span></button>
+            <button type="button" class="btn btn-ghost btn-xs term-reconnect-btn" id="term-reconnect-btn" title="Reconnect active terminal" aria-label="Reconnect active terminal">
+              <svg class="btn-svg-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.2 8a5.2 5.2 0 1 1-1.45-3.6L13.5 6"/>
+                <path d="M13.5 2.5V6H10"/>
+              </svg>
+              <span class="hide-mobile">Reconnect</span>
+            </button>
             <button type="button" class="btn btn-xs" id="term-snap-btn" title="Save live VM RAM + disk snapshot">Snapshot VM</button>
           </div>
         </div>
@@ -1988,6 +2002,17 @@
     // Mobile touch soft-key bar handlers
     const softkeysBar = body.querySelector('#term-softkeys');
     if (softkeysBar) {
+      const syncSoftkeysFade = () => {
+        const overflow = softkeysBar.scrollWidth > softkeysBar.clientWidth + 2;
+        softkeysBar.classList.toggle('fade-left', overflow && softkeysBar.scrollLeft > 4);
+        softkeysBar.classList.toggle('fade-right', overflow && softkeysBar.scrollLeft + softkeysBar.clientWidth < softkeysBar.scrollWidth - 4);
+      };
+      softkeysBar.addEventListener('scroll', syncSoftkeysFade, { passive: true });
+      if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(syncSoftkeysFade).observe(softkeysBar);
+      }
+      requestAnimationFrame(syncSoftkeysFade);
+
       softkeysBar.addEventListener('mousedown', (e) => {
         if (!e.target.closest('#term-softkey-kbd')) e.preventDefault();
       });
@@ -2111,10 +2136,9 @@
           <div class="vnc-toolbar-group">
             <span class="status-dot muted" id="vnc-status-dot"></span>
             <span class="mono" style="font-size:12px;color:var(--text-secondary)" id="vnc-status-text">${isRunning ? 'Connecting...' : 'Stopped'}</span>
-            <span class="mono" style="font-size:11.5px;color:var(--text-muted)" id="vnc-res-text"></span>
           </div>
           <div class="vnc-toolbar-group">
-            <button type="button" class="btn btn-gliff btn-xs" id="vnc-gliff-btn" title="Stream native Hyprland desktop over SSH via Gliff" ${!isRunning ? 'disabled' : ''}>Open in Gliff</button>
+            <button type="button" class="btn btn-gliff btn-xs" id="vnc-gliff-btn" title="Stream native desktop via Gliff" ${!isRunning ? 'disabled' : ''}>Control</button>
             <button type="button" class="btn btn-ghost btn-xs mono" data-vnc-combo="super-space" title="Omarchy App Launcher">Super+Space</button>
             <button type="button" class="btn btn-ghost btn-xs mono" data-vnc-combo="super-ret" title="Open Terminal">Super+Return</button>
             <button type="button" class="btn btn-ghost btn-xs mono" data-vnc-combo="cad" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
@@ -2130,7 +2154,7 @@
               ${isRunning ? 'Connecting to QEMU VNC...' : 'Instance is stopped'}
             </div>
             <div style="font-size:12.5px" id="vnc-overlay-sub">
-              ${isRunning ? 'Live VNC screen for ISO install, early boot, or browser viewing.' : 'Start the instance to view its screen or open in Gliff.'}
+              ${isRunning ? 'Live VNC screen for ISO install, early boot, or browser viewing.' : 'Start the instance to view its screen or launch Control.'}
             </div>
           </div>
         </div>
@@ -2193,7 +2217,7 @@
     if (ovSub && state.vnc.state === 'disconnected') {
       ovSub.textContent = isRunning
         ? 'Click Connect to view the live QEMU VNC screen.'
-        : 'Start the instance to view its screen or open in Gliff.';
+        : 'Start the instance to view its screen or launch Control.';
     }
   }
 
@@ -2203,18 +2227,29 @@
     if (!canvas) return;
     state.vnc.vmName = vmName;
 
+    const syncScreenLabel = (st, msg) => {
+      const txt = document.getElementById('vnc-status-text');
+      if (!txt) return;
+      if (st === 'connected') {
+        txt.textContent = state.vnc.width && state.vnc.height
+          ? `${vmName} · ${state.vnc.width}×${state.vnc.height}`
+          : vmName;
+      } else {
+        txt.textContent = msg || st;
+      }
+    };
+
     const client = new window.OmamoxRFB(canvas, {
       onState: (st, msg) => {
         state.vnc.state = st;
         state.vnc.detail = msg;
         const dot = document.getElementById('vnc-status-dot');
-        const txt = document.getElementById('vnc-status-text');
         const ov = document.getElementById('vnc-overlay');
         const ovTitle = document.getElementById('vnc-overlay-title');
         const btn = document.getElementById('vnc-connect-btn');
 
         if (dot) dot.className = `status-dot ${st === 'connected' ? 'running' : st === 'error' ? 'error' : st === 'disconnected' ? 'stopped' : 'starting'}`;
-        if (txt) txt.textContent = msg || st;
+        syncScreenLabel(st, msg);
         if (btn) btn.textContent = st === 'connected' || st === 'connecting' ? 'Disconnect' : 'Connect';
         if (ov) ov.classList.toggle('hidden', st === 'connected');
         if (ovTitle && st !== 'connected') ovTitle.textContent = msg || 'VNC Disconnected';
@@ -2222,8 +2257,7 @@
       onResize: (w, h) => {
         state.vnc.width = w;
         state.vnc.height = h;
-        const res = document.getElementById('vnc-res-text');
-        if (res) res.textContent = `${w}×${h}`;
+        if (state.vnc.state === 'connected') syncScreenLabel('connected', '');
       },
       onClipboard: () => {}
     });
@@ -2238,6 +2272,8 @@
       state.vnc.client = null;
     }
     state.vnc.state = 'disconnected';
+    state.vnc.width = 0;
+    state.vnc.height = 0;
   }
 
   // ---- VM Tab 3: Settings (Snapshots + Configuration & Actions + Boot & QEMU Logs drawer) ----
@@ -2446,7 +2482,7 @@
         const snapName = btn.dataset.snapRestore;
         openConfirmModal({
           title: `Restore snapshot "${snapName}"?`,
-          message: `Current state of "${vm.name}" will revert to snapshot "${snapName}". Unsaved changes will be lost.`,
+          message: `Current state of "${vm.name}" will revert to snapshot "${snapName}". Changes since this snapshot will be lost.`,
           confirmText: 'Restore',
           onConfirm: async () => {
             await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots/${encodeURIComponent(snapName)}/restore`);
@@ -3458,7 +3494,7 @@
           <div class="mode-picker" id="nv-mode-picker">
             <button type="button" class="mode-option tiny selected" data-mode="tiny">
               <span class="mode-option-head"><span>Omarchy Tiny</span><span class="badge badge-tiny">DEFAULT</span></span>
-              <span class="mode-option-desc">Lean headless · SSH &amp; Gliff</span>
+              <span class="mode-option-desc">Lean headless · SSH &amp; Control</span>
             </button>
             <button type="button" class="mode-option full" data-mode="full">
               <span class="mode-option-head"><span>Full Omarchy</span><span class="badge badge-full">DESKTOP</span></span>

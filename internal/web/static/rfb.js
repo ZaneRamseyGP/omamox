@@ -306,7 +306,7 @@
           this._requestFramebufferUpdate(false);
 
           this.rfbPhase = 'normal';
-          this._setState('connected', `${this.desktopName || 'VNC'} (${this.fbWidth}×${this.fbHeight})`);
+          this._setState('connected', 'Connected');
           continue;
         }
 
