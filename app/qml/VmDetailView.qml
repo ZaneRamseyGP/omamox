@@ -312,7 +312,7 @@ Item {
                 compact: true
                 model: [
                     { value: 0, label: "Terminal" },
-                    { value: 1, label: "Desktop" }
+                    { value: 1, label: "Screen" }
                 ]
                 value: root.activeTab <= 1 ? root.activeTab : -1
                 onActivated: function(tab) {
@@ -741,7 +741,7 @@ Item {
                             Layout.alignment: Qt.AlignHCenter
                             text: !root.isRunning
                                 ? ((vm.name || "") + " is " + (vm.state || "stopped"))
-                                : (desktopView.statusText.length > 0 ? desktopView.statusText : "Connecting to desktop…")
+                                : (desktopView.statusText.length > 0 ? desktopView.statusText : "Connecting to screen…")
                             font.family: Theme.uiFont
                             font.pixelSize: 14
                             color: desktopView.backend === "error" ? Theme.red : Theme.muted
