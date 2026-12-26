@@ -1,10 +1,26 @@
 <RCC>
     <qresource prefix="/Omamox">
         <file>Main.qml</file>
-        <file>OmButton.qml</file>
         <file>OmBadge.qml</file>
-        <file>OmTextField.qml</file>
+        <file>OmButton.qml</file>
         <file>OmCheckBox.qml</file>
+        <file>OmComboBox.qml</file>
+        <file>OmDialog.qml</file>
+        <file>OmDivider.qml</file>
+        <file>OmDot.qml</file>
+        <file>OmField.qml</file>
+        <file>OmIcon.qml</file>
+        <file>OmListRow.qml</file>
+        <file>OmMenu.qml</file>
+        <file>OmMenuItem.qml</file>
+        <file>OmMenuSeparator.qml</file>
+        <file>OmPage.qml</file>
+        <file>OmSectionHeader.qml</file>
+        <file>OmSegmentedControl.qml</file>
+        <file>OmSurface.qml</file>
+        <file>OmTextArea.qml</file>
+        <file>OmTextField.qml</file>
+        <file>OmToolTip.qml</file>
         <file>Sidebar.qml</file>
         <file>VmDetailView.qml</file>
         <file>TemplatesView.qml</file>

@@ -169,15 +169,21 @@ void ThemeManager::deriveSurfaces(const QColor& bg, const QColor& fg, bool light
         m_surface = mixColor(bg, Qt::black, 0.035);
         m_surfaceAlt = mixColor(bg, Qt::black, 0.07);
         m_surfaceHover = mixColor(bg, Qt::black, 0.11);
-        m_border = mixColor(bg, Qt::black, 0.15);
-        m_borderStrong = mixColor(bg, Qt::black, 0.26);
     } else {
         m_surface = mixColor(bg, fg, 0.045);
         m_surfaceAlt = mixColor(bg, fg, 0.085);
         m_surfaceHover = mixColor(bg, fg, 0.13);
-        m_border = mixColor(bg, fg, 0.15);
-        m_borderStrong = mixColor(bg, fg, 0.26);
     }
+
+    // Hairlines are translucent so they read the same on every surface.
+    m_border = light ? QColor(Qt::black) : fg;
+    m_border.setAlphaF(0.10f);
+    m_borderStrong = m_border;
+    m_borderStrong.setAlphaF(0.18f);
+
+    // Text on accent fills: whichever of background/foreground contrasts more with the accent.
+    const double accentLum = relativeLuminance(m_accent);
+    m_onAccent = std::abs(relativeLuminance(bg) - accentLum) >= std::abs(relativeLuminance(fg) - accentLum) ? bg : fg;
 
     m_muted = mixColor(fg, bg, 0.45);
     if (explicitMuted.isValid() &&

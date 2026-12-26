@@ -1,0 +1,108 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// Themed ComboBox. The built-in `flat` drops the field chrome for use as an inline switcher.
+// `detailFor` is an optional function(modelData) returning a muted trailing label for each option.
+ComboBox {
+    id: control
+
+    property string placeholder: ""
+    property var detailFor: null
+
+    implicitHeight: flat ? 28 : 32
+    font.family: Theme.uiFont
+    font.pixelSize: 13
+    hoverEnabled: true
+
+    contentItem: Text {
+        leftPadding: control.flat ? 6 : 10
+        text: control.count > 0 ? control.displayText : control.placeholder
+        font.family: control.font.family
+        font.pixelSize: control.font.pixelSize
+        font.weight: control.flat ? Font.DemiBold : Font.Normal
+        color: control.count > 0 ? Theme.foreground : Theme.muted
+        verticalAlignment: Text.AlignVCenter
+        elide: Text.ElideRight
+    }
+
+    indicator: OmIcon {
+        x: control.width - width - (control.flat ? 4 : 8)
+        y: (control.height - height) / 2
+        name: "chevron-down"
+    }
+
+    background: Rectangle {
+        radius: 6
+        color: Qt.alpha(Theme.foreground, control.flat ? (control.hovered || control.popup.visible ? 0.07 : 0) : 0.04)
+        border.width: control.flat ? 0 : 1
+        border.color: control.visualFocus || control.popup.visible ? Theme.accent
+                    : (control.hovered ? Theme.borderStrong : Theme.border)
+
+        Behavior on color { ColorAnimation { duration: 100 } }
+        Behavior on border.color { ColorAnimation { duration: 100 } }
+    }
+
+    popup: Popup {
+        y: control.height + 4
+        width: Math.max(control.width, 200)
+        padding: 5
+        margins: 8
+
+        background: OmSurface {}
+
+        contentItem: ListView {
+            clip: true
+            implicitHeight: Math.min(240, contentHeight)
+            model: control.popup.visible ? control.delegateModel : null
+            currentIndex: control.highlightedIndex
+        }
+    }
+
+    delegate: ItemDelegate {
+        id: option
+
+        required property var modelData
+        required property int index
+
+        width: ListView.view ? ListView.view.width : control.width
+        height: 30
+        leftPadding: 10
+        rightPadding: 8
+        highlighted: control.highlightedIndex === index
+
+        contentItem: RowLayout {
+            spacing: 10
+
+            Text {
+                Layout.fillWidth: true
+                text: option.modelData[control.textRole] || ""
+                font.family: Theme.uiFont
+                font.pixelSize: 13
+                color: Theme.foreground
+                elide: Text.ElideRight
+            }
+
+            Text {
+                Layout.maximumWidth: option.width * 0.6
+                visible: text.length > 0
+                text: control.detailFor ? control.detailFor(option.modelData) : ""
+                font.family: Theme.uiFont
+                font.pixelSize: 12
+                color: Theme.muted
+                elide: Text.ElideRight
+            }
+
+            OmIcon {
+                opacity: control.currentIndex === option.index ? 1 : 0
+                name: "check"
+                color: Theme.accent
+            }
+        }
+
+        background: Rectangle {
+            radius: 5
+            color: Qt.alpha(Theme.foreground, option.highlighted ? 0.08 : 0)
+        }
+    }
+}

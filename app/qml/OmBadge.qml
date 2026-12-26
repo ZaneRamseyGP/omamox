@@ -1,18 +1,16 @@
 import QtQuick
 
+// Quiet inline tag. Use sparingly: one per item, and only when it adds information.
 Rectangle {
     id: badge
 
     property string text: ""
-    property color tone: Theme.accent
-    property bool filled: false
+    property color tone: Theme.muted
 
-    implicitWidth: label.implicitWidth + 14
-    implicitHeight: 21
-    radius: 10
-    color: filled ? tone : Qt.rgba(tone.r, tone.g, tone.b, 0.14)
-    border.width: filled ? 0 : 1
-    border.color: Qt.rgba(tone.r, tone.g, tone.b, 0.35)
+    implicitWidth: label.implicitWidth + 12
+    implicitHeight: 18
+    radius: 4
+    color: Qt.alpha(tone, 0.12)
 
     Text {
         id: label
@@ -20,7 +18,7 @@ Rectangle {
         text: badge.text
         font.family: Theme.uiFont
         font.pixelSize: 11
-        font.weight: Font.DemiBold
-        color: badge.filled ? Theme.background : badge.tone
+        font.weight: Font.Medium
+        color: badge.tone
     }
 }

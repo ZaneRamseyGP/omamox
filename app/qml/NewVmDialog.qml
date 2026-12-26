@@ -2,15 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Dialog {
+OmDialog {
     id: dlg
-
-    modal: true
-    anchors.centerIn: parent
-    width: Math.min(580, parent ? parent.width - 48 : 580)
-    height: Math.min(680, parent ? parent.height - 48 : 680)
-    padding: 0
-    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
     property string sourceKind: "base" // "base" | "iso"
     property string selectedMode: "tiny" // "tiny" | "full"
@@ -18,6 +11,17 @@ Dialog {
     property string selectedRecipeName: ""
     property var selectedRecipePorts: []
     property bool advancedExpanded: false
+
+    readonly property var sources: sourceKind === "iso" ? App.installerIsos : App.baseTemplates
+    readonly property string presetSummary: {
+        for (var i = 0; i < App.presets.length; ++i) {
+            var preset = App.presets[i]
+            if (preset.name === selectedPreset) {
+                return preset.vcpus + " vCPU · " + (preset.memory_mb / 1024) + " GB · " + preset.disk_gb + " GB disk"
+            }
+        }
+        return ""
+    }
 
     function applyRecipe(recipe) {
         if (selectedRecipeName === recipe.name) {
@@ -73,11 +77,10 @@ Dialog {
         selectedMode = "tiny"
         selectedPreset = "small"
 
-        var list = (sourceKind === "iso") ? App.installerIsos : App.baseTemplates
         sourceCombo.currentIndex = 0
         if (preselectedImage && preselectedImage.length > 0) {
-            for (var i = 0; i < list.length; ++i) {
-                if (list[i].name === preselectedImage) {
+            for (var i = 0; i < sources.length; ++i) {
+                if (sources[i].name === preselectedImage) {
                     sourceCombo.currentIndex = i
                     break
                 }
@@ -87,520 +90,343 @@ Dialog {
         nameField.forceActiveFocus()
     }
 
-    background: Rectangle {
-        radius: 10
-        color: Theme.surface
-        border.width: 1
-        border.color: Theme.borderStrong
-    }
+    component RecipeChip: Button {
+        id: chip
 
-    contentItem: ColumnLayout {
-        spacing: 0
+        property bool active: false
 
-        // Header
-        Rectangle {
-            Layout.fillWidth: true
-            height: 52
-            color: "transparent"
+        implicitHeight: 26
+        horizontalPadding: 11
+        verticalPadding: 0
+        font.family: Theme.uiFont
+        font.pixelSize: 12
+        hoverEnabled: true
 
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 18
-                anchors.rightMargin: 14
-
-                Text {
-                    text: "New Virtual Machine"
-                    font.family: Theme.uiFont
-                    font.pixelSize: 16
-                    font.weight: Font.Bold
-                    color: Theme.foreground
-                    Layout.fillWidth: true
-                }
-
-                OmButton {
-                    text: "×"
-                    compact: true
-                    variant: "ghost"
-                    onClicked: dlg.close()
-                }
-            }
-
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 1
-                color: Theme.border
-            }
+        contentItem: Text {
+            text: chip.text
+            font: chip.font
+            color: Theme.foreground
+            verticalAlignment: Text.AlignVCenter
         }
 
-        // Scrollable form body
-        ScrollView {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            clip: true
-            contentWidth: availableWidth
+        background: Rectangle {
+            radius: height / 2
+            color: chip.active ? Qt.alpha(Theme.accent, 0.12)
+                               : Qt.alpha(Theme.foreground, chip.down ? 0.12 : (chip.hovered ? 0.09 : 0.05))
+            border.width: 1
+            border.color: chip.active || chip.visualFocus ? Qt.alpha(Theme.accent, 0.7) : Theme.border
 
-            ColumnLayout {
-                width: parent.width - 36
-                x: 18
-                y: 16
-                spacing: 12
+            Behavior on color { ColorAnimation { duration: 100 } }
+            Behavior on border.color { ColorAnimation { duration: 100 } }
+        }
+    }
 
-                // Prebuilt Recipes pill bar
-                ColumnLayout {
-                    visible: App.recipes.length > 0
+    width: Math.min(560, parent ? parent.width - 48 : 560)
+    height: Math.min(implicitHeight, parent ? parent.height - 48 : implicitHeight)
+    horizontalPadding: 0
+    verticalPadding: 0
+    headerDivider: scroll.contentItem.contentY > 0
+    footerDivider: true
+    title: "New Virtual Machine"
+
+    onAccepted: {
+        var chosen = (sourceCombo.currentIndex >= 0 && sourceCombo.currentIndex < sources.length)
+            ? sources[sourceCombo.currentIndex].name
+            : ""
+
+        var params = {
+            name: nameField.text.trim(),
+            sourceKind: sourceKind,
+            mode: selectedMode,
+            preset: selectedPreset,
+            uefi: uefiCheck.checked,
+            username: userField.text.trim(),
+            password: passField.text,
+            ephemeral: ephemeralCheck.checked,
+            startNow: true,
+            isolateNetwork: isolateCheck.checked,
+            pureTailscaleSsh: pureTsCheck.checked,
+            tailscaleAcceptRoutes: !noAcceptRoutesCheck.checked,
+            tailscaleAuthKey: tsKeyField.text.trim(),
+            cloudInit: cloudInitArea.text,
+            portForwards: selectedRecipePorts
+        }
+        if (sourceKind === "iso") {
+            params.iso = chosen
+        } else {
+            params.image = chosen
+        }
+        App.createVm(params)
+    }
+
+    contentItem: ScrollView {
+        id: scroll
+        clip: true
+        contentWidth: availableWidth
+        topPadding: 4
+
+        ColumnLayout {
+            x: 20
+            width: scroll.availableWidth - 40
+            spacing: 16
+
+            OmField {
+                visible: App.recipes.length > 0
+                label: "Start from a recipe"
+
+                Flow {
                     Layout.fillWidth: true
                     spacing: 6
 
-                    Text {
-                        text: "Prebuilt Recipes"
-                        font.family: Theme.uiFont
-                        font.pixelSize: 12
-                        font.weight: Font.Medium
-                        color: Theme.muted
-                    }
-
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 6
-
-                        Repeater {
-                            model: App.recipes
-                            delegate: OmButton {
-                                required property var modelData
-                                compact: true
-                                text: modelData.title || modelData.name || ""
-                                variant: dlg.selectedRecipeName === modelData.name ? "primary" : "default"
-                                ToolTip.visible: hovered && Boolean(modelData.description && modelData.description.length > 0)
-                                ToolTip.text: modelData.description || ""
-                                onClicked: dlg.applyRecipe(modelData)
-                            }
-                        }
-                    }
-                }
-
-                // Name
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 4
-                    Text {
-                        text: "Instance Name"
-                        font.family: Theme.uiFont
-                        font.pixelSize: 12
-                        font.weight: Font.Medium
-                        color: Theme.muted
-                    }
-                    OmTextField {
-                        id: nameField
-                        Layout.fillWidth: true
-                        placeholderText: ephemeralCheck.checked ? "Auto-generated (scratch-xxxx)" : "e.g. devbox-1"
-                    }
-                }
-
-                // Source Kind (Base Template vs Installer ISO)
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-
-                        Text {
-                            text: "Source"
-                            font.family: Theme.uiFont
-                            font.pixelSize: 12
-                            font.weight: Font.Medium
-                            color: Theme.muted
-                            Layout.fillWidth: true
-                        }
-
-                        OmButton {
-                            text: "Base Template"
-                            compact: true
-                            variant: dlg.sourceKind === "base" ? "primary" : "default"
-                            onClicked: {
-                                dlg.sourceKind = "base"
-                                sourceCombo.currentIndex = 0
-                            }
-                        }
-
-                        OmButton {
-                            text: "Installer ISO" + (App.installerIsos.length > 0 ? (" (" + App.installerIsos.length + ")") : "")
-                            compact: true
-                            variant: dlg.sourceKind === "iso" ? "primary" : "default"
-                            onClicked: {
-                                dlg.sourceKind = "iso"
-                                sourceCombo.currentIndex = 0
-                            }
-                        }
-                    }
-
-                    ComboBox {
-                        id: sourceCombo
-                        Layout.fillWidth: true
-                        implicitHeight: 34
-                        model: dlg.sourceKind === "iso" ? App.installerIsos : App.baseTemplates
-                        textRole: "name"
-
-                        contentItem: Text {
-                            leftPadding: 10
-                            rightPadding: 24
-                            text: sourceCombo.count > 0
-                                ? sourceCombo.displayText
-                                : (dlg.sourceKind === "iso" ? "No installer ISOs imported" : "No base templates imported")
-                            font.family: Theme.uiFont
-                            font.pixelSize: 13
-                            color: sourceCombo.count > 0 ? Theme.foreground : Theme.muted
-                            verticalAlignment: Text.AlignVCenter
-                            elide: Text.ElideRight
-                        }
-
-                        background: Rectangle {
-                            radius: 6
-                            color: Theme.background
-                            border.width: 1
-                            border.color: Theme.border
-                        }
-
-                        popup: Popup {
-                            y: sourceCombo.height + 4
-                            width: sourceCombo.width
-                            padding: 4
-                            background: Rectangle {
-                                radius: 7
-                                color: Theme.surface
-                                border.width: 1
-                                border.color: Theme.borderStrong
-                            }
-                            contentItem: ListView {
-                                clip: true
-                                implicitHeight: Math.min(200, contentHeight)
-                                model: sourceCombo.popup.visible ? sourceCombo.delegateModel : null
-                            }
-                        }
-
-                        delegate: ItemDelegate {
+                    Repeater {
+                        model: App.recipes
+                        delegate: RecipeChip {
                             required property var modelData
-                            required property int index
-                            width: sourceCombo.width - 8
-                            height: 32
-                            contentItem: Text {
-                                text: modelData.name + (modelData.description ? (" — " + modelData.description) : "")
-                                font.family: Theme.uiFont
-                                font.pixelSize: 12
-                                color: Theme.foreground
-                                verticalAlignment: Text.AlignVCenter
-                                elide: Text.ElideRight
-                            }
-                            background: Rectangle {
-                                radius: 5
-                                color: parent.hovered ? Theme.surfaceHover : "transparent"
+
+                            text: modelData.title || modelData.name || ""
+                            active: dlg.selectedRecipeName === modelData.name
+                            onClicked: dlg.applyRecipe(modelData)
+
+                            OmToolTip {
+                                visible: parent.hovered && text.length > 0
+                                text: modelData.description || ""
                             }
                         }
                     }
                 }
+            }
 
-                // Mode (Tiny/Cloud vs Full) + UEFI toggle
+            OmField {
+                label: "Name"
+
+                OmTextField {
+                    id: nameField
+                    Layout.fillWidth: true
+                    placeholderText: ephemeralCheck.checked ? "Auto-generated (scratch-xxxx)" : "e.g. devbox-1"
+                    onAccepted: dlg.accept()
+                }
+            }
+
+            OmField {
+                label: "Source"
+
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
 
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        Text {
-                            text: "Mode"
-                            font.family: Theme.uiFont
-                            font.pixelSize: 12
-                            font.weight: Font.Medium
-                            color: Theme.muted
-                        }
-                        RowLayout {
-                            spacing: 6
-                            OmButton {
-                                Layout.fillWidth: true
-                                text: "Cloud / Tiny"
-                                variant: dlg.selectedMode === "tiny" ? "primary" : "default"
-                                onClicked: dlg.selectedMode = "tiny"
-                            }
-                            OmButton {
-                                Layout.fillWidth: true
-                                text: "Full Desktop"
-                                variant: dlg.selectedMode === "full" ? "primary" : "default"
-                                onClicked: dlg.selectedMode = "full"
-                            }
+                    OmSegmentedControl {
+                        implicitHeight: 32
+                        model: [
+                            { value: "base", label: "Base Template" },
+                            { value: "iso", label: "Installer ISO" }
+                        ]
+                        value: dlg.sourceKind
+                        onActivated: function(kind) {
+                            dlg.sourceKind = kind
+                            sourceCombo.currentIndex = 0
                         }
                     }
 
-                    OmCheckBox {
-                        id: uefiCheck
-                        Layout.alignment: Qt.AlignBottom
-                        text: "UEFI"
-                        checked: true
+                    OmComboBox {
+                        id: sourceCombo
+                        Layout.fillWidth: true
+                        model: dlg.sources
+                        textRole: "name"
+                        placeholder: dlg.sourceKind === "iso" ? "No installer ISOs imported" : "No base templates imported"
+                        detailFor: function(image) { return image.description || "" }
+                    }
+                }
+            }
+
+            OmField {
+                label: "Mode"
+
+                OmSegmentedControl {
+                    Layout.fillWidth: true
+                    fill: true
+                    model: [
+                        { value: "tiny", label: "Cloud / Tiny" },
+                        { value: "full", label: "Full Desktop" }
+                    ]
+                    value: dlg.selectedMode
+                    onActivated: function(mode) { dlg.selectedMode = mode }
+                }
+            }
+
+            OmField {
+                label: "Size"
+                hint: dlg.presetSummary
+
+                OmSegmentedControl {
+                    Layout.fillWidth: true
+                    fill: true
+                    model: [
+                        { value: "nano", label: "Nano" },
+                        { value: "small", label: "Small" },
+                        { value: "medium", label: "Medium" },
+                        { value: "large", label: "Large" }
+                    ]
+                    value: dlg.selectedPreset
+                    onActivated: function(preset) { dlg.selectedPreset = preset }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                OmField {
+                    Layout.fillWidth: false
+                    Layout.preferredWidth: 180
+                    label: "Username"
+
+                    OmTextField {
+                        id: userField
+                        Layout.fillWidth: true
+                        text: "omarchy"
+                        placeholderText: "omarchy"
+                        onAccepted: dlg.accept()
                     }
                 }
 
-                // Size Preset
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 4
+                OmField {
+                    label: "Password (optional)"
 
-                    Text {
-                        text: "Preset"
-                        font.family: Theme.uiFont
-                        font.pixelSize: 12
-                        font.weight: Font.Medium
-                        color: Theme.muted
-                    }
-
-                    RowLayout {
+                    OmTextField {
+                        id: passField
                         Layout.fillWidth: true
-                        spacing: 6
-
-                        Repeater {
-                            model: ["nano", "small", "medium", "large"]
-                            delegate: OmButton {
-                                required property string modelData
-                                Layout.fillWidth: true
-                                text: modelData.charAt(0).toUpperCase() + modelData.slice(1)
-                                variant: dlg.selectedPreset === modelData ? "primary" : "default"
-                                onClicked: dlg.selectedPreset = modelData
-                            }
-                        }
+                        echoMode: TextInput.Password
+                        placeholderText: "Passwordless SSH by default"
+                        onAccepted: dlg.accept()
                     }
                 }
+            }
 
-                // Username & Password
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 24
 
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        Text {
-                            text: "Username"
-                            font.family: Theme.uiFont
-                            font.pixelSize: 12
-                            color: Theme.muted
-                        }
-                        OmTextField {
-                            id: userField
-                            Layout.fillWidth: true
-                            text: "omarchy"
-                            placeholderText: "omarchy"
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        Text {
-                            text: "Password (optional)"
-                            font.family: Theme.uiFont
-                            font.pixelSize: 12
-                            color: Theme.muted
-                        }
-                        OmTextField {
-                            id: passField
-                            Layout.fillWidth: true
-                            echoMode: TextInput.Password
-                            placeholderText: "Passwordless SSH by default"
-                        }
-                    }
+                OmCheckBox {
+                    id: uefiCheck
+                    text: "UEFI firmware"
+                    checked: true
                 }
 
                 OmCheckBox {
                     id: ephemeralCheck
-                    text: "Disposable (--rm scratch instance)"
+                    text: "Disposable scratch instance (--rm)"
                 }
-
-                // Collapsible Advanced / DevBox section
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: advCol.implicitHeight + 16
-                    radius: 8
-                    color: Theme.surfaceAlt
-                    border.width: 1
-                    border.color: Theme.border
-
-                    ColumnLayout {
-                        id: advCol
-                        anchors.fill: parent
-                        anchors.margins: 8
-                        spacing: 8
-
-                        Rectangle {
-                            Layout.fillWidth: true
-                            height: 28
-                            color: "transparent"
-
-                            MouseArea {
-                                anchors.fill: parent
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: dlg.advancedExpanded = !dlg.advancedExpanded
-                            }
-
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 4
-                                anchors.rightMargin: 4
-                                Text {
-                                    text: (dlg.advancedExpanded ? "▾ " : "▸ ") + "Advanced / DevBox (Isolation, Tailscale, Cloud-init)"
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 12
-                                    font.weight: Font.DemiBold
-                                    color: Theme.foreground
-                                    Layout.fillWidth: true
-                                }
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            visible: dlg.advancedExpanded
-                            spacing: 8
-
-                            OmCheckBox {
-                                id: isolateCheck
-                                text: "Isolate guest network from host LAN / loopback"
-                            }
-
-                            OmCheckBox {
-                                id: pureTsCheck
-                                text: "Pure Tailscale SSH (disable sshd & host port forwarding)"
-                            }
-
-                            OmCheckBox {
-                                id: noAcceptRoutesCheck
-                                text: "No accept routes (omit --accept-routes)"
-                            }
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 4
-                                Text {
-                                    text: "Tailscale One-Shot Auth Key (optional)"
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 11
-                                    color: Theme.muted
-                                }
-                                OmTextField {
-                                    id: tsKeyField
-                                    Layout.fillWidth: true
-                                    echoMode: TextInput.Password
-                                    monospace: true
-                                    placeholderText: "tskey-auth-..."
-                                }
-                            }
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 4
-                                Text {
-                                    text: "Cloud-init / Setup Script (#cloud-config or #!/bin/bash)"
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 11
-                                    color: Theme.muted
-                                }
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    height: 110
-                                    radius: 6
-                                    color: Theme.background
-                                    border.width: 1
-                                    border.color: cloudInitArea.activeFocus ? Theme.accent : Theme.border
-
-                                    ScrollView {
-                                        anchors.fill: parent
-                                        anchors.margins: 4
-                                        clip: true
-                                        TextArea {
-                                            id: cloudInitArea
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: 12
-                                            color: Theme.foreground
-                                            placeholderTextColor: Theme.muted
-                                            placeholderText: "#!/bin/bash\nset -e\necho ready"
-                                            selectByMouse: true
-                                            background: null
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Item { height: 8 }
-            }
-        }
-
-        // Footer buttons
-        Rectangle {
-            Layout.fillWidth: true
-            height: 54
-            color: Theme.surfaceAlt
-
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                height: 1
-                color: Theme.border
-            }
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 18
-                anchors.rightMargin: 18
-                spacing: 8
 
                 Item { Layout.fillWidth: true }
+            }
 
-                OmButton {
-                    text: "Cancel"
-                    onClicked: dlg.close()
+            OmDivider { Layout.fillWidth: true }
+
+            // Collapsible Advanced / DevBox section
+            Item {
+                Layout.fillWidth: true
+                implicitHeight: 20
+
+                RowLayout {
+                    anchors.fill: parent
+                    spacing: 6
+
+                    OmIcon {
+                        name: dlg.advancedExpanded ? "chevron-down" : "chevron-right"
+                        color: advancedMouse.containsMouse ? Theme.foreground : Theme.muted
+                    }
+
+                    Text {
+                        text: "Advanced"
+                        font.family: Theme.uiFont
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        color: Theme.foreground
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 4
+                        text: "Isolation · Tailscale · Cloud-init"
+                        font.family: Theme.uiFont
+                        font.pixelSize: 12
+                        color: Theme.muted
+                        elide: Text.ElideRight
+                    }
                 }
 
-                OmButton {
-                    text: "Launch VM"
-                    variant: "primary"
-                    onClicked: {
-                        var list = (dlg.sourceKind === "iso") ? App.installerIsos : App.baseTemplates
-                        var chosen = (sourceCombo.currentIndex >= 0 && sourceCombo.currentIndex < list.length)
-                            ? list[sourceCombo.currentIndex].name
-                            : ""
+                MouseArea {
+                    id: advancedMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: dlg.advancedExpanded = !dlg.advancedExpanded
+                }
+            }
 
-                        var params = {
-                            name: nameField.text.trim(),
-                            sourceKind: dlg.sourceKind,
-                            mode: dlg.selectedMode,
-                            preset: dlg.selectedPreset,
-                            uefi: uefiCheck.checked,
-                            username: userField.text.trim(),
-                            password: passField.text,
-                            ephemeral: ephemeralCheck.checked,
-                            startNow: true,
-                            isolateNetwork: isolateCheck.checked,
-                            pureTailscaleSsh: pureTsCheck.checked,
-                            tailscaleAcceptRoutes: !noAcceptRoutesCheck.checked,
-                            tailscaleAuthKey: tsKeyField.text.trim(),
-                            cloudInit: cloudInitArea.text,
-                            portForwards: dlg.selectedRecipePorts
-                        }
-                        if (dlg.sourceKind === "iso") {
-                            params.iso = chosen
-                        } else {
-                            params.image = chosen
-                        }
-                        App.createVm(params)
-                        dlg.close()
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: dlg.advancedExpanded
+                spacing: 14
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    OmCheckBox {
+                        id: isolateCheck
+                        text: "Isolate guest network from host LAN and loopback"
+                    }
+
+                    OmCheckBox {
+                        id: pureTsCheck
+                        text: "Pure Tailscale SSH (disable sshd and host port forwarding)"
+                    }
+
+                    OmCheckBox {
+                        id: noAcceptRoutesCheck
+                        text: "Do not accept Tailscale subnet routes"
+                    }
+                }
+
+                OmField {
+                    label: "Tailscale one-shot auth key (optional)"
+
+                    OmTextField {
+                        id: tsKeyField
+                        Layout.fillWidth: true
+                        echoMode: TextInput.Password
+                        monospace: true
+                        placeholderText: "tskey-auth-..."
+                    }
+                }
+
+                OmField {
+                    label: "Cloud-init or setup script"
+                    hint: "#cloud-config or #!/bin/bash"
+
+                    OmTextArea {
+                        id: cloudInitArea
+                        Layout.fillWidth: true
+                        minimumHeight: 110
+                        placeholderText: "#!/bin/bash\nset -e\necho ready"
                     }
                 }
             }
+
+            Item { implicitHeight: 4 }
         }
     }
+
+    actions: [
+        OmButton {
+            text: "Cancel"
+            onClicked: dlg.reject()
+        },
+        OmButton {
+            text: "Launch VM"
+            variant: "primary"
+            onClicked: dlg.accept()
+        }
+    ]
 }

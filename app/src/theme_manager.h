@@ -21,6 +21,7 @@ class ThemeManager : public QObject {
     Q_PROPERTY(QColor foreground READ foreground NOTIFY themeChanged)
     Q_PROPERTY(QColor muted READ muted NOTIFY themeChanged)
     Q_PROPERTY(QColor accent READ accent NOTIFY themeChanged)
+    Q_PROPERTY(QColor onAccent READ onAccent NOTIFY themeChanged)
     Q_PROPERTY(QColor green READ green NOTIFY themeChanged)
     Q_PROPERTY(QColor yellow READ yellow NOTIFY themeChanged)
     Q_PROPERTY(QColor red READ red NOTIFY themeChanged)
@@ -44,6 +45,7 @@ public:
     QColor foreground() const { return m_foreground; }
     QColor muted() const { return m_muted; }
     QColor accent() const { return m_accent; }
+    QColor onAccent() const { return m_onAccent; }
     QColor green() const { return m_green; }
     QColor yellow() const { return m_yellow; }
     QColor red() const { return m_red; }
@@ -81,6 +83,7 @@ private:
     QColor m_foreground;
     QColor m_muted;
     QColor m_accent;
+    QColor m_onAccent;
     QColor m_green;
     QColor m_yellow;
     QColor m_red;

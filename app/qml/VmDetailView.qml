@@ -33,11 +33,8 @@ Item {
         return "no IP"
     }
 
-    function statusTone(st) {
-        if (st === "running") return Theme.green
-        if (st === "starting" || st === "paused" || st === "stopping") return Theme.yellow
-        if (st === "error") return Theme.red
-        return Theme.muted
+    function currentTerm() {
+        return termRepeater.itemAt(currentTermIdx)
     }
 
     function refreshActiveVmTabCount() {
@@ -117,194 +114,286 @@ Item {
         }
     }
 
+    component KeyValue: Item {
+        property string label: ""
+        property string value: ""
+
+        Layout.fillWidth: true
+        implicitHeight: 38
+
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            width: 112
+            text: parent.label
+            font.family: Theme.uiFont
+            font.pixelSize: 12
+            color: Theme.muted
+            elide: Text.ElideRight
+        }
+
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.leftMargin: 120
+            anchors.right: parent.right
+            text: parent.value
+            font.family: Theme.monoFont
+            font.pixelSize: 12
+            color: Theme.foreground
+            elide: Text.ElideRight
+        }
+
+        OmDivider {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+        }
+    }
+
+    component CommandRow: Item {
+        id: commandRow
+
+        property string label: ""
+        property string command: ""
+
+        Layout.fillWidth: true
+        implicitHeight: 42
+
+        RowLayout {
+            anchors.fill: parent
+            spacing: 8
+
+            Text {
+                Layout.preferredWidth: 112
+                text: commandRow.label
+                font.family: Theme.uiFont
+                font.pixelSize: 12
+                color: Theme.muted
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: commandRow.command
+                font.family: Theme.monoFont
+                font.pixelSize: 12
+                color: Theme.foreground
+                elide: Text.ElideMiddle
+            }
+
+            OmButton {
+                text: "Copy"
+                variant: "ghost"
+                muted: true
+                compact: true
+                onClicked: App.copyToClipboard(commandRow.command)
+            }
+        }
+
+        OmDivider {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+        }
+    }
+
+    OmMenu {
+        id: termMenu
+
+        OmMenuItem {
+            text: "Copy"
+            onTriggered: root.currentTerm().copySelection()
+        }
+        OmMenuItem {
+            text: "Paste"
+            onTriggered: root.currentTerm().pasteClipboard()
+        }
+        OmMenuSeparator {}
+        OmMenuItem {
+            text: "Reconnect"
+            onTriggered: root.currentTerm().reconnect()
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        // Header bar
-        Rectangle {
+        // Header: identity on the left, view switcher in the middle, the few essential controls on the right
+        Item {
             Layout.fillWidth: true
-            implicitHeight: headerLayout.implicitHeight + 24
-            color: Theme.surface
+            implicitHeight: 48
 
-            Rectangle {
+            RowLayout {
+                id: identity
+                anchors.left: parent.left
+                anchors.leftMargin: 18
+                anchors.right: viewTabs.left
+                anchors.rightMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+
+                OmDot {
+                    id: statusDot
+                    implicitWidth: 8
+                    implicitHeight: 8
+                    status: vm.state || "stopped"
+                }
+
+                Text {
+                    Layout.maximumWidth: 240
+                    text: vm.name || ""
+                    font.family: Theme.uiFont
+                    font.pixelSize: 15
+                    font.weight: Font.DemiBold
+                    color: Theme.foreground
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    visible: statusDot.status !== "running"
+                    text: statusDot.status
+                    font.family: Theme.uiFont
+                    font.pixelSize: 12
+                    font.weight: Font.Medium
+                    color: statusDot.tone
+                }
+
+                OmBadge {
+                    visible: vm.ephemeral === true
+                    text: "scratch"
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 2
+                    font.family: Theme.monoFont
+                    font.pixelSize: 12
+                    color: Theme.muted
+                    elide: Text.ElideRight
+                    text: {
+                        var parts = []
+                        if (vm.vcpus) parts.push(vm.vcpus + " vCPU")
+                        if (vm.memory_mb) {
+                            parts.push(vm.memory_mb >= 1024 ? (Math.round(vm.memory_mb / 102.4) / 10) + " GB"
+                                                            : vm.memory_mb + " MB")
+                        }
+                        parts.push(root.vmDisplayIp())
+                        return parts.join(" · ")
+                    }
+                }
+            }
+
+            OmSegmentedControl {
+                id: viewTabs
+                anchors.verticalCenter: parent.verticalCenter
+                // Centered, but yields to a long identity on the left and never crowds the actions on the right
+                x: Math.min(Math.max((parent.width - width) / 2, identity.x + identity.implicitWidth + 16),
+                            headerActions.x - width - 16)
+                compact: true
+                model: [
+                    { value: 0, label: "Terminal" },
+                    { value: 1, label: App.snapshots.length > 0 ? "Snapshots  " + App.snapshots.length : "Snapshots" },
+                    { value: 2, label: "Overview" }
+                ]
+                value: root.activeTab
+                onActivated: function(tab) {
+                    root.activeTab = tab
+                    if (tab === 1 && vm && vm.name) {
+                        App.refreshSnapshots(vm.name)
+                    }
+                }
+            }
+
+            RowLayout {
+                id: headerActions
+                anchors.right: parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+
+                OmButton {
+                    visible: App.recording
+                    text: "● Rec"
+                    destructive: true
+                    compact: true
+                    tip: "Stop recording"
+                    onClicked: App.toggleRecording(vm.name)
+                }
+
+                OmButton {
+                    text: "Control"
+                    variant: "primary"
+                    compact: true
+                    enabled: root.isRunning
+                    tip: "Open remote desktop with Gliff"
+                    onClicked: App.launchControl(vm.name, false)
+                }
+
+                OmButton {
+                    text: root.isRunning ? "Stop" : (root.isPaused ? "Resume" : "Start")
+                    compact: true
+                    onClicked: {
+                        if (root.isRunning) App.stopVm(vm.name, false)
+                        else if (root.isPaused) App.resumeVm(vm.name)
+                        else App.startVm(vm.name)
+                    }
+                }
+
+                OmButton {
+                    glyph: "more"
+                    variant: "ghost"
+                    compact: true
+                    down: pressed || moreMenu.visible
+                    tip: "More actions"
+                    onClicked: moreMenu.visible ? moreMenu.close() : moreMenu.open()
+
+                    OmMenu {
+                        id: moreMenu
+                        x: parent.width - width
+                        y: parent.height + 6
+                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+                        OmMenuItem {
+                            text: "Restart"
+                            enabled: root.isRunning
+                            onTriggered: App.restartVm(vm.name)
+                        }
+                        OmMenuItem {
+                            text: root.isPaused ? "Resume" : "Pause"
+                            enabled: root.isRunning || root.isPaused
+                            onTriggered: root.isPaused ? App.resumeVm(vm.name) : App.pauseVm(vm.name)
+                        }
+                        OmMenuItem {
+                            text: App.recording ? "Stop Recording" : "Record Video"
+                            enabled: root.isRunning
+                            onTriggered: App.toggleRecording(vm.name)
+                        }
+                        OmMenuItem {
+                            text: "Take Screenshot"
+                            enabled: root.isRunning
+                            onTriggered: App.takeScreenshot(vm.name)
+                        }
+                        OmMenuItem {
+                            text: "Save as Template…"
+                            onTriggered: root.requestSaveAsTemplate(vm.name)
+                        }
+                        OmMenuSeparator {}
+                        OmMenuItem {
+                            text: "Delete VM…"
+                            destructive: true
+                            onTriggered: root.requestDeleteVm(vm.name, root.isRunning || root.isPaused)
+                        }
+                    }
+                }
+            }
+
+            OmDivider {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                height: 1
-                color: Theme.border
-            }
-
-            ColumnLayout {
-                id: headerLayout
-                anchors.fill: parent
-                anchors.margins: 12
-                anchors.leftMargin: 18
-                anchors.rightMargin: 18
-                spacing: 10
-
-                // Top row: Name + status + primary actions
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-
-                        RowLayout {
-                            spacing: 8
-
-                            Text {
-                                text: vm.name || ""
-                                font.family: Theme.uiFont
-                                font.pixelSize: 18
-                                font.weight: Font.Bold
-                                color: Theme.foreground
-                            }
-
-                            OmBadge {
-                                text: (vm.state || "stopped").toUpperCase()
-                                tone: root.statusTone(vm.state)
-                            }
-
-                            OmBadge {
-                                text: (vm.mode || "tiny").toUpperCase()
-                                tone: Theme.blue
-                            }
-
-                            OmBadge {
-                                visible: vm.ephemeral === true
-                                text: "SCRATCH"
-                                tone: Theme.yellow
-                            }
-                        }
-
-                        Text {
-                            font.family: Theme.monoFont
-                            font.pixelSize: 12
-                            color: Theme.muted
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
-                            text: {
-                                var vcpu = (vm.vcpus || 0) + " vCPU"
-                                var ram = vm.memory_mb ? ((vm.memory_mb >= 1024 ? (vm.memory_mb / 1024) + " GB" : vm.memory_mb + " MB") + " RAM") : ""
-                                var disk = (vm.disk_gb || 0) + " GB disk"
-                                var rss = vm.mem_rss_bytes ? (" · " + App.formatBytes(vm.mem_rss_bytes) + " RSS") : ""
-                                return vcpu + " · " + ram + " · " + disk + " · " + root.vmDisplayIp() + rss
-                            }
-                        }
-                    }
-
-                    // Primary Control (Gliff) button
-                    OmButton {
-                        text: "Control"
-                        variant: "primary"
-                        enabled: root.isRunning
-                        ToolTip.visible: hovered
-                        ToolTip.text: "Open remote desktop with Gliff"
-                        onClicked: App.launchControl(vm.name, false)
-                    }
-
-                    OmButton {
-                        text: root.isRunning ? "Stop" : (root.isPaused ? "Resume" : "Start")
-                        onClicked: {
-                            if (root.isRunning) App.stopVm(vm.name, false)
-                            else if (root.isPaused) App.resumeVm(vm.name)
-                            else App.startVm(vm.name)
-                        }
-                    }
-
-                    OmButton {
-                        text: "Restart"
-                        enabled: root.isRunning
-                        onClicked: App.restartVm(vm.name)
-                    }
-
-                    OmButton {
-                        text: root.isPaused ? "Resume" : "Pause"
-                        enabled: root.isRunning || root.isPaused
-                        onClicked: root.isPaused ? App.resumeVm(vm.name) : App.pauseVm(vm.name)
-                    }
-
-                    OmButton {
-                        text: App.recording ? "● Stop Rec" : "Record"
-                        variant: App.recording ? "danger" : "default"
-                        enabled: root.isRunning
-                        ToolTip.visible: hovered
-                        ToolTip.text: App.recording ? "Stop VM video recording" : "Record VM screen video"
-                        onClicked: App.toggleRecording(vm.name)
-                    }
-
-                    OmButton {
-                        text: "Screenshot"
-                        enabled: root.isRunning
-                        ToolTip.visible: hovered
-                        ToolTip.text: "Save VM screenshot to Pictures"
-                        onClicked: App.takeScreenshot(vm.name)
-                    }
-
-                    OmButton {
-                        text: "Save as Template"
-                        onClicked: root.requestSaveAsTemplate(vm.name)
-                    }
-
-                    OmButton {
-                        text: "Delete"
-                        variant: "danger"
-                        onClicked: root.requestDeleteVm(vm.name, root.isRunning || root.isPaused)
-                    }
-                }
-
-                // Sub-tabs: Terminal | Snapshots | Overview & Config
-                RowLayout {
-                    spacing: 4
-
-                    Repeater {
-                        model: ["Terminal", "Snapshots", "Overview & Config"]
-                        delegate: Rectangle {
-                            required property string modelData
-                            required property int index
-                            implicitWidth: tabLabel.implicitWidth + 24
-                            implicitHeight: 30
-                            radius: 6
-                            color: root.activeTab === index
-                                ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.16)
-                                : (tabHover.containsMouse ? Theme.surfaceHover : "transparent")
-
-                            Text {
-                                id: tabLabel
-                                anchors.centerIn: parent
-                                text: index === 1 && App.snapshots.length > 0
-                                    ? (modelData + " (" + App.snapshots.length + ")")
-                                    : modelData
-                                font.family: Theme.uiFont
-                                font.pixelSize: 13
-                                font.weight: root.activeTab === index ? Font.DemiBold : Font.Normal
-                                color: root.activeTab === index ? Theme.accent : Theme.muted
-                            }
-
-                            MouseArea {
-                                id: tabHover
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    root.activeTab = index
-                                    if (index === 1 && vm && vm.name) {
-                                        App.refreshSnapshots(vm.name)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Item { Layout.fillWidth: true }
-                }
             }
         }
 
-        // Tab content area
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -314,25 +403,16 @@ Item {
             ColumnLayout {
                 spacing: 0
 
-                // Slim terminal toolbar
-                Rectangle {
+                // Slim session strip, flush with the terminal surface
+                Item {
                     Layout.fillWidth: true
-                    height: 36
-                    color: Theme.surfaceAlt
-
-                    Rectangle {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        height: 1
-                        color: Theme.border
-                    }
+                    implicitHeight: 32
 
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 12
-                        anchors.rightMargin: 12
-                        spacing: 6
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 2
 
                         Repeater {
                             model: termTabsModel
@@ -340,21 +420,18 @@ Item {
                                 required property int index
                                 required property string label
                                 required property string vmName
+                                readonly property bool current: root.currentTermIdx === index
+
                                 visible: vmName === (root.vm.name || "")
-                                implicitWidth: termTabRow.implicitWidth + 14
-                                implicitHeight: 24
+                                implicitWidth: termTabRow.implicitWidth + 12
+                                implicitHeight: 22
                                 radius: 5
-                                color: root.currentTermIdx === index
-                                    ? Theme.surface
-                                    : (tabSelectArea.containsMouse ? Theme.surfaceHover : "transparent")
-                                border.width: root.currentTermIdx === index ? 1 : 0
-                                border.color: Theme.border
+                                color: Qt.alpha(Theme.foreground, current ? 0.08 : (tabSelectArea.containsMouse ? 0.04 : 0))
 
                                 MouseArea {
                                     id: tabSelectArea
                                     anchors.fill: parent
                                     hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
                                     onClicked: {
                                         root.currentTermIdx = index
                                         var t = termRepeater.itemAt(index)
@@ -364,32 +441,27 @@ Item {
 
                                 RowLayout {
                                     id: termTabRow
-                                    anchors.centerIn: parent
-                                    spacing: 6
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    x: 8
+                                    spacing: 2
 
                                     Text {
                                         text: label
                                         font.family: Theme.monoFont
                                         font.pixelSize: 11
-                                        color: root.currentTermIdx === index ? Theme.foreground : Theme.muted
+                                        color: current ? Theme.foreground : Theme.muted
                                     }
 
-                                    Item {
-                                        implicitWidth: 16
-                                        implicitHeight: 16
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: "×"
-                                            font.pixelSize: 12
-                                            color: closeTabArea.containsMouse ? Theme.foreground : Theme.muted
-                                        }
+                                    OmIcon {
+                                        name: "close"
+                                        size: 12
+                                        opacity: current || tabSelectArea.containsMouse || closeTabArea.containsMouse ? 1 : 0
+                                        color: closeTabArea.containsMouse ? Theme.foreground : Theme.muted
 
                                         MouseArea {
                                             id: closeTabArea
                                             anchors.fill: parent
                                             hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
                                             onClicked: root.closeTerminalTab(index)
                                         }
                                     }
@@ -398,89 +470,69 @@ Item {
                         }
 
                         OmButton {
-                            text: "+ SSH"
-                            compact: true
+                            implicitHeight: 22
+                            glyph: "plus"
                             variant: "ghost"
+                            muted: true
+                            tip: "New SSH session"
                             onClicked: root.addTerminalTab("ssh")
-                        }
-
-                        OmButton {
-                            visible: root.isLocalHost
-                            text: "+ Serial"
-                            compact: true
-                            variant: "ghost"
-                            ToolTip.visible: hovered
-                            ToolTip.text: "Open local serial rescue console"
-                            onClicked: root.addTerminalTab("serial")
                         }
 
                         Item { Layout.fillWidth: true }
 
                         OmButton {
+                            implicitHeight: 22
+                            visible: root.isLocalHost
+                            text: "Serial"
+                            variant: "ghost"
+                            muted: true
+                            compact: true
+                            tip: "Open local serial rescue console"
+                            onClicked: root.addTerminalTab("serial")
+                        }
+
+                        OmButton {
+                            implicitHeight: 22
                             text: "Reconnect"
-                            compact: true
                             variant: "ghost"
+                            muted: true
+                            compact: true
                             enabled: root.activeVmTabCount > 0
-                            onClicked: {
-                                var item = termRepeater.itemAt(root.currentTermIdx)
-                                if (item) item.reconnect()
-                            }
+                            onClicked: root.currentTerm().reconnect()
                         }
 
                         OmButton {
-                            text: "A-"
-                            compact: true
+                            implicitHeight: 22
+                            text: "A−"
                             variant: "ghost"
+                            muted: true
+                            compact: true
                             enabled: root.activeVmTabCount > 0
-                            onClicked: {
-                                var item = termRepeater.itemAt(root.currentTermIdx)
-                                if (item) item.zoomOut()
-                            }
+                            tip: "Smaller text"
+                            onClicked: root.currentTerm().zoomOut()
                         }
 
                         OmButton {
+                            implicitHeight: 22
                             text: "A+"
-                            compact: true
                             variant: "ghost"
-                            enabled: root.activeVmTabCount > 0
-                            onClicked: {
-                                var item = termRepeater.itemAt(root.currentTermIdx)
-                                if (item) item.zoomIn()
-                            }
-                        }
-
-                        OmButton {
-                            text: "Copy"
+                            muted: true
                             compact: true
-                            variant: "ghost"
                             enabled: root.activeVmTabCount > 0
-                            onClicked: {
-                                var item = termRepeater.itemAt(root.currentTermIdx)
-                                if (item) item.copySelection()
-                            }
-                        }
-
-                        OmButton {
-                            text: "Paste"
-                            compact: true
-                            variant: "ghost"
-                            enabled: root.activeVmTabCount > 0
-                            onClicked: {
-                                var item = termRepeater.itemAt(root.currentTermIdx)
-                                if (item) item.pasteClipboard()
-                            }
+                            tip: "Larger text"
+                            onClicked: root.currentTerm().zoomIn()
                         }
                     }
                 }
 
-                // Terminal container
-                Rectangle {
+                Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    color: Theme.background
 
+                    // Inset so terminal text lines up with the header and session strip
                     Item {
                         anchors.fill: parent
+                        anchors.leftMargin: 10
                         visible: root.activeVmTabCount > 0
 
                         Repeater {
@@ -500,7 +552,7 @@ Item {
                                 backgroundColor: Theme.background
                                 foregroundColor: Theme.foreground
                                 cursorColor: Theme.accent
-                                selectionColor: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
+                                selectionColor: Qt.alpha(Theme.accent, 0.35)
                                 ansiPalette: Theme.ansiPalette
 
                                 function reconnect() {
@@ -518,6 +570,11 @@ Item {
                                 onSessionExited: function(code) {
                                     writeStatusLine("\r\n\x1b[2m[Session exited with status " + code + " — click Reconnect to restart]\x1b[0m")
                                 }
+
+                                TapHandler {
+                                    acceptedButtons: Qt.RightButton
+                                    onTapped: function(point) { termMenu.popup(termView, point.position) }
+                                }
                             }
                         }
                     }
@@ -525,18 +582,17 @@ Item {
                     // Empty state when VM is stopped/starting or no tabs open
                     ColumnLayout {
                         anchors.centerIn: parent
-                        spacing: 10
+                        spacing: 16
                         visible: root.activeVmTabCount === 0
 
                         Text {
                             Layout.alignment: Qt.AlignHCenter
                             text: vm.state === "running"
-                                ? "No terminal tab open"
-                                : ("Instance " + (vm.name || "") + " is " + (vm.state || "stopped"))
+                                ? "No terminal session open"
+                                : ((vm.name || "") + " is " + (vm.state || "stopped"))
                             font.family: Theme.uiFont
-                            font.pixelSize: 15
-                            font.weight: Font.Medium
-                            color: Theme.foreground
+                            font.pixelSize: 14
+                            color: Theme.muted
                         }
 
                         RowLayout {
@@ -552,7 +608,6 @@ Item {
 
                             OmButton {
                                 text: "Open SSH Terminal"
-                                variant: root.isRunning ? "primary" : "default"
                                 onClicked: root.addTerminalTab("ssh")
                             }
 
@@ -567,369 +622,154 @@ Item {
             }
 
             // TAB 1: Snapshots
-            ScrollView {
-                clip: true
-                contentWidth: availableWidth
+            OmPage {
+                OmSectionHeader {
+                    title: "Snapshots"
+                    description: "Capture disk and RAM state before risky changes, then roll back instantly."
+                }
 
-                ColumnLayout {
-                    width: parent.width - 40
-                    x: 20
-                    y: 20
-                    spacing: 14
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 12
+                    Layout.bottomMargin: 12
+                    spacing: 8
 
-                    Rectangle {
+                    OmTextField {
+                        id: snapNameInput
                         Layout.fillWidth: true
-                        implicitHeight: snapCreateRow.implicitHeight + 24
-                        radius: 8
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.border
-
-                        RowLayout {
-                            id: snapCreateRow
-                            anchors.fill: parent
-                            anchors.margins: 12
-                            spacing: 10
-
-                            OmTextField {
-                                id: snapNameInput
-                                Layout.fillWidth: true
-                                placeholderText: "Snapshot name (optional, auto-timestamped if blank)"
-                                onAccepted: {
-                                    App.createSnapshot(vm.name, snapNameInput.text)
-                                    snapNameInput.text = ""
-                                }
-                            }
-
-                            OmButton {
-                                text: "Create Snapshot"
-                                variant: "primary"
-                                onClicked: {
-                                    App.createSnapshot(vm.name, snapNameInput.text)
-                                    snapNameInput.text = ""
-                                }
-                            }
-                        }
+                        placeholderText: "Snapshot name (optional, timestamped if blank)"
+                        onAccepted: createSnapshotButton.clicked()
                     }
 
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Math.max(96, snapListCol.implicitHeight + 20)
-                        radius: 8
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.border
-
-                        ColumnLayout {
-                            id: snapListCol
-                            anchors.fill: parent
-                            anchors.margins: 10
-                            spacing: 6
-
-                            Repeater {
-                                model: App.snapshots
-                                delegate: Rectangle {
-                                    required property var modelData
-                                    Layout.fillWidth: true
-                                    height: 46
-                                    radius: 6
-                                    color: Theme.surfaceAlt
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 12
-                                        anchors.rightMargin: 12
-                                        spacing: 10
-
-                                        Text {
-                                            text: modelData.name || ""
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: 13
-                                            font.weight: Font.Medium
-                                            color: Theme.foreground
-                                        }
-
-                                        OmBadge {
-                                            text: modelData.has_ram ? "RAM + DISK" : "DISK"
-                                            tone: modelData.has_ram ? Theme.green : Theme.blue
-                                        }
-
-                                        Text {
-                                            text: modelData.vm_size || ""
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: 11
-                                            color: Theme.muted
-                                        }
-
-                                        Item { Layout.fillWidth: true }
-
-                                        Text {
-                                            text: modelData.created_at ? String(modelData.created_at).slice(0, 19).replace("T", " ") : ""
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: 11
-                                            color: Theme.muted
-                                        }
-
-                                        OmButton {
-                                            text: "Restore"
-                                            compact: true
-                                            onClicked: App.restoreSnapshot(vm.name, modelData.name)
-                                        }
-
-                                        OmButton {
-                                            text: "Delete"
-                                            compact: true
-                                            variant: "danger"
-                                            onClicked: App.deleteSnapshot(vm.name, modelData.name)
-                                        }
-                                    }
-                                }
-                            }
-
-                            Text {
-                                visible: App.snapshots.length === 0
-                                Layout.alignment: Qt.AlignHCenter
-                                Layout.topMargin: 20
-                                Layout.bottomMargin: 20
-                                text: "No snapshots yet. Capture a snapshot before risky changes to roll back instantaneously."
-                                font.family: Theme.uiFont
-                                font.pixelSize: 13
-                                color: Theme.muted
-                            }
+                    OmButton {
+                        id: createSnapshotButton
+                        text: "Create Snapshot"
+                        onClicked: {
+                            App.createSnapshot(vm.name, snapNameInput.text)
+                            snapNameInput.text = ""
                         }
                     }
                 }
+
+                OmDivider { Layout.fillWidth: true }
+
+                Repeater {
+                    model: App.snapshots
+                    delegate: OmListRow {
+                        required property var modelData
+
+                        title: modelData.name || ""
+                        monoTitle: true
+                        tag: modelData.has_ram ? "RAM + disk" : "disk"
+                        detail: {
+                            var parts = []
+                            if (modelData.created_at) parts.push(String(modelData.created_at).slice(0, 19).replace("T", " "))
+                            if (modelData.vm_size) parts.push(modelData.vm_size)
+                            return parts.join(" · ")
+                        }
+
+                        OmButton {
+                            text: "Restore"
+                            compact: true
+                            onClicked: App.restoreSnapshot(vm.name, modelData.name)
+                        }
+
+                        OmButton {
+                            text: "Delete"
+                            variant: "ghost"
+                            destructive: true
+                            compact: true
+                            onClicked: App.deleteSnapshot(vm.name, modelData.name)
+                        }
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 40
+                    visible: App.snapshots.length === 0
+                    text: "No snapshots yet"
+                    horizontalAlignment: Text.AlignHCenter
+                    font.family: Theme.uiFont
+                    font.pixelSize: 13
+                    color: Theme.muted
+                }
             }
 
-            // TAB 2: Overview & Config
-            ScrollView {
-                clip: true
-                contentWidth: availableWidth
+            // TAB 2: Overview
+            OmPage {
+                OmSectionHeader { title: "Instance" }
 
-                ColumnLayout {
-                    width: parent.width - 40
-                    x: 20
-                    y: 20
-                    spacing: 14
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: 2
+                    columnSpacing: 40
+                    rowSpacing: 0
+                    uniformCellWidths: true
 
-                    // Specs + Security/Isolation badges
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: specCol.implicitHeight + 28
-                        radius: 8
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.border
-
-                        ColumnLayout {
-                            id: specCol
-                            anchors.fill: parent
-                            anchors.margins: 14
-                            spacing: 12
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 8
-
-                                Text {
-                                    text: "Instance Overview"
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 14
-                                    font.weight: Font.DemiBold
-                                    color: Theme.foreground
-                                    Layout.fillWidth: true
-                                }
-
-                                OmBadge {
-                                    visible: vm.isolate_network === true
-                                    text: "ISOLATED NETWORK"
-                                    tone: Theme.green
-                                }
-
-                                OmBadge {
-                                    visible: vm.pure_tailscale_ssh === true
-                                    text: "PURE TAILSCALE SSH"
-                                    tone: Theme.accent
-                                }
-
-                                OmBadge {
-                                    visible: vm.tailscale_accept_routes === false
-                                    text: "NO ACCEPT ROUTES"
-                                    tone: Theme.yellow
-                                }
-                            }
-
-                            GridLayout {
-                                Layout.fillWidth: true
-                                columns: 4
-                                columnSpacing: 16
-                                rowSpacing: 10
-
-                                Repeater {
-                                    model: [
-                                        { k: "Template / Image", v: vm.image || vm.iso || "Blank disk" },
-                                        { k: "Compute", v: (vm.vcpus || 0) + " vCPU · " + (vm.memory_mb || 0) + " MB" },
-                                        { k: "Disk", v: (vm.disk_gb || 0) + " GB" + (vm.disk_actual_bytes ? (" (" + App.formatBytes(vm.disk_actual_bytes) + " used)") : "") },
-                                        { k: "Firmware", v: vm.uefi ? "UEFI (OVMF)" : "BIOS" },
-                                        { k: "Username", v: vm.username || "omarchy" },
-                                        { k: "Tailscale DNS", v: vm.tailscale_dns || "—" },
-                                        { k: "Tailscale IP", v: vm.tailscale_ip || "—" },
-                                        { k: "Network / SSH", v: (vm.network_mode || "user") + (vm.ssh_port ? (" · port " + vm.ssh_port) : "") }
-                                    ]
-                                    delegate: ColumnLayout {
-                                        required property var modelData
-                                        spacing: 2
-                                        Text {
-                                            text: modelData.k
-                                            font.family: Theme.uiFont
-                                            font.pixelSize: 11
-                                            color: Theme.muted
-                                        }
-                                        Text {
-                                            text: modelData.v
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: 12
-                                            color: Theme.foreground
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
-                                        }
-                                    }
-                                }
-                            }
+                    KeyValue { label: "Image"; value: vm.image || vm.iso || "Blank disk" }
+                    KeyValue { label: "Mode"; value: vm.mode || "tiny" }
+                    KeyValue { label: "Compute"; value: (vm.vcpus || 0) + " vCPU · " + (vm.memory_mb || 0) + " MB" }
+                    KeyValue {
+                        label: "Disk"
+                        value: (vm.disk_gb || 0) + " GB" + (vm.disk_actual_bytes ? (" (" + App.formatBytes(vm.disk_actual_bytes) + " used)") : "")
+                    }
+                    KeyValue { label: "Firmware"; value: vm.uefi ? "UEFI (OVMF)" : "BIOS" }
+                    KeyValue { label: "Username"; value: vm.username || "omarchy" }
+                    KeyValue { label: "Network"; value: (vm.network_mode || "user") + (vm.ssh_port ? (" · port " + vm.ssh_port) : "") }
+                    KeyValue {
+                        label: "Isolation"
+                        value: {
+                            var flags = []
+                            if (vm.isolate_network === true) flags.push("isolated network")
+                            if (vm.pure_tailscale_ssh === true) flags.push("pure Tailscale SSH")
+                            if (vm.tailscale_accept_routes === false) flags.push("no accept routes")
+                            return flags.length > 0 ? flags.join(" · ") : "—"
                         }
                     }
+                    KeyValue { label: "Tailscale DNS"; value: vm.tailscale_dns || "—" }
+                    KeyValue { label: "Tailscale IP"; value: vm.tailscale_ip || "—" }
+                }
 
-                    // Quick Copy SSH & Control commands
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: cmdCol.implicitHeight + 28
-                        radius: 8
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.border
+                OmSectionHeader {
+                    Layout.topMargin: 36
+                    title: "Access"
+                }
 
-                        ColumnLayout {
-                            id: cmdCol
-                            anchors.fill: parent
-                            anchors.margins: 14
-                            spacing: 10
+                CommandRow {
+                    label: "SSH"
+                    command: App.sshCommandForVm(vm)
+                }
 
-                            Text {
-                                text: "Quick Access Commands"
-                                font.family: Theme.uiFont
-                                font.pixelSize: 14
-                                font.weight: Font.DemiBold
-                                color: Theme.foreground
-                            }
+                CommandRow {
+                    label: "Remote desktop"
+                    command: App.gliffCommandForVm(vm)
+                }
 
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 8
+                OmSectionHeader {
+                    Layout.topMargin: 36
+                    visible: cloudInit.visible
+                    title: "Cloud-init"
+                }
 
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    height: 34
-                                    radius: 6
-                                    color: Theme.background
-                                    border.width: 1
-                                    border.color: Theme.border
+                Rectangle {
+                    id: cloudInit
+                    Layout.fillWidth: true
+                    Layout.topMargin: 12
+                    visible: Boolean(vm.cloud_init && vm.cloud_init.length > 0)
+                    implicitHeight: cloudInitText.implicitHeight + 24
+                    radius: 8
+                    color: Qt.alpha(Theme.foreground, 0.04)
 
-                                    Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.margins: 10
-                                        text: App.sshCommandForVm(vm)
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: 12
-                                        color: Theme.foreground
-                                        elide: Text.ElideRight
-                                    }
-                                }
-
-                                OmButton {
-                                    text: "Copy SSH"
-                                    onClicked: App.copyToClipboard(App.sshCommandForVm(vm))
-                                }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 8
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    height: 34
-                                    radius: 6
-                                    color: Theme.background
-                                    border.width: 1
-                                    border.color: Theme.border
-
-                                    Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.margins: 10
-                                        text: App.gliffCommandForVm(vm)
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: 12
-                                        color: Theme.foreground
-                                        elide: Text.ElideRight
-                                    }
-                                }
-
-                                OmButton {
-                                    text: "Copy Control"
-                                    onClicked: App.copyToClipboard(App.gliffCommandForVm(vm))
-                                }
-                            }
-                        }
-                    }
-
-                    // Cloud-init script preview if attached
-                    Rectangle {
-                        visible: Boolean(vm.cloud_init && vm.cloud_init.length > 0)
-                        Layout.fillWidth: true
-                        implicitHeight: ciCol.implicitHeight + 28
-                        radius: 8
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: Theme.border
-
-                        ColumnLayout {
-                            id: ciCol
-                            anchors.fill: parent
-                            anchors.margins: 14
-                            spacing: 8
-
-                            Text {
-                                text: "Cloud-init / Setup Script"
-                                font.family: Theme.uiFont
-                                font.pixelSize: 14
-                                font.weight: Font.DemiBold
-                                color: Theme.foreground
-                            }
-
-                            Rectangle {
-                                Layout.fillWidth: true
-                                implicitHeight: Math.min(220, ciText.implicitHeight + 20)
-                                radius: 6
-                                color: Theme.background
-                                border.width: 1
-                                border.color: Theme.border
-
-                                Text {
-                                    id: ciText
-                                    anchors.fill: parent
-                                    anchors.margins: 10
-                                    text: vm.cloud_init || ""
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: 12
-                                    color: Theme.foreground
-                                    wrapMode: Text.WrapAnywhere
-                                }
-                            }
-                        }
+                    Text {
+                        id: cloudInitText
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        text: vm.cloud_init || ""
+                        font.family: Theme.monoFont
+                        font.pixelSize: 12
+                        color: Theme.foreground
+                        wrapMode: Text.WrapAnywhere
                     }
                 }
             }

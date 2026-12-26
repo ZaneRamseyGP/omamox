@@ -13,6 +13,9 @@ ApplicationWindow {
     title: "Omamox — " + (App.activeHost.name || "Local")
     color: Theme.background
 
+    palette.mid: Qt.alpha(Theme.foreground, 0.2)   // scroll bars
+    palette.dark: Qt.alpha(Theme.foreground, 0.35)
+
     property string currentSection: "vm" // "vm" | "templates" | "settings"
     property string pendingDeleteVm: ""
     property bool pendingDeleteRunning: false
@@ -30,7 +33,7 @@ ApplicationWindow {
 
         Sidebar {
             id: sidebar
-            Layout.preferredWidth: 268
+            Layout.preferredWidth: 236
             Layout.fillHeight: true
             currentSection: win.currentSection
             onOpenNewVm: newVmDialog.openWithDefaults("", "base")
@@ -61,20 +64,22 @@ ApplicationWindow {
             // Empty State when no VM selected
             ColumnLayout {
                 anchors.centerIn: parent
-                spacing: 12
+                width: Math.min(420, parent.width - 64)
+                spacing: 8
                 visible: win.currentSection === "vm" && App.selectedVmName.length === 0
 
                 Text {
-                    Layout.alignment: Qt.AlignHCenter
-                    text: App.connected ? "Virtual Omarchy" : "Hypervisor Disconnected"
+                    Layout.fillWidth: true
+                    text: App.connected ? "Virtual Omarchy" : "Hypervisor disconnected"
+                    horizontalAlignment: Text.AlignHCenter
                     font.family: Theme.uiFont
-                    font.pixelSize: 22
-                    font.weight: Font.Bold
+                    font.pixelSize: 18
+                    font.weight: Font.DemiBold
                     color: Theme.foreground
                 }
 
                 Text {
-                    Layout.alignment: Qt.AlignHCenter
+                    Layout.fillWidth: true
                     text: App.connected
                         ? (App.vms.length > 0
                            ? "Select an instance from the sidebar or launch a new one."
@@ -82,32 +87,37 @@ ApplicationWindow {
                         : (App.connectionError.length > 0
                            ? App.connectionError
                            : "Start the local daemon (omamox daemon) or switch to a remote hypervisor.")
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
                     font.family: Theme.uiFont
                     font.pixelSize: 13
+                    lineHeight: 1.25
                     color: Theme.muted
                 }
 
                 RowLayout {
                     Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: 12
                     spacing: 8
-                    Layout.topMargin: 6
 
                     OmButton {
-                        text: "+ New VM"
+                        visible: App.connected
+                        text: "New VM"
+                        glyph: "plus"
                         variant: "primary"
-                        enabled: App.connected
                         onClicked: newVmDialog.openWithDefaults("", "base")
-                    }
-
-                    OmButton {
-                        text: "Manage Hosts"
-                        onClicked: win.currentSection = "settings"
                     }
 
                     OmButton {
                         visible: !App.connected
                         text: "Retry Connection"
+                        variant: "primary"
                         onClicked: App.refreshAll()
+                    }
+
+                    OmButton {
+                        text: "Manage Hosts"
+                        onClicked: win.currentSection = "settings"
                     }
                 }
             }
@@ -132,73 +142,72 @@ ApplicationWindow {
             }
 
             // Busy pill (bottom-left of main pane)
-            Rectangle {
+            OmSurface {
                 visible: App.busyAction.length > 0
                 anchors.left: parent.left
                 anchors.bottom: parent.bottom
                 anchors.margins: 16
-                implicitWidth: busyText.implicitWidth + 24
-                height: 32
-                radius: 8
-                color: Theme.surfaceAlt
-                border.width: 1
-                border.color: Theme.borderStrong
+                implicitWidth: busyRow.implicitWidth + 26
+                implicitHeight: 34
 
-                Text {
-                    id: busyText
+                RowLayout {
+                    id: busyRow
                     anchors.centerIn: parent
-                    text: "◌ " + App.busyAction
-                    font.family: Theme.uiFont
-                    font.pixelSize: 12
-                    color: Theme.foreground
+                    spacing: 9
+
+                    OmDot {
+                        tone: Theme.accent
+
+                        SequentialAnimation on opacity {
+                            running: App.busyAction.length > 0
+                            loops: Animation.Infinite
+                            NumberAnimation { from: 1; to: 0.25; duration: 600; easing.type: Easing.InOutSine }
+                            NumberAnimation { from: 0.25; to: 1; duration: 600; easing.type: Easing.InOutSine }
+                        }
+                    }
+
+                    Text {
+                        text: App.busyAction
+                        font.family: Theme.uiFont
+                        font.pixelSize: 12
+                        color: Theme.foreground
+                    }
                 }
             }
 
             // Floating Toast notification (bottom-right)
-            Rectangle {
+            OmSurface {
                 visible: App.toastMessage.length > 0
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.margins: 16
-                implicitWidth: Math.min(460, toastRow.implicitWidth + 24)
-                height: 36
-                radius: 8
-                color: Theme.surface
-                border.width: 1
-                border.color: App.toastIsError ? Theme.red : Theme.accent
+                width: Math.min(460, toastRow.implicitWidth + 22)
+                implicitHeight: 34
 
                 RowLayout {
                     id: toastRow
                     anchors.fill: parent
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 10
-                    spacing: 8
+                    anchors.leftMargin: 13
+                    anchors.rightMargin: 5
+                    spacing: 9
 
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        color: App.toastIsError ? Theme.red : Theme.green
-                    }
+                    OmDot { tone: App.toastIsError ? Theme.red : Theme.green }
 
                     Text {
+                        Layout.fillWidth: true
                         text: App.toastMessage
                         font.family: Theme.uiFont
                         font.pixelSize: 12
                         color: Theme.foreground
                         elide: Text.ElideRight
-                        Layout.fillWidth: true
                     }
 
-                    Text {
-                        text: "×"
-                        font.pixelSize: 14
-                        color: Theme.muted
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: App.clearToast()
-                        }
+                    OmButton {
+                        implicitHeight: 24
+                        glyph: "close"
+                        variant: "ghost"
+                        muted: true
+                        onClicked: App.clearToast()
                     }
                 }
             }
@@ -218,69 +227,27 @@ ApplicationWindow {
         id: sealDialog
     }
 
-    Dialog {
+    OmDialog {
         id: deleteConfirmDialog
-        modal: true
-        anchors.centerIn: parent
+
         width: 400
-        padding: 0
-        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        title: "Delete " + win.pendingDeleteVm + "?"
+        description: win.pendingDeleteRunning
+            ? "This instance is currently running. Deleting it will force-stop the VM and permanently remove its disk and snapshots."
+            : "This will permanently remove the VM disk and all its snapshots."
 
-        background: Rectangle {
-            radius: 10
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.borderStrong
-        }
+        onAccepted: App.deleteVm(win.pendingDeleteVm, win.pendingDeleteRunning)
 
-        contentItem: ColumnLayout {
-            spacing: 12
-
-            Text {
-                Layout.topMargin: 18
-                Layout.leftMargin: 18
-                Layout.rightMargin: 18
-                text: "Delete " + win.pendingDeleteVm + "?"
-                font.family: Theme.uiFont
-                font.pixelSize: 16
-                font.weight: Font.Bold
-                color: Theme.foreground
+        actions: [
+            OmButton {
+                text: "Cancel"
+                onClicked: deleteConfirmDialog.reject()
+            },
+            OmButton {
+                text: win.pendingDeleteRunning ? "Force Delete" : "Delete VM"
+                destructive: true
+                onClicked: deleteConfirmDialog.accept()
             }
-
-            Text {
-                Layout.fillWidth: true
-                Layout.leftMargin: 18
-                Layout.rightMargin: 18
-                wrapMode: Text.WordWrap
-                text: win.pendingDeleteRunning
-                    ? "This instance is currently running. Deleting it will force-stop the VM and permanently remove its disk and snapshots."
-                    : "This will permanently remove the VM disk and all its snapshots."
-                font.family: Theme.uiFont
-                font.pixelSize: 13
-                color: Theme.muted
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.margins: 18
-                spacing: 8
-
-                Item { Layout.fillWidth: true }
-
-                OmButton {
-                    text: "Cancel"
-                    onClicked: deleteConfirmDialog.close()
-                }
-
-                OmButton {
-                    text: win.pendingDeleteRunning ? "Force Delete" : "Delete VM"
-                    variant: "danger"
-                    onClicked: {
-                        App.deleteVm(win.pendingDeleteVm, win.pendingDeleteRunning)
-                        deleteConfirmDialog.close()
-                    }
-                }
-            }
-        }
+        ]
     }
 }

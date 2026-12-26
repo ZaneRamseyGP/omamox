@@ -1,143 +1,130 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 
-ScrollView {
+OmPage {
     id: root
-    clip: true
-    contentWidth: availableWidth
 
     signal newVmFromTemplate(string imageName, string imageKind)
 
-    ColumnLayout {
-        width: root.width - 48
-        x: 24
-        y: 24
-        spacing: 16
+    component ImageSection: ColumnLayout {
+        id: section
 
-        RowLayout {
-            Layout.fillWidth: true
+        property string title: ""
+        property var images: []
+        signal newVm(var image)
 
-            ColumnLayout {
-                spacing: 3
-                Layout.fillWidth: true
-                Text {
-                    text: "Templates & Images"
-                    font.family: Theme.uiFont
-                    font.pixelSize: 20
-                    font.weight: Font.Bold
-                    color: Theme.foreground
+        Layout.fillWidth: true
+        Layout.topMargin: 32
+        visible: images.length > 0
+        spacing: 0
+
+        OmSectionHeader { title: section.title }
+
+        Repeater {
+            model: section.images
+            delegate: OmListRow {
+                required property var modelData
+
+                title: modelData.name || ""
+                detail: {
+                    var parts = [App.formatBytes(modelData.size_bytes || 0)]
+                    if (modelData.virtual_size && modelData.virtual_size !== modelData.size_bytes) {
+                        parts.push(App.formatBytes(modelData.virtual_size) + " virtual")
+                    }
+                    if (modelData.kind !== "iso") parts.push(modelData.format || "qcow2")
+                    if (modelData.description) parts.push(modelData.description)
+                    return parts.join(" · ")
                 }
-                Text {
-                    text: "Base templates and installer ISOs available on " + (App.activeHost.name || "Local")
-                    font.family: Theme.uiFont
-                    font.pixelSize: 12
-                    color: Theme.muted
+
+                OmButton {
+                    text: "New VM"
+                    compact: true
+                    onClicked: section.newVm(modelData)
+                }
+
+                OmButton {
+                    text: "Delete"
+                    variant: "ghost"
+                    destructive: true
+                    compact: true
+                    onClicked: App.deleteImage(modelData.name)
                 }
             }
+        }
+    }
 
-            OmButton {
-                text: "Refresh"
-                onClicked: App.refreshAll()
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: 16
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 4
+
+            Text {
+                Layout.fillWidth: true
+                text: "Templates"
+                font.family: Theme.uiFont
+                font.pixelSize: 20
+                font.weight: Font.DemiBold
+                color: Theme.foreground
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: "Base templates and installer ISOs on " + (App.activeHost.name || "Local")
+                font.family: Theme.uiFont
+                font.pixelSize: 13
+                color: Theme.muted
+                elide: Text.ElideRight
             }
         }
 
-        Rectangle {
+        OmButton {
+            text: "Refresh"
+            glyph: "refresh"
+            onClicked: App.refreshAll()
+        }
+    }
+
+    ImageSection {
+        title: "Base Templates"
+        images: App.baseTemplates
+        onNewVm: function(image) { root.newVmFromTemplate(image.name, image.kind || "base") }
+    }
+
+    ImageSection {
+        title: "Installer ISOs"
+        images: App.installerIsos
+        onNewVm: function(image) { root.newVmFromTemplate(image.name, "iso") }
+    }
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        Layout.topMargin: 32
+        visible: App.images.length === 0
+        spacing: 12
+
+        OmDivider { Layout.fillWidth: true }
+
+        Text {
             Layout.fillWidth: true
-            implicitHeight: Math.max(120, imgListCol.implicitHeight + 20)
-            radius: 8
-            color: Theme.surface
-            border.width: 1
-            border.color: Theme.border
+            Layout.topMargin: 36
+            text: "No templates or ISOs on this host"
+            horizontalAlignment: Text.AlignHCenter
+            font.family: Theme.uiFont
+            font.pixelSize: 14
+            color: Theme.foreground
+        }
 
-            ColumnLayout {
-                id: imgListCol
-                anchors.fill: parent
-                anchors.margins: 10
-                spacing: 8
-
-                Repeater {
-                    model: App.images
-                    delegate: Rectangle {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        height: 62
-                        radius: 7
-                        color: Theme.surfaceAlt
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 14
-                            anchors.rightMargin: 14
-                            spacing: 12
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 3
-
-                                RowLayout {
-                                    spacing: 8
-                                    Text {
-                                        text: modelData.name || ""
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: 14
-                                        font.weight: Font.DemiBold
-                                        color: Theme.foreground
-                                    }
-                                    OmBadge {
-                                        text: (modelData.kind === "iso") ? "ISO" : "TEMPLATE"
-                                        tone: (modelData.kind === "iso") ? Theme.yellow : Theme.accent
-                                    }
-                                    OmBadge {
-                                        text: (modelData.format || "qcow2").toUpperCase()
-                                        tone: Theme.muted
-                                    }
-                                }
-
-                                Text {
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: 11
-                                    color: Theme.muted
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                    text: {
-                                        var sz = App.formatBytes(modelData.size_bytes || 0)
-                                        var vsz = modelData.virtual_size ? (" · " + App.formatBytes(modelData.virtual_size) + " virtual") : ""
-                                        var desc = modelData.description ? (" · " + modelData.description) : ""
-                                        return sz + vsz + desc
-                                    }
-                                }
-                            }
-
-                            OmButton {
-                                text: "New VM"
-                                variant: "primary"
-                                compact: true
-                                onClicked: root.newVmFromTemplate(modelData.name, modelData.kind || "base")
-                            }
-
-                            OmButton {
-                                text: "Delete"
-                                variant: "danger"
-                                compact: true
-                                onClicked: App.deleteImage(modelData.name)
-                            }
-                        }
-                    }
-                }
-
-                Text {
-                    visible: App.images.length === 0
-                    Layout.alignment: Qt.AlignHCenter
-                    Layout.topMargin: 28
-                    Layout.bottomMargin: 28
-                    text: "No templates or ISOs found on this host.\nImport one via CLI (omamox image pull omarchy-cloud) or save any VM as a template."
-                    horizontalAlignment: Text.AlignHCenter
-                    font.family: Theme.uiFont
-                    font.pixelSize: 13
-                    color: Theme.muted
-                }
-            }
+        Text {
+            Layout.fillWidth: true
+            text: "Import one with omamox image pull omarchy-cloud, or save any VM as a template."
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            font.family: Theme.uiFont
+            font.pixelSize: 13
+            color: Theme.muted
         }
     }
 }

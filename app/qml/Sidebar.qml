@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 
 Rectangle {
@@ -11,327 +10,276 @@ Rectangle {
     signal sectionSelected(string section)
 
     color: Theme.surface
-    border.width: 0
-
-    // Right hairline border
-    Rectangle {
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.right: parent.right
-        width: 1
-        color: Theme.border
-    }
-
-    function stateColor(st) {
-        if (st === "running") return Theme.green
-        if (st === "starting" || st === "paused" || st === "stopping") return Theme.yellow
-        if (st === "error") return Theme.red
-        return Theme.muted
-    }
 
     function vmAddressHint(vm) {
         if (vm.tailscale_dns && vm.tailscale_dns.length > 0) return vm.tailscale_dns
         if (vm.tailscale_ip && vm.tailscale_ip.length > 0) return vm.tailscale_ip
         if (vm.guest_ips && vm.guest_ips.length > 0) return vm.guest_ips[0]
         if (vm.ssh_port && vm.ssh_port > 0) return "127.0.0.1:" + vm.ssh_port
-        return vm.preset || vm.mode || ""
+        return vm.state || ""
+    }
+
+    // "32C · 40/60 GB · 746 GB free"
+    function hostTelemetry() {
+        if (!App.connected) {
+            return App.connectionError.length > 0 ? App.connectionError : "Disconnected"
+        }
+        var info = App.hostInfo
+        var parts = []
+        if (info.cpu_cores) parts.push(info.cpu_cores + "C")
+        if (info.mem_total_bytes) {
+            var total = App.formatBytes(info.mem_total_bytes)
+            var used = App.formatBytes(info.mem_used_bytes || 0)
+            var unit = total.slice(total.lastIndexOf(" "))
+            parts.push((used.endsWith(unit) ? used.slice(0, -unit.length) : used) + "/" + total)
+        }
+        if (info.disk_free_bytes) parts.push(App.formatBytes(info.disk_free_bytes) + " free")
+        return parts.length > 0 ? parts.join(" · ") : "Connected"
+    }
+
+    component NavRow: Rectangle {
+        id: nav
+
+        property string label: ""
+        property string count: ""
+        property bool current: false
+        signal clicked()
+
+        Layout.fillWidth: true
+        implicitHeight: 30
+        radius: 6
+        color: current ? Qt.alpha(Theme.accent, 0.13)
+                       : Qt.alpha(Theme.foreground, navMouse.containsMouse ? 0.05 : 0)
+
+        Behavior on color { ColorAnimation { duration: 100 } }
+
+        MouseArea {
+            id: navMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: nav.clicked()
+        }
+
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.leftMargin: 10
+            text: nav.label
+            font.family: Theme.uiFont
+            font.pixelSize: 13
+            font.weight: nav.current ? Font.Medium : Font.Normal
+            color: nav.current || navMouse.containsMouse ? Theme.foreground : Qt.alpha(Theme.foreground, 0.75)
+        }
+
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: parent.right
+            anchors.rightMargin: 10
+            text: nav.count
+            font.family: Theme.monoFont
+            font.pixelSize: 11
+            color: Theme.muted
+        }
     }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 12
-        spacing: 10
+        anchors.rightMargin: 1
+        spacing: 0
 
-        // Host switcher card
-        Rectangle {
+        // Host row: its hairline continues the main header's across the window
+        RowLayout {
             Layout.fillWidth: true
-            implicitHeight: hostCol.implicitHeight + 18
-            radius: 8
-            color: Theme.surfaceAlt
-            border.width: 1
-            border.color: Theme.border
+            Layout.preferredHeight: 47
+            Layout.leftMargin: 14
+            Layout.rightMargin: 8
+            spacing: 2
 
-            ColumnLayout {
-                id: hostCol
-                anchors.fill: parent
-                anchors.margins: 9
-                spacing: 6
+            OmDot {
+                implicitWidth: 8
+                implicitHeight: 8
+                tone: App.connected ? Theme.green : Theme.red
+            }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        color: App.connected ? Theme.green : Theme.red
+            OmComboBox {
+                id: hostCombo
+                Layout.fillWidth: true
+                flat: true
+                model: App.hosts
+                textRole: "name"
+                detailFor: function(host) { return host.isLocal ? "local" : "remote" }
+                currentIndex: {
+                    for (var i = 0; i < App.hosts.length; ++i) {
+                        if (App.hosts[i].id === App.activeHostId) return i
                     }
-
-                    ComboBox {
-                        id: hostCombo
-                        Layout.fillWidth: true
-                        implicitHeight: 28
-                        model: App.hosts
-                        textRole: "name"
-                        currentIndex: {
-                            for (var i = 0; i < App.hosts.length; ++i) {
-                                if (App.hosts[i].id === App.activeHostId) return i
-                            }
-                            return 0
-                        }
-                        onActivated: function(idx) {
-                            if (idx >= 0 && idx < App.hosts.length) {
-                                App.selectHost(App.hosts[idx].id)
-                            }
-                        }
-
-                        contentItem: Text {
-                            leftPadding: 4
-                            rightPadding: 20
-                            text: hostCombo.displayText
-                            font.family: Theme.uiFont
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
-                            color: Theme.foreground
-                            verticalAlignment: Text.AlignVCenter
-                            elide: Text.ElideRight
-                        }
-
-                        background: Rectangle {
-                            radius: 5
-                            color: hostCombo.hovered ? Theme.surfaceHover : "transparent"
-                        }
-
-                        popup: Popup {
-                            y: hostCombo.height + 4
-                            width: hostCombo.width + 28
-                            padding: 4
-                            background: Rectangle {
-                                radius: 7
-                                color: Theme.surface
-                                border.width: 1
-                                border.color: Theme.borderStrong
-                            }
-                            contentItem: ListView {
-                                clip: true
-                                implicitHeight: contentHeight
-                                model: hostCombo.popup.visible ? hostCombo.delegateModel : null
-                            }
-                        }
-
-                        delegate: ItemDelegate {
-                            required property var modelData
-                            required property int index
-                            width: hostCombo.width + 20
-                            height: 32
-                            highlighted: hostCombo.highlightedIndex === index
-                            contentItem: RowLayout {
-                                spacing: 6
-                                Text {
-                                    text: modelData.name
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 13
-                                    color: Theme.foreground
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
-                                }
-                                Text {
-                                    text: modelData.isLocal ? "local" : "remote"
-                                    font.family: Theme.monoFont
-                                    font.pixelSize: 10
-                                    color: Theme.muted
-                                }
-                            }
-                            background: Rectangle {
-                                radius: 5
-                                color: parent.hovered ? Theme.surfaceHover : "transparent"
-                            }
-                        }
-                    }
-
-                    OmButton {
-                        text: "+"
-                        compact: true
-                        variant: "ghost"
-                        implicitWidth: 26
-                        ToolTip.visible: hovered
-                        ToolTip.text: "Add Remote Hypervisor"
-                        onClicked: sidebar.openAddHost()
-                    }
+                    return 0
                 }
-
-                // Live host metrics summary
-                Text {
-                    Layout.fillWidth: true
-                    font.family: Theme.monoFont
-                    font.pixelSize: 11
-                    color: App.connected ? Theme.muted : Theme.red
-                    elide: Text.ElideRight
-                    text: {
-                        if (!App.connected) {
-                            return App.connectionError.length > 0 ? App.connectionError : "Disconnected"
-                        }
-                        var hi = App.hostInfo
-                        var cpu = hi.cpu_cores ? (hi.cpu_cores + "C") : "—"
-                        var memUsed = hi.mem_used_bytes ? App.formatBytes(hi.mem_used_bytes) : "—"
-                        var memTot = hi.mem_total_bytes ? App.formatBytes(hi.mem_total_bytes) : "—"
-                        var diskFree = hi.disk_free_bytes ? (App.formatBytes(hi.disk_free_bytes) + " free") : ""
-                        return cpu + " · " + memUsed + "/" + memTot + (diskFree ? " · " + diskFree : "")
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    visible: App.connected
-
-                    Text {
-                        font.family: Theme.uiFont
-                        font.pixelSize: 11
-                        color: Theme.muted
-                        text: {
-                            var running = App.hostInfo.running_vms || 0
-                            var total = App.vms.length
-                            return running + " running · " + total + (total === 1 ? " VM" : " VMs")
-                        }
-                        Layout.fillWidth: true
-                    }
-
-                    Rectangle {
-                        visible: (App.pool.target || 0) > 0
-                        implicitWidth: warmLabel.implicitWidth + 10
-                        implicitHeight: 18
-                        radius: 9
-                        color: Qt.rgba(Theme.green.r, Theme.green.g, Theme.green.b, 0.14)
-                        Text {
-                            id: warmLabel
-                            anchors.centerIn: parent
-                            font.family: Theme.uiFont
-                            font.pixelSize: 10
-                            font.weight: Font.DemiBold
-                            color: Theme.green
-                            text: (App.pool.ready || 0) > 0
-                                  ? ("● " + App.pool.ready + " Warm")
-                                  : "◌ Warming"
-                        }
+                onActivated: function(idx) {
+                    if (idx >= 0 && idx < App.hosts.length) {
+                        App.selectHost(App.hosts[idx].id)
                     }
                 }
             }
+
+            OmButton {
+                glyph: "refresh"
+                variant: "ghost"
+                muted: true
+                compact: true
+                tip: "Refresh"
+                onClicked: App.refreshAll()
+            }
+
+            OmButton {
+                glyph: "plus"
+                variant: "ghost"
+                muted: true
+                compact: true
+                tip: "Add remote hypervisor"
+                onClicked: sidebar.openAddHost()
+            }
         }
 
-        // Primary + New button
-        OmButton {
+        OmDivider { Layout.fillWidth: true }
+
+        // Telemetry whisper, level with the terminal session strip
+        Text {
             Layout.fillWidth: true
-            text: "+ New VM"
-            variant: "primary"
-            enabled: App.connected
-            onClicked: sidebar.openNewVm()
+            Layout.preferredHeight: 32
+            Layout.leftMargin: 18
+            Layout.rightMargin: 12
+            text: sidebar.hostTelemetry()
+            verticalAlignment: Text.AlignVCenter
+            font.family: Theme.monoFont
+            font.pixelSize: 11
+            color: App.connected ? Theme.muted : Theme.red
+            elide: Text.ElideRight
         }
 
-        // Section label
+        // Instances
         RowLayout {
             Layout.fillWidth: true
-            Layout.topMargin: 2
+            Layout.leftMargin: 18
+            Layout.rightMargin: 8
+            Layout.topMargin: 8
+            Layout.bottomMargin: 4
+            spacing: 6
 
             Text {
                 text: "INSTANCES"
                 font.family: Theme.uiFont
                 font.pixelSize: 11
                 font.weight: Font.DemiBold
-                font.letterSpacing: 0.7
+                font.letterSpacing: 0.6
                 color: Theme.muted
-                Layout.fillWidth: true
             }
 
             Text {
+                Layout.fillWidth: true
+                visible: App.vms.length > 0
                 text: App.vms.length
                 font.family: Theme.monoFont
                 font.pixelSize: 11
-                color: Theme.muted
+                color: Qt.alpha(Theme.foreground, 0.3)
+            }
+
+            Item {
+                Layout.fillWidth: true
+                visible: App.vms.length === 0
+            }
+
+            OmButton {
+                text: "New"
+                glyph: "plus"
+                variant: "ghost"
+                muted: true
+                compact: true
+                spacing: 3
+                enabled: App.connected
+                tip: "New virtual machine"
+                onClicked: sidebar.openNewVm()
             }
         }
 
-        // VM List
-        ListView {
-            id: vmList
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            spacing: 4
-            model: App.vms
 
-            delegate: Rectangle {
-                required property var modelData
-                width: vmList.width
-                height: 54
-                radius: 7
+            ListView {
+                id: vmList
+                anchors.fill: parent
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                clip: true
+                spacing: 2
+                model: App.vms
 
-                readonly property bool isSelected: sidebar.currentSection === "vm" && App.selectedVmName === modelData.name
+                delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool isSelected: sidebar.currentSection === "vm" && App.selectedVmName === modelData.name
 
-                color: isSelected
-                    ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
-                    : (vmRowMouse.containsMouse ? Theme.surfaceHover : "transparent")
-                border.width: isSelected ? 1 : 0
-                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
+                    width: vmList.width
+                    height: 46
+                    radius: 6
+                    color: isSelected ? Qt.alpha(Theme.accent, 0.13)
+                                      : Qt.alpha(Theme.foreground, vmRowMouse.containsMouse ? 0.05 : 0)
 
-                MouseArea {
-                    id: vmRowMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        App.selectVm(modelData.name)
-                        sidebar.sectionSelected("vm")
-                    }
-                }
+                    Behavior on color { ColorAnimation { duration: 100 } }
 
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    spacing: 9
-
-                    Rectangle {
-                        width: 8
-                        height: 8
-                        radius: 4
-                        color: sidebar.stateColor(modelData.state)
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 2
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-
-                            Text {
-                                text: modelData.name
-                                font.family: Theme.uiFont
-                                font.pixelSize: 13
-                                font.weight: isSelected ? Font.DemiBold : Font.Medium
-                                color: Theme.foreground
-                                elide: Text.ElideRight
-                                Layout.fillWidth: true
-                            }
-
-                            Text {
-                                text: (modelData.preset || modelData.mode || "").toLowerCase()
-                                font.family: Theme.monoFont
-                                font.pixelSize: 10
-                                color: Theme.muted
-                            }
+                    MouseArea {
+                        id: vmRowMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            App.selectVm(modelData.name)
+                            sidebar.sectionSelected("vm")
                         }
+                    }
 
-                        Text {
-                            text: sidebar.vmAddressHint(modelData)
-                            font.family: Theme.monoFont
-                            font.pixelSize: 11
-                            color: Theme.muted
-                            elide: Text.ElideRight
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 11
+                        anchors.rightMargin: 10
+                        spacing: 10
+
+                        OmDot { status: modelData.state || "stopped" }
+
+                        ColumnLayout {
                             Layout.fillWidth: true
+                            spacing: 2
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: modelData.name
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: 13
+                                    font.weight: Font.Medium
+                                    color: Theme.foreground
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    text: (modelData.preset || modelData.mode || "").toLowerCase()
+                                    font.family: Theme.monoFont
+                                    font.pixelSize: 10
+                                    color: Theme.muted
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: sidebar.vmAddressHint(modelData)
+                                font.family: Theme.monoFont
+                                font.pixelSize: 11
+                                color: Theme.muted
+                                elide: Text.ElideRight
+                            }
                         }
                     }
                 }
@@ -339,107 +287,45 @@ Rectangle {
 
             Text {
                 anchors.centerIn: parent
+                width: parent.width - 40
                 visible: App.vms.length === 0
-                width: parent.width - 20
-                wrapMode: Text.WordWrap
+                text: App.connected ? "No instances yet" : "Not connected to a host"
                 horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
                 font.family: Theme.uiFont
                 font.pixelSize: 12
                 color: Theme.muted
-                text: App.connected ? "No VMs yet.\nClick + New VM to launch one." : "Connect to a host daemon\nto view VMs."
             }
         }
 
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.border
-        }
+        OmDivider { Layout.fillWidth: true }
 
-        // Bottom navigation: Templates, Settings, Refresh
+        // Navigation
         ColumnLayout {
             Layout.fillWidth: true
-            spacing: 4
+            Layout.margins: 8
+            spacing: 2
 
-            Rectangle {
-                Layout.fillWidth: true
-                height: 34
-                radius: 6
-                color: sidebar.currentSection === "templates"
-                    ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
-                    : (tplMouse.containsMouse ? Theme.surfaceHover : "transparent")
-
-                MouseArea {
-                    id: tplMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: sidebar.sectionSelected("templates")
-                }
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    Text {
-                        text: "Templates"
-                        font.family: Theme.uiFont
-                        font.pixelSize: 13
-                        font.weight: sidebar.currentSection === "templates" ? Font.DemiBold : Font.Normal
-                        color: sidebar.currentSection === "templates" ? Theme.accent : Theme.foreground
-                        Layout.fillWidth: true
-                    }
-                    Text {
-                        text: App.images.length
-                        font.family: Theme.monoFont
-                        font.pixelSize: 11
-                        color: Theme.muted
-                    }
-                }
+            NavRow {
+                label: "Templates"
+                count: App.images.length > 0 ? App.images.length : ""
+                current: sidebar.currentSection === "templates"
+                onClicked: sidebar.sectionSelected("templates")
             }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 4
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: 34
-                    radius: 6
-                    color: sidebar.currentSection === "settings"
-                        ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.14)
-                        : (cfgMouse.containsMouse ? Theme.surfaceHover : "transparent")
-
-                    MouseArea {
-                        id: cfgMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: sidebar.sectionSelected("settings")
-                    }
-
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        anchors.left: parent.left
-                        anchors.leftMargin: 10
-                        text: "Settings & Defaults"
-                        font.family: Theme.uiFont
-                        font.pixelSize: 13
-                        font.weight: sidebar.currentSection === "settings" ? Font.DemiBold : Font.Normal
-                        color: sidebar.currentSection === "settings" ? Theme.accent : Theme.foreground
-                    }
-                }
-
-                OmButton {
-                    text: "↻"
-                    compact: true
-                    variant: "ghost"
-                    implicitWidth: 32
-                    ToolTip.visible: hovered
-                    ToolTip.text: "Refresh"
-                    onClicked: App.refreshAll()
-                }
+            NavRow {
+                label: "Settings"
+                current: sidebar.currentSection === "settings"
+                onClicked: sidebar.sectionSelected("settings")
             }
         }
+    }
+
+    Rectangle {
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.right: parent.right
+        width: 1
+        color: Theme.border
     }
 }
