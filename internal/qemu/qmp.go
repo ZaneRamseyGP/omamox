@@ -205,6 +205,67 @@ func (c *QMPClient) SendKey(keys []string) error {
 	return err
 }
 
+// MouseAbsMax is the maximum absolute coordinate value for QEMU usb-tablet input events (0..32767).
+const MouseAbsMax = 32767
+
+// InputEvent represents a single QMP input-send-event entry.
+type InputEvent struct {
+	Type string `json:"type"`
+	Data any    `json:"data"`
+}
+
+// MouseMoveEvent builds an absolute pointer axis event ("x" or "y") clamped to 0..32767.
+func MouseMoveEvent(axis string, value int) InputEvent {
+	return InputEvent{
+		Type: "abs",
+		Data: map[string]any{
+			"axis":  axis,
+			"value": max(0, min(MouseAbsMax, value)),
+		},
+	}
+}
+
+// MouseButtonEvent builds a pointer button event ("left", "middle", "right", "wheel-up", "wheel-down").
+func MouseButtonEvent(button string, down bool) InputEvent {
+	return InputEvent{
+		Type: "btn",
+		Data: map[string]any{
+			"button": button,
+			"down":   down,
+		},
+	}
+}
+
+// SendMouseEvent injects one or more input events via QMP input-send-event.
+func (c *QMPClient) SendMouseEvent(events []InputEvent) error {
+	if len(events) == 0 {
+		return errors.New("at least one input event is required")
+	}
+	_, err := c.Execute("input-send-event", map[string]any{
+		"events": events,
+	})
+	return err
+}
+
+// MouseMove moves the usb-tablet absolute pointer to (x, y) in 0..32767.
+func (c *QMPClient) MouseMove(x, y int) error {
+	return c.SendMouseEvent([]InputEvent{
+		MouseMoveEvent("x", x),
+		MouseMoveEvent("y", y),
+	})
+}
+
+// MouseButton presses or releases a mouse button via QMP input-send-event.
+func (c *QMPClient) MouseButton(button string, down bool) error {
+	btn := strings.ToLower(strings.TrimSpace(button))
+	switch btn {
+	case "left", "middle", "right", "wheel-up", "wheel-down":
+	default:
+		return fmt.Errorf("unsupported mouse button %q", button)
+	}
+	return c.SendMouseEvent([]InputEvent{MouseButtonEvent(btn, down)})
+}
+
 // HMP executes a Human Monitor Protocol command through QMP (useful for live savevm/loadvm/delvm).
 func (c *QMPClient) HMP(commandLine string) (string, error) {
 	// Live snapshots can take longer than 3s while flushing RAM to qcow2.

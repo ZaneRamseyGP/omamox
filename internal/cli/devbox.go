@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,9 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"omamox/internal/api"
 	"omamox/internal/config"
@@ -388,12 +391,12 @@ func cmdHost(args []string) error {
 			}
 		}
 		tw := newTabWriter()
-		fmt.Fprintln(tw, "NAME\tURL\tTOKEN\tDEFAULT")
+		fmt.Fprintln(tw, "NAME\tURL\tTOKEN\tTAILSCALE-SSH\tDEFAULT")
 		localDef := ""
 		if !hasRemoteDefault {
 			localDef = "*"
 		}
-		fmt.Fprintf(tw, "local\t(unix socket)\t-\t%s\n", localDef)
+		fmt.Fprintf(tw, "local\t(unix socket)\t-\t-\t%s\n", localDef)
 		for _, h := range hosts {
 			tok := "-"
 			if h.Token != "" {
@@ -403,52 +406,48 @@ func cmdHost(args []string) error {
 					tok = "****"
 				}
 			}
+			tsSSH := "no"
+			if h.UseTailscaleSSH {
+				tsSSH = "yes"
+			}
 			def := ""
 			if h.Default {
 				def = "*"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", h.Name, h.URL, tok, def)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", h.Name, h.URL, tok, tsSSH, def)
 		}
 		return tw.Flush()
 
 	case "add":
 		fs := flag.NewFlagSet("host add", flag.ContinueOnError)
 		token := fs.String("token", "", "API bearer token for this remote host")
+		useTSSSH := fs.Bool("tailscale-ssh", false, "Use tailscale ssh instead of OpenSSH for terminals")
 		setDefault := fs.Bool("default", false, "Make this host the default CLI target")
 		asJSON := fs.Bool("json", false, "Print JSON output")
 		if err := parseFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() < 2 {
-			return errors.New("usage: omamox host add <name> <url> [--token <tok>] [--default]")
+			return errors.New("usage: omamox host add <name> <url> [--token <tok>] [--tailscale-ssh] [--default]")
 		}
 		name := strings.TrimSpace(fs.Arg(0))
 		rawURL := strings.TrimRight(strings.TrimSpace(fs.Arg(1)), "/")
 		if name == "" || strings.EqualFold(name, "local") || strings.ContainsAny(name, " \t\r\n/") {
 			return fmt.Errorf("invalid host name %q", name)
 		}
-		u, err := url.Parse(rawURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("invalid host URL %q (must be http:// or https://)", rawURL)
-		}
-		if u.Scheme == "http" {
-			host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-			ip := net.ParseIP(host)
-			isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
-			isTailnet := strings.HasSuffix(host, ".ts.net")
-			if !isLoopback && !isTailnet {
-				fmt.Fprintf(os.Stderr, "warning: host %q uses unencrypted http:// (%s); prefer https:// or a Tailscale .ts.net URL so bearer tokens are not sent in plaintext\n", name, rawURL)
-			}
+		if err := validateRemoteHostURL(name, rawURL); err != nil {
+			return err
 		}
 		hosts, err := config.LoadHosts()
 		if err != nil {
 			return err
 		}
 		entry := model.RemoteHost{
-			Name:    name,
-			URL:     rawURL,
-			Token:   strings.TrimSpace(*token),
-			Default: *setDefault,
+			Name:            name,
+			URL:             rawURL,
+			Token:           strings.TrimSpace(*token),
+			UseTailscaleSSH: *useTSSSH,
+			Default:         *setDefault,
 		}
 		if entry.Default {
 			for i := range hosts {
@@ -458,8 +457,14 @@ func cmdHost(args []string) error {
 		replaced := false
 		for i := range hosts {
 			if hosts[i].Name == name {
+				if entry.ID == "" {
+					entry.ID = hosts[i].ID
+				}
 				if entry.Token == "" {
 					entry.Token = hosts[i].Token
+				}
+				if !flagWasSet(fs, "tailscale-ssh") {
+					entry.UseTailscaleSSH = hosts[i].UseTailscaleSSH
 				}
 				hosts[i] = entry
 				replaced = true
@@ -480,6 +485,137 @@ func cmdHost(args []string) error {
 			defNote = " (default)"
 		}
 		fmt.Printf("Saved host %q -> %s%s\n", entry.Name, entry.URL, defNote)
+		return nil
+
+	case "update", "edit":
+		fs := flag.NewFlagSet("host update", flag.ContinueOnError)
+		newName := fs.String("name", "", "Rename this host")
+		newURL := fs.String("url", "", "Updated hypervisor URL")
+		token := fs.String("token", "", "Updated API bearer token")
+		clearToken := fs.Bool("clear-token", false, "Clear saved API bearer token")
+		useTSSSH := fs.Bool("tailscale-ssh", false, "Use tailscale ssh instead of OpenSSH for terminals")
+		setDefault := fs.Bool("default", false, "Make this host the default CLI target")
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox host update <name> [--name <new>] [--url <url>] [--token <tok>|--clear-token] [--tailscale-ssh=true|false] [--default]")
+		}
+		if flagWasSet(fs, "token") && *clearToken {
+			return errors.New("cannot specify both --token and --clear-token")
+		}
+		target := strings.TrimSpace(fs.Arg(0))
+		if strings.EqualFold(target, "local") {
+			return errors.New("cannot update built-in 'local' host")
+		}
+		hosts, err := config.LoadHosts()
+		if err != nil {
+			return err
+		}
+		idx := -1
+		for i, h := range hosts {
+			if h.Name == target {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("host %q not found", target)
+		}
+		updated := hosts[idx]
+		if flagWasSet(fs, "name") {
+			n := strings.TrimSpace(*newName)
+			if n == "" || strings.EqualFold(n, "local") || strings.ContainsAny(n, " \t\r\n/") {
+				return fmt.Errorf("invalid host name %q", n)
+			}
+			for i, h := range hosts {
+				if i != idx && h.Name == n {
+					return fmt.Errorf("host %q already exists", n)
+				}
+			}
+			updated.Name = n
+		}
+		if flagWasSet(fs, "url") {
+			u := strings.TrimRight(strings.TrimSpace(*newURL), "/")
+			if err := validateRemoteHostURL(updated.Name, u); err != nil {
+				return err
+			}
+			updated.URL = u
+		}
+		if *clearToken {
+			updated.Token = ""
+		} else if flagWasSet(fs, "token") {
+			updated.Token = strings.TrimSpace(*token)
+		}
+		if flagWasSet(fs, "tailscale-ssh") {
+			updated.UseTailscaleSSH = *useTSSSH
+		}
+		if flagWasSet(fs, "default") {
+			if *setDefault {
+				for i := range hosts {
+					hosts[i].Default = false
+				}
+			}
+			updated.Default = *setDefault
+		}
+		hosts[idx] = updated
+		if err := config.SaveHosts(hosts); err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(updated)
+		}
+		fmt.Printf("Updated host %q -> %s\n", updated.Name, updated.URL)
+		return nil
+
+	case "use", "select", "connect":
+		fs := flag.NewFlagSet("host use", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "Print JSON output")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox host use <name|local>")
+		}
+		target := strings.TrimSpace(fs.Arg(0))
+		hosts, err := config.LoadHosts()
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(target, "local") {
+			for i := range hosts {
+				hosts[i].Default = false
+			}
+			if err := config.SaveHosts(hosts); err != nil {
+				return err
+			}
+			if *asJSON {
+				return printJSON(map[string]any{"active": "local"})
+			}
+			fmt.Println("Switched default host to local.")
+			return nil
+		}
+		found := -1
+		for i := range hosts {
+			if hosts[i].Name == target {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			return fmt.Errorf("host %q not found", target)
+		}
+		for i := range hosts {
+			hosts[i].Default = i == found
+		}
+		if err := config.SaveHosts(hosts); err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(hosts[found])
+		}
+		fmt.Printf("Switched default host to %q (%s)\n", hosts[found].Name, hosts[found].URL)
 		return nil
 
 	case "rm", "delete", "remove":
@@ -517,8 +653,25 @@ func cmdHost(args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown host subcommand %q (expected ls, add, rm)", sub)
+		return fmt.Errorf("unknown host subcommand %q (expected ls, add, update, use, rm)", sub)
 	}
+}
+
+func validateRemoteHostURL(name, rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid host URL %q (must be http:// or https://)", rawURL)
+	}
+	if u.Scheme == "http" {
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		ip := net.ParseIP(host)
+		isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+		isTailnet := strings.HasSuffix(host, ".ts.net")
+		if !isLoopback && !isTailnet {
+			fmt.Fprintf(os.Stderr, "warning: host %q uses unencrypted http:// (%s); prefer https:// or a Tailscale .ts.net URL so bearer tokens are not sent in plaintext\n", name, rawURL)
+		}
+	}
+	return nil
 }
 
 // --- Host Defaults ---
@@ -551,6 +704,7 @@ func cmdDefaults(client *api.Client, args []string) error {
 		fs := flag.NewFlagSet("defaults set", flag.ContinueOnError)
 		isolate := fs.Bool("isolate-network", false, "Isolate guest networks from host LAN by default")
 		pureTS := fs.Bool("pure-tailscale-ssh", false, "Use pure Tailscale SSH (no host SSH port forward) by default")
+		acceptRoutes := fs.Bool("accept-routes", true, "Accept Tailscale subnet routes inside new VMs by default")
 		noAcceptRoutes := fs.Bool("no-accept-routes", false, "Disable Tailscale --accept-routes by default")
 		cloudInitFile := fs.String("cloud-init", "", "Path to default cloud-init YAML or #!/bin/bash script")
 		clearCloudInit := fs.Bool("clear-cloud-init", false, "Clear default cloud-init script")
@@ -565,6 +719,9 @@ func cmdDefaults(client *api.Client, args []string) error {
 		if set["cloud-init"] && *clearCloudInit {
 			return errors.New("cannot specify both --cloud-init and --clear-cloud-init")
 		}
+		if set["accept-routes"] && set["no-accept-routes"] {
+			return errors.New("cannot specify both --accept-routes and --no-accept-routes")
+		}
 		var req model.UpdateHostDefaultsRequest
 		if set["isolate-network"] {
 			v := *isolate
@@ -574,7 +731,10 @@ func cmdDefaults(client *api.Client, args []string) error {
 			v := *pureTS
 			req.PureTailscaleSSH = &v
 		}
-		if set["no-accept-routes"] {
+		if set["accept-routes"] {
+			v := *acceptRoutes
+			req.TailscaleAcceptRoutes = &v
+		} else if set["no-accept-routes"] {
 			v := !*noAcceptRoutes
 			req.TailscaleAcceptRoutes = &v
 		}
@@ -947,6 +1107,262 @@ func cmdTypeText(client *api.Client, args []string) error {
 	}
 	fmt.Printf("Typed %d char(s) to %s\n", len(text), vmName)
 	return nil
+}
+
+func cmdClick(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("click", flag.ContinueOnError)
+	button := fs.String("button", "left", "Mouse button: left, middle, or right")
+	double := fs.Bool("double", false, "Send a double-click")
+	normalized := fs.Bool("normalized", false, "Interpret x/y as normalized 0..1 coordinates")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 3 {
+		return errors.New("usage: omamox click <vm> <x> <y> [--button left|right|middle] [--double] [--normalized]")
+	}
+	vmName := fs.Arg(0)
+	x, err := strconv.ParseFloat(fs.Arg(1), 64)
+	if err != nil {
+		return fmt.Errorf("invalid x coordinate %q: %w", fs.Arg(1), err)
+	}
+	y, err := strconv.ParseFloat(fs.Arg(2), 64)
+	if err != nil {
+		return fmt.Errorf("invalid y coordinate %q: %w", fs.Arg(2), err)
+	}
+	action := "click"
+	if *double {
+		action = "double_click"
+	}
+	if err := client.MouseVM(vmName, model.MouseRequest{
+		Action:     action,
+		X:          x,
+		Y:          y,
+		Normalized: *normalized,
+		Button:     *button,
+	}); err != nil {
+		return err
+	}
+	if *double {
+		fmt.Printf("Double-clicked (%g, %g) on %s (%s)\n", x, y, vmName, *button)
+	} else {
+		fmt.Printf("Clicked (%g, %g) on %s (%s)\n", x, y, vmName, *button)
+	}
+	return nil
+}
+
+func cmdMouse(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("mouse", flag.ContinueOnError)
+	button := fs.String("button", "left", "Mouse button: left, middle, or right")
+	normalized := fs.Bool("normalized", false, "Interpret coordinates as normalized 0..1 values")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return errors.New("usage: omamox mouse <vm> <move|click|double-click|down|up|scroll|drag> ... [--button left|right|middle] [--normalized]")
+	}
+	vmName := fs.Arg(0)
+	action := strings.ToLower(strings.TrimSpace(fs.Arg(1)))
+	rest := fs.Args()[2:]
+
+	req := model.MouseRequest{
+		Action:     action,
+		Normalized: *normalized,
+		Button:     *button,
+	}
+	parseCoord := func(raw, label string) (float64, error) {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s coordinate %q: %w", label, raw, err)
+		}
+		return v, nil
+	}
+
+	switch action {
+	case "move", "click", "double-click", "double_click", "down", "up":
+		if action == "double-click" {
+			req.Action = "double_click"
+		}
+		if len(rest) != 2 {
+			return fmt.Errorf("usage: omamox mouse <vm> %s <x> <y> [--button left|right|middle] [--normalized]", action)
+		}
+		var err error
+		if req.X, err = parseCoord(rest[0], "x"); err != nil {
+			return err
+		}
+		if req.Y, err = parseCoord(rest[1], "y"); err != nil {
+			return err
+		}
+
+	case "scroll":
+		var deltaStr string
+		switch len(rest) {
+		case 1:
+			deltaStr = rest[0]
+		case 3:
+			var err error
+			if req.X, err = parseCoord(rest[0], "x"); err != nil {
+				return err
+			}
+			if req.Y, err = parseCoord(rest[1], "y"); err != nil {
+				return err
+			}
+			deltaStr = rest[2]
+		default:
+			return errors.New("usage: omamox mouse <vm> scroll [<x> <y>] <delta> [--normalized]")
+		}
+		delta, err := strconv.Atoi(deltaStr)
+		if err != nil {
+			return fmt.Errorf("invalid scroll delta %q: %w", deltaStr, err)
+		}
+		req.ScrollY = delta
+
+	case "drag":
+		if len(rest) != 4 {
+			return errors.New("usage: omamox mouse <vm> drag <x1> <y1> <x2> <y2> [--button left|right|middle] [--normalized]")
+		}
+		var err error
+		if req.X, err = parseCoord(rest[0], "x1"); err != nil {
+			return err
+		}
+		if req.Y, err = parseCoord(rest[1], "y1"); err != nil {
+			return err
+		}
+		if req.ToX, err = parseCoord(rest[2], "x2"); err != nil {
+			return err
+		}
+		if req.ToY, err = parseCoord(rest[3], "y2"); err != nil {
+			return err
+		}
+
+	default:
+		return fmt.Errorf("unknown mouse action %q (expected move, click, double-click, down, up, scroll, drag)", action)
+	}
+
+	if err := client.MouseVM(vmName, req); err != nil {
+		return err
+	}
+	fmt.Printf("Sent mouse %s to %s\n", req.Action, vmName)
+	return nil
+}
+
+func cmdWait(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
+	waitFor := fs.String("for", "agent", "Readiness condition: agent, running, or ssh")
+	timeoutSec := fs.Int("timeout", 60, "Timeout in seconds (1..600)")
+	asJSON := fs.Bool("json", false, "Print JSON output")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: omamox wait <vm> [--for agent|running|ssh] [--timeout 60] [--json]")
+	}
+	res, err := client.WaitVM(fs.Arg(0), model.WaitRequest{
+		For:        *waitFor,
+		TimeoutSec: *timeoutSec,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	fmt.Printf("%s ready (%s, %dms)\n", res.VM, res.For, res.ElapsedMs)
+	return nil
+}
+
+func cmdFile(client *api.Client, args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: omamox file read <vm> <guest-path> [--base64] [--out <local>] | write <vm> <guest-path> [--from <local>] [--append] [--base64]")
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "read", "get", "cat":
+		fs := flag.NewFlagSet("file read", flag.ContinueOnError)
+		asBase64 := fs.Bool("base64", false, "Output file content as base64")
+		outPath := fs.String("out", "", "Optional local file path to save the guest file")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() != 2 {
+			return errors.New("usage: omamox file read <vm> <guest-path> [--base64] [--out <local-path>]")
+		}
+		vmName, guestPath := fs.Arg(0), fs.Arg(1)
+		dest := strings.TrimSpace(*outPath)
+		if dest != "" {
+			res, err := client.ReadGuestFile(vmName, guestPath, true)
+			if err != nil {
+				return err
+			}
+			raw, err := base64.StdEncoding.DecodeString(res.Content)
+			if err != nil {
+				return fmt.Errorf("decode guest file base64: %w", err)
+			}
+			dest = expandHome(dest)
+			if dir := filepath.Dir(dest); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
+			}
+			if err := os.WriteFile(dest, raw, 0o644); err != nil {
+				return err
+			}
+			fmt.Printf("Saved %s:%s to %s (%d bytes)\n", vmName, res.Path, dest, len(raw))
+			return nil
+		}
+		res, err := client.ReadGuestFile(vmName, guestPath, *asBase64)
+		if err != nil {
+			return err
+		}
+		_, err = io.WriteString(os.Stdout, res.Content)
+		return err
+
+	case "write", "put":
+		fs := flag.NewFlagSet("file write", flag.ContinueOnError)
+		fromPath := fs.String("from", "", "Local file path to upload (reads stdin if omitted)")
+		appendMode := fs.Bool("append", false, "Append to guest file instead of truncating")
+		inBase64 := fs.Bool("base64", false, "Input content is already base64-encoded")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() != 2 {
+			return errors.New("usage: omamox file write <vm> <guest-path> [--from <local-path>] [--append] [--base64]")
+		}
+		vmName, guestPath := fs.Arg(0), fs.Arg(1)
+		var raw []byte
+		var err error
+		if src := strings.TrimSpace(*fromPath); src != "" && src != "-" {
+			raw, err = os.ReadFile(expandHome(src))
+		} else {
+			raw, err = io.ReadAll(io.LimitReader(os.Stdin, qemu.MaxGuestFileBytes+1))
+		}
+		if err != nil {
+			return fmt.Errorf("read input content: %w", err)
+		}
+		req := model.GuestFileRequest{
+			Path:   guestPath,
+			Append: *appendMode,
+		}
+		if *inBase64 {
+			req.Content = strings.TrimSpace(string(raw))
+			req.Base64 = true
+		} else if len(raw) > qemu.MaxGuestFileBytes {
+			return fmt.Errorf("input exceeds %d byte limit", qemu.MaxGuestFileBytes)
+		} else if utf8.Valid(raw) && !strings.ContainsRune(string(raw), 0) {
+			req.Content = string(raw)
+		} else {
+			req.Content = base64.StdEncoding.EncodeToString(raw)
+			req.Base64 = true
+		}
+		res, err := client.WriteGuestFile(vmName, req)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Wrote %d bytes to %s:%s\n", res.SizeBytes, vmName, res.Path)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown file subcommand %q (expected read, write)", sub)
+	}
 }
 
 func cmdRecord(isRemote bool, client *api.Client, args []string) error {
@@ -1451,6 +1867,7 @@ func printFleetExecResults(results []fleetExecResult, asJSON bool) error {
 
 func cmdMCP(cfg config.Config, globalHost, addrOverride, tokenOverride string, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	vmName := fs.String("vm", "", "Pre-bind the active session VM for MCP tools")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -1459,5 +1876,5 @@ func cmdMCP(cfg config.Config, globalHost, addrOverride, tokenOverride string, a
 		return err
 	}
 	client := api.NewClientWithToken(cfg, addr, tok)
-	return mcp.ServeStdio(client)
+	return mcp.NewServerWithActiveVM(client, strings.TrimSpace(*vmName)).Serve(os.Stdin, os.Stdout)
 }

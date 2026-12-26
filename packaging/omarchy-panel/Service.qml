@@ -13,6 +13,8 @@ Item {
   property bool installed: false
   property bool checkedInstall: false
   property string omamoxBin: "omamox"
+  property bool appInstalled: false
+  property string appBin: ""
   property bool daemonRunning: false
   property bool refreshing: false
   property bool hasBaseImage: false
@@ -29,6 +31,7 @@ Item {
   readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 30, 5, 3600)
   readonly property int openRefreshIntervalSec: Math.min(5, refreshIntervalSec)
   readonly property bool canLaunchScratch: installed && daemonRunning && hasBaseImage
+  readonly property bool canOpenApp: appInstalled || installed
   readonly property bool actionBusy: actionProcess.running
   readonly property bool busy: locateProcess.running || statusProcess.running || actionProcess.running
   readonly property string statusText: Model.headerBadge(installed, daemonRunning, runningCount, pool)
@@ -83,12 +86,18 @@ Item {
     publishVMs([])
   }
 
-  function refresh() {
-    if (!installed) {
-      if (locateProcess.running) return
+  function refresh(recheck) {
+    if (!installed || (recheck === true && !appInstalled)) {
+      if (locateProcess.running || statusProcess.running) {
+        _refreshQueued = true
+        return
+      }
       _locateOutput = ""
       refreshing = true
-      locateProcess.command = ["bash", "-lc", "command -v omamox"]
+      locateProcess.command = [
+        "bash", "-lc",
+        'printf "%s\\n%s\\n" "$(command -v omamox 2>/dev/null || true)" "$(command -v omamox-app 2>/dev/null || true)"'
+      ]
       locateProcess.running = true
       return
     }
@@ -140,7 +149,7 @@ Item {
     if (!canLaunchScratch) return false
     lastError = ""
     Util.execArgv([omamoxBin, "run", "--rm", "--control"])
-    showActionStatus("Launching Scratch Tiny · Control…")
+    showActionStatus("Launching Scratch Tiny · Screen…")
     kickSettle()
     return true
   }
@@ -149,26 +158,24 @@ Item {
     if (!canLaunchScratch) return false
     lastError = ""
     execInTerminal([omamoxBin, "run", "--rm"])
-    showActionStatus("Launching Scratch Tiny in Terminal…")
+    showActionStatus("Launching Scratch Tiny · Terminal…")
     kickSettle()
     return true
   }
 
-  function openGliff(vmName) {
+  function openScreen(vmName) {
     var name = String(vmName || "").trim()
-    if (!installed || name === "") return false
-    lastError = ""
-    Util.execArgv([omamoxBin, "control", name])
-    showActionStatus("Opening Control for " + name + "…")
+    if (!canOpenApp || name === "") return false
+    if (!openApp(["--vm", name, "--tab", "screen"])) return false
+    showActionStatus("Opening Screen for " + name + "…")
     return true
   }
 
-  function openSSH(vmName) {
+  function openTerminal(vmName) {
     var name = String(vmName || "").trim()
-    if (!installed || name === "") return false
-    lastError = ""
-    execInTerminal([omamoxBin, "ssh", name])
-    showActionStatus("Opening SSH to " + name + "…")
+    if (!canOpenApp || name === "") return false
+    if (!openApp(["--vm", name, "--tab", "terminal"])) return false
+    showActionStatus("Opening Terminal for " + name + "…")
     return true
   }
 
@@ -193,19 +200,42 @@ Item {
     actionProcess.running = true
   }
 
-  function openWebUI(args) {
-    if (!installed) return false
-    var argv = [omamoxBin, "open"]
+  function openApp(args) {
+    var extra = []
     if (Array.isArray(args)) {
       for (var i = 0; i < args.length; i++) {
         var item = String(args[i] || "")
-        if (item !== "") argv.push(item)
+        if (item !== "") extra.push(item)
       }
     } else if (typeof args === "string" && args !== "") {
-      argv.push(args)
+      extra.push(args)
     }
+
+    if (appInstalled && appBin !== "") {
+      lastError = ""
+      Util.execArgv([appBin].concat(extra))
+      if (!daemonRunning) kickSettle()
+      return true
+    }
+
+    if (!installed) return false
+
+    var vmIdx = extra.indexOf("--vm")
+    var vmName = vmIdx >= 0 && vmIdx + 1 < extra.length ? extra[vmIdx + 1] : ""
+    var tabIdx = extra.indexOf("--tab")
+    var tab = tabIdx >= 0 && tabIdx + 1 < extra.length ? extra[tabIdx + 1] : ""
+
     lastError = ""
-    Util.execArgv(argv)
+    if (vmName !== "" && tab === "terminal") {
+      execInTerminal([omamoxBin, "ssh", vmName])
+      return true
+    }
+    if (vmName !== "" && tab === "screen") {
+      Util.execArgv([omamoxBin, "control", vmName])
+      return true
+    }
+
+    Util.execArgv([omamoxBin, "open"].concat(extra))
     if (!daemonRunning) kickSettle()
     return true
   }
@@ -270,9 +300,13 @@ Item {
     stdout: StdioCollector { id: locateStdout; waitForEnd: true; onStreamFinished: root._locateOutput = text }
     onExited: function(exitCode) {
       root.checkedInstall = true
-      var resolved = String(locateStdout.text || root._locateOutput || "").trim()
-      if (exitCode === 0 && resolved !== "") {
-        root.omamoxBin = resolved
+      var lines = String(locateStdout.text || root._locateOutput || "").split(/\r?\n/)
+      var cliPath = String(lines[0] || "").trim()
+      var guiPath = String(lines[1] || "").trim()
+      root.appBin = guiPath
+      root.appInstalled = guiPath !== ""
+      if (exitCode === 0 && cliPath !== "") {
+        root.omamoxBin = cliPath
         root.installed = true
         root.pollStatus(false)
       } else {

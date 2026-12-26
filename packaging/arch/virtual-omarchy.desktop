@@ -10,3 +10,8 @@ Terminal=false
 Categories=System;Emulator;
 Keywords=virtual;omarchy;omamox;tiny;qemu;kvm;vm;virtualization;devbox;
 StartupWMClass=virtual-omarchy
+Actions=new-vm;
+
+[Desktop Action new-vm]
+Name=New VM
+Exec=omamox-app --new

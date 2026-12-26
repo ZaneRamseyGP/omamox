@@ -8,6 +8,7 @@ Item {
 
     property var vm: App.selectedVm
     property int activeTab: 0 // 0=Terminal, 1=Desktop, 2=Snapshots, 3=Overview
+    property bool agentDrawerOpen: false
     property int nextTermTabId: 1
     property int currentTermIdx: -1
     property int activeVmTabCount: 0
@@ -114,9 +115,42 @@ Item {
         refreshActiveVmTabCount()
     }
 
+    function applyStartupTab() {
+        if (!vm || !vm.name) return
+        if (App.startupTab === "screen") {
+            activeTab = 1
+            App.consumeStartupTab()
+        } else if (App.startupTab === "terminal") {
+            activeTab = 0
+            App.consumeStartupTab()
+        }
+    }
+
+    function syncAgentVm() {
+        AgentChat.setActiveVm(vm || ({}), App.activeHost || ({}))
+    }
+
+    Component.onCompleted: {
+        syncAgentVm()
+        applyStartupTab()
+    }
+
+    Shortcut {
+        sequences: ["Ctrl+Shift+A"]
+        enabled: root.visible
+        onActivated: {
+            root.agentDrawerOpen = !root.agentDrawerOpen
+            if (root.agentDrawerOpen) {
+                agentDrawer.focusInput()
+            }
+        }
+    }
+
     Connections {
         target: App
         function onSelectedVmChanged() {
+            syncAgentVm()
+            applyStartupTab()
             refreshActiveVmTabCount()
             if (vm && vm.name && vm.state === "running" && activeVmTabCount === 0 && !autoOpenedVms[vm.name]) {
                 autoOpenedVms[vm.name] = true
@@ -124,10 +158,14 @@ Item {
             }
             syncDesktopConnection()
         }
+        function onStartupOptionsChanged() {
+            applyStartupTab()
+        }
         function onVmDeleted(name) {
             closeTabsForVm(name)
         }
         function onHostsChanged() {
+            syncAgentVm()
             if (lastHostId !== App.activeHostId) {
                 lastHostId = App.activeHostId
                 closeTabsForVm("")
@@ -337,6 +375,21 @@ Item {
                 }
 
                 OmButton {
+                    text: "Agent"
+                    glyph: "sparkle"
+                    variant: root.agentDrawerOpen ? "default" : "ghost"
+                    muted: !root.agentDrawerOpen
+                    compact: true
+                    tip: "Toggle Agent Chat (Ctrl+Shift+A)"
+                    onClicked: {
+                        root.agentDrawerOpen = !root.agentDrawerOpen
+                        if (root.agentDrawerOpen) {
+                            agentDrawer.focusInput()
+                        }
+                    }
+                }
+
+                OmButton {
                     text: root.isRunning ? "Stop" : (root.isPaused ? "Resume" : "Start")
                     variant: root.isRunning ? "default" : "primary"
                     compact: true
@@ -419,10 +472,15 @@ Item {
             }
         }
 
-        StackLayout {
+        RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: root.activeTab
+            spacing: 0
+
+            StackLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                currentIndex: root.activeTab
 
             // TAB 0: Native Embedded Terminal (libghostty-vt + PTY)
             ColumnLayout {
@@ -927,6 +985,16 @@ Item {
                     }
                 }
             }
+        }
+
+        AgentChatDrawer {
+            id: agentDrawer
+            visible: root.agentDrawerOpen
+            Layout.preferredWidth: 360
+            Layout.fillHeight: true
+            vmName: root.vm ? (root.vm.name || "") : ""
+            onCloseRequested: root.agentDrawerOpen = false
+        }
         }
     }
 }

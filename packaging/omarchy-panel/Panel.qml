@@ -17,7 +17,7 @@ Panel {
 
   property string focusSection: "scratchGliff"
   property int vmIndex: 0
-  property string keyStopName: "gliff"
+  property string keyStopName: "screen"
   property bool cursorActive: false
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
@@ -51,7 +51,7 @@ Panel {
     if (section === "vms") {
       var vm = omamox.vms[index]
       if (!vm) return ["row"]
-      return vm.running ? ["gliff", "ssh", "stop"] : ["start"]
+      return vm.running ? ["screen", "terminal", "stop"] : ["start"]
     }
     if (section === "footer") return ["new", "open"]
     return ["row"]
@@ -60,7 +60,7 @@ Panel {
   function landingStop(section, index) {
     if (section === "vms") {
       var vm = omamox.vms[index]
-      return vm && vm.running ? "gliff" : "start"
+      return vm && vm.running ? "screen" : "start"
     }
     if (section === "footer") return "new"
     return "row"
@@ -169,26 +169,26 @@ Panel {
     if (omamox.launchScratchTerminal()) root.close()
   }
 
-  function triggerOpenGliff(vmName) {
-    if (omamox.openGliff(vmName)) root.close()
+  function triggerOpenScreen(vmName) {
+    if (omamox.openScreen(vmName)) root.close()
   }
 
-  function triggerOpenSSH(vmName) {
-    if (omamox.openSSH(vmName)) root.close()
+  function triggerOpenTerminal(vmName) {
+    if (omamox.openTerminal(vmName)) root.close()
   }
 
-  function triggerNewInstance() {
-    if (omamox.openWebUI(["--new"])) root.close()
+  function triggerNewVm() {
+    if (omamox.openApp(["--new"])) root.close()
   }
 
-  function triggerOpenWebUI() {
-    if (omamox.openWebUI([])) root.close()
+  function triggerOpenApp() {
+    if (omamox.openApp([])) root.close()
   }
 
   function activateCursor() {
     ensureCursor()
     if (focusSection === "header") {
-      omamox.refresh()
+      omamox.refresh(true)
     } else if (focusSection === "scratchGliff") {
       triggerScratchGliff()
     } else if (focusSection === "scratchTerminal") {
@@ -197,15 +197,15 @@ Panel {
       var vm = omamox.vms[vmIndex]
       if (!vm) return
       if (vm.running) {
-        if (keyStop === "ssh") triggerOpenSSH(vm.name)
+        if (keyStop === "terminal") triggerOpenTerminal(vm.name)
         else if (keyStop === "stop") omamox.stopVM(vm.name)
-        else triggerOpenGliff(vm.name)
+        else triggerOpenScreen(vm.name)
       } else {
         omamox.startVM(vm.name)
       }
     } else if (focusSection === "footer") {
-      if (keyStop === "open") triggerOpenWebUI()
-      else triggerNewInstance()
+      if (keyStop === "open") triggerOpenApp()
+      else triggerNewVm()
     }
   }
 
@@ -216,7 +216,7 @@ Panel {
     cursorActive = false
     focusSection = "scratchGliff"
     if (panelFlick) panelFlick.contentY = 0
-    omamox.refresh()
+    omamox.refresh(true)
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
   onVmIndexChanged: scrollCursorIntoView()
@@ -240,10 +240,13 @@ Panel {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
-    function refresh(): string { omamox.refresh(); return "ok" }
+    function refresh(): string { omamox.refresh(true); return "ok" }
+    function scratchScreen(): string { return omamox.launchScratchGliff() ? "ok" : "unavailable" }
     function scratchControl(): string { return omamox.launchScratchGliff() ? "ok" : "unavailable" }
     function scratchGliff(): string { return omamox.launchScratchGliff() ? "ok" : "unavailable" }
     function scratchTerminal(): string { return omamox.launchScratchTerminal() ? "ok" : "unavailable" }
+    function openApp(): string { return omamox.openApp([]) ? "ok" : "unavailable" }
+    function newVm(): string { return omamox.openApp(["--new"]) ? "ok" : "unavailable" }
     function status(): string { return omamox.statusText }
   }
 
@@ -264,8 +267,8 @@ Panel {
       }
     }
     onPressed: function(buttonCode) {
-      if (buttonCode === Qt.RightButton) omamox.refresh()
-      else if (buttonCode === Qt.MiddleButton) root.triggerOpenWebUI()
+      if (buttonCode === Qt.RightButton) omamox.refresh(true)
+      else if (buttonCode === Qt.MiddleButton) root.triggerOpenApp()
       else root.toggle()
     }
   }
@@ -298,11 +301,11 @@ Panel {
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
-        if (t === "r" || t === "R") omamox.refresh()
-        else if (t === "c" || t === "C" || t === "g" || t === "G") root.triggerScratchGliff()
+        if (t === "r" || t === "R") omamox.refresh(true)
+        else if (t === "s" || t === "S" || t === "c" || t === "C" || t === "g" || t === "G") root.triggerScratchGliff()
         else if (t === "t" || t === "T") root.triggerScratchTerminal()
-        else if (t === "n" || t === "N") root.triggerNewInstance()
-        else if (t === "o" || t === "O") root.triggerOpenWebUI()
+        else if (t === "n" || t === "N") root.triggerNewVm()
+        else if (t === "o" || t === "O") root.triggerOpenApp()
       }
 
       Flickable {
@@ -328,7 +331,7 @@ Panel {
             // Exposed for trailingControl, whose `root` resolves to PanelHero.
             readonly property bool ringVisible: root.headerHasCursor
             function focusHeader() { root.setSectionCursor("header", "row") }
-            function triggerRefresh() { omamox.refresh() }
+            function triggerRefresh() { omamox.refresh(true) }
 
             PanelHero {
               id: hero
@@ -368,8 +371,8 @@ Panel {
               width: parent.width
               sectionName: "scratchGliff"
               glyph: "⚡"
-              title: "Scratch Tiny · Control"
-              subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Disposable desktop via Gliff · destroys on close")
+              title: "Scratch Tiny · Screen"
+              subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Disposable desktop · destroys on close")
               enabledAction: omamox.canLaunchScratch
               onTriggered: root.triggerScratchGliff()
             }
@@ -423,7 +426,7 @@ Panel {
                 ? "Install omamox to manage Omarchy VMs"
                 : (!omamox.daemonRunning
                   ? "Omamox daemon is stopped"
-                  : "No instances yet — launch a Scratch Tiny or click + New Instance")
+                  : "No instances yet — launch a Scratch Tiny or click + New VM")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -462,18 +465,18 @@ Panel {
 
             FooterActionButton {
               Layout.fillWidth: true
-              label: "+ New Instance"
+              label: "+ New VM"
               stopName: "new"
-              enabledAction: omamox.installed
-              onTriggered: root.triggerNewInstance()
+              enabledAction: omamox.canOpenApp
+              onTriggered: root.triggerNewVm()
             }
 
             FooterActionButton {
               Layout.fillWidth: true
-              label: "Open Web UI ↗"
+              label: "Open App"
               stopName: "open"
-              enabledAction: omamox.installed
-              onTriggered: root.triggerOpenWebUI()
+              enabledAction: omamox.canOpenApp
+              onTriggered: root.triggerOpenApp()
             }
           }
 
@@ -690,22 +693,22 @@ Panel {
 
         InlinePillButton {
           visible: vmRow.isRunning
-          label: "Control"
-          tooltipText: "Control " + vmRow.vmName + " desktop via Gliff"
-          hasCursor: root.hasVmStop(vmRow.rowIndex, "gliff")
+          label: "Screen"
+          tooltipText: "Open " + vmRow.vmName + " screen"
+          hasCursor: root.hasVmStop(vmRow.rowIndex, "screen")
           enabled: !vmRow.isPending
-          onHovered: function(on) { if (on) root.setVmCursor(vmRow.rowIndex, "gliff") }
-          onClicked: root.triggerOpenGliff(vmRow.vmName)
+          onHovered: function(on) { if (on) root.setVmCursor(vmRow.rowIndex, "screen") }
+          onClicked: root.triggerOpenScreen(vmRow.vmName)
         }
 
         InlinePillButton {
           visible: vmRow.isRunning
           label: ">_"
-          tooltipText: "SSH into " + vmRow.vmName
-          hasCursor: root.hasVmStop(vmRow.rowIndex, "ssh")
+          tooltipText: "Open " + vmRow.vmName + " terminal"
+          hasCursor: root.hasVmStop(vmRow.rowIndex, "terminal")
           enabled: !vmRow.isPending
-          onHovered: function(on) { if (on) root.setVmCursor(vmRow.rowIndex, "ssh") }
-          onClicked: root.triggerOpenSSH(vmRow.vmName)
+          onHovered: function(on) { if (on) root.setVmCursor(vmRow.rowIndex, "terminal") }
+          onClicked: root.triggerOpenTerminal(vmRow.vmName)
         }
 
         PanelActionButton {

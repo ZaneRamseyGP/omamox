@@ -40,6 +40,8 @@ var (
 	ErrInvalid = errors.New("invalid argument")
 	// ErrConflict indicates an operation is not valid for the VM's current state.
 	ErrConflict = errors.New("state conflict")
+	// ErrTimeout indicates a wait or polling operation exceeded its deadline.
+	ErrTimeout = errors.New("timed out")
 )
 
 var (
@@ -74,9 +76,12 @@ type backendOps struct {
 	queryGuestIPs          func(sockPath string, timeout time.Duration) []string
 	guestPing              func(sockPath string, timeout time.Duration) error
 	guestExec              func(sockPath, path string, args []string, stdin []byte, timeout time.Duration) (int, string, string, error)
+	guestFileRead          func(sockPath, path string, maxBytes int, timeout time.Duration) ([]byte, error)
+	guestFileWrite         func(sockPath, path string, data []byte, appendMode bool, timeout time.Duration) (int, error)
 	guestShutdown          func(sockPath, mode string, timeout time.Duration) error
 	guestSetTime           func(sockPath string, timeout time.Duration) error
 	guestTailscaleLogout   func(sockPath string, timeout time.Duration) error
+	probeSSH               func(addr string, timeout time.Duration) bool
 	mintTailscaleKey       func(clientID, clientSecret, tags string, ephemeral bool) (string, error)
 	tailscaleServeStatus   func(listenAddr string) (bool, string)
 	setTailscaleServe      func(enable bool, targetURL string) (string, error)
@@ -113,9 +118,12 @@ func defaultBackendOps() backendOps {
 		queryGuestIPs:          qemu.QueryGuestIPs,
 		guestPing:              qemu.GuestPing,
 		guestExec:              qemu.GuestExec,
+		guestFileRead:          qemu.GuestFileRead,
+		guestFileWrite:         qemu.GuestFileWrite,
 		guestShutdown:          qemu.GuestShutdown,
 		guestSetTime:           qemu.GuestSetTime,
 		guestTailscaleLogout:   qemu.GuestTailscaleLogout,
+		probeSSH:               probeSSHReady,
 		mintTailscaleKey:       qemu.MintTailscaleOAuthKey,
 		tailscaleServeStatus:   qemu.TailscaleServeStatusForTarget,
 		setTailscaleServe:      qemu.SetTailscaleServe,

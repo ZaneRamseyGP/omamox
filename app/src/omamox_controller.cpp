@@ -300,28 +300,88 @@ void OmamoxController::fetchVms(quint64 gen) {
             return ma.value(QStringLiteral("name")).toString() < mb.value(QStringLiteral("name")).toString();
         });
 
-        if (list == m_vms) {
-            return;
-        }
-        const QVariantMap prevSelected = selectedVm();
+        applyVmList(list);
+    });
+}
+
+void OmamoxController::applyVmList(const QVariantList& list) {
+    const QVariantMap prevSelected = selectedVm();
+    const bool listChanged = (list != m_vms);
+    if (listChanged) {
         m_vms = list;
         emit vmsChanged();
+    }
 
-        bool selChanged = false;
-        if (!m_selectedVmName.isEmpty() && findVmByName(m_selectedVmName).isEmpty()) {
-            m_selectedVmName.clear();
-            if (!m_snapshots.isEmpty()) {
-                m_snapshots.clear();
-                emit snapshotsChanged();
-            }
-            selChanged = true;
-        } else if (selectedVm() != prevSelected) {
-            selChanged = true;
+    if (!m_startupVmName.isEmpty() && !findVmByName(m_startupVmName).isEmpty()) {
+        const QString target = m_startupVmName;
+        m_startupVmName.clear();
+        emit startupOptionsChanged();
+        selectVm(target);
+        return;
+    }
+
+    if (!listChanged) {
+        return;
+    }
+
+    bool selChanged = false;
+    if (!m_selectedVmName.isEmpty() && findVmByName(m_selectedVmName).isEmpty()) {
+        m_selectedVmName.clear();
+        if (!m_snapshots.isEmpty()) {
+            m_snapshots.clear();
+            emit snapshotsChanged();
         }
-        if (selChanged) {
-            emit selectedVmChanged();
-        }
-    });
+        selChanged = true;
+    } else if (selectedVm() != prevSelected) {
+        selChanged = true;
+    }
+    if (selChanged) {
+        emit selectedVmChanged();
+    }
+}
+
+void OmamoxController::setStartupOptions(bool openNew, const QString& vmName, const QString& tab) {
+    const QString cleanVm = vmName.trimmed();
+    QString cleanTab = tab.trimmed().toLower();
+    if (cleanTab != QLatin1String("terminal") && cleanTab != QLatin1String("screen")) {
+        cleanTab.clear();
+    }
+    m_startupOpenNew = openNew;
+    m_startupVmName = cleanVm;
+    m_startupTab = cleanTab;
+    emit startupOptionsChanged();
+
+    if (!m_startupVmName.isEmpty() && !findVmByName(m_startupVmName).isEmpty()) {
+        const QString target = m_startupVmName;
+        m_startupVmName.clear();
+        emit startupOptionsChanged();
+        selectVm(target);
+    }
+}
+
+void OmamoxController::consumeStartupOpenNew() {
+    if (!m_startupOpenNew) return;
+    m_startupOpenNew = false;
+    emit startupOptionsChanged();
+}
+
+void OmamoxController::consumeStartupTab() {
+    if (m_startupTab.isEmpty()) return;
+    m_startupTab.clear();
+    emit startupOptionsChanged();
+}
+
+void OmamoxController::seedPreviewState(const QVariantMap& hostInfo, const QVariantList& vms, const QString& selectedVmName) {
+    m_connected = true;
+    m_connectionError.clear();
+    m_hostInfo = hostInfo;
+    emit connectionChanged();
+    emit hostInfoChanged();
+    applyVmList(vms);
+    if (!selectedVmName.isEmpty() && !findVmByName(selectedVmName).isEmpty()) {
+        m_selectedVmName = selectedVmName;
+        emit selectedVmChanged();
+    }
 }
 
 void OmamoxController::fetchImages(quint64 gen) {

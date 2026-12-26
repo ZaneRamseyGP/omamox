@@ -38,6 +38,11 @@ type Backend interface {
 	ExecVM(name string, req model.ExecRequest) (*model.ExecResult, error)
 	ScreenshotVM(name string) ([]byte, error)
 	SendKeysVM(name string, keys []string, text string) error
+	MouseVM(name string, req model.MouseRequest) error
+	GetLogs(name string, tailLines int) (string, error)
+	WaitVM(name string, req model.WaitRequest) (*model.WaitResult, error)
+	ReadGuestFile(name, path string, asBase64 bool) (*model.GuestFileResponse, error)
+	WriteGuestFile(name string, req model.GuestFileRequest) (*model.GuestFileResponse, error)
 	StartRecording(name, outPath string, fps int) (*model.RecordingStatus, error)
 	StopRecording(name string) (*model.RecordingStatus, error)
 	RecordingStatus(name string) (*model.RecordingStatus, error)
@@ -59,6 +64,20 @@ type Server struct {
 // NewServer creates an MCP server backed by the given Omamox backend.
 func NewServer(backend Backend) *Server {
 	return &Server{backend: backend, sessionVMs: make(map[string]bool)}
+}
+
+// NewServerWithActiveVM creates an MCP server with an initial active session VM pre-bound.
+func NewServerWithActiveVM(backend Backend, activeVM string) *Server {
+	s := NewServer(backend)
+	s.SetActiveVM(activeVM)
+	return s
+}
+
+// SetActiveVM sets the active session VM used as default by VM-scoped MCP tools.
+func (s *Server) SetActiveVM(name string) {
+	s.mu.Lock()
+	s.activeVM = strings.TrimSpace(name)
+	s.mu.Unlock()
 }
 
 // ServeStdio runs the MCP server over os.Stdin and os.Stdout, cleaning up any
@@ -127,6 +146,20 @@ type toolArgs struct {
 	TimeoutSec       int             `json:"timeout_sec"`
 	Keys             []string        `json:"keys"`
 	Text             string          `json:"text"`
+	Action           string          `json:"action"`
+	X                float64         `json:"x"`
+	Y                float64         `json:"y"`
+	ToX              float64         `json:"to_x"`
+	ToY              float64         `json:"to_y"`
+	Normalized       bool            `json:"normalized"`
+	Button           string          `json:"button"`
+	ScrollY          int             `json:"scroll_y"`
+	Lines            int             `json:"lines"`
+	For              string          `json:"for"`
+	Path             string          `json:"path"`
+	Content          string          `json:"content"`
+	Base64           bool            `json:"base64"`
+	Append           bool            `json:"append"`
 	OutPath          string          `json:"out_path"`
 	FPS              int             `json:"fps"`
 	Description      string          `json:"description"`
@@ -389,8 +422,10 @@ func (s *Server) dispatchTool(name string, a toolArgs) (any, error) {
 	// Remaining tools all operate on a target VM (explicit or activeVM).
 	switch name {
 	case "vm_start", "vm_stop", "vm_delete", "vm_exec", "vm_screenshot",
-		"vm_send_keys", "vm_type", "vm_record_start", "vm_record_stop",
-		"vm_record_status", "vm_snapshot_create", "vm_snapshot_restore", "vm_template_save":
+		"vm_send_keys", "vm_type", "vm_mouse", "vm_logs", "vm_wait",
+		"vm_file_read", "vm_file_write",
+		"vm_record_start", "vm_record_stop", "vm_record_status",
+		"vm_snapshot_create", "vm_snapshot_restore", "vm_template_save":
 	default:
 		return nil, errUnknownTool
 	}
@@ -441,6 +476,56 @@ func (s *Server) dispatchTool(name string, a toolArgs) (any, error) {
 			return nil, err
 		}
 		return map[string]any{"vm": target, "typed_bytes": len(a.Text), "ok": true}, nil
+	case "vm_mouse":
+		action := strings.TrimSpace(a.Action)
+		if action == "" {
+			return nil, errors.New("action is required")
+		}
+		if err := s.backend.MouseVM(target, model.MouseRequest{
+			Action:     action,
+			X:          a.X,
+			Y:          a.Y,
+			ToX:        a.ToX,
+			ToY:        a.ToY,
+			Normalized: a.Normalized,
+			Button:     a.Button,
+			ScrollY:    a.ScrollY,
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"vm": target, "action": action, "ok": true}, nil
+	case "vm_logs":
+		lines := a.Lines
+		if lines <= 0 {
+			lines = 200
+		}
+		logs, err := s.backend.GetLogs(target, lines)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"vm": target, "logs": logs}, nil
+	case "vm_wait":
+		return s.backend.WaitVM(target, model.WaitRequest{
+			For:        a.For,
+			TimeoutSec: a.TimeoutSec,
+		})
+	case "vm_file_read":
+		path := strings.TrimSpace(a.Path)
+		if path == "" {
+			return nil, errors.New("path is required")
+		}
+		return s.backend.ReadGuestFile(target, path, a.Base64)
+	case "vm_file_write":
+		path := strings.TrimSpace(a.Path)
+		if path == "" {
+			return nil, errors.New("path is required")
+		}
+		return s.backend.WriteGuestFile(target, model.GuestFileRequest{
+			Path:    path,
+			Content: a.Content,
+			Base64:  a.Base64,
+			Append:  a.Append,
+		})
 	case "vm_record_start":
 		return s.backend.StartRecording(target, a.OutPath, a.FPS)
 	case "vm_record_stop":
@@ -589,6 +674,7 @@ func tool(name, desc string, p props, required ...string) toolSpec {
 func pStr(desc string) map[string]any  { return map[string]any{"type": "string", "description": desc} }
 func pBool(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
 func pInt(desc string) map[string]any  { return map[string]any{"type": "integer", "description": desc} }
+func pNum(desc string) map[string]any  { return map[string]any{"type": "number", "description": desc} }
 func pArr(desc string) map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
 }
@@ -615,6 +701,26 @@ func allTools() []toolSpec {
 		tool("vm_screenshot", "Capture the live VM framebuffer as an inline PNG image.", props{"vm": vm}),
 		tool("vm_send_keys", "Send QKeyCode key chords to the VM console.", props{"vm": vm, "keys": pArr("QKeyCode tokens (e.g. [\"ret\"])")}, "keys"),
 		tool("vm_type", "Type text into the VM console via QMP keystrokes.", props{"vm": vm, "text": pStr("Text to type")}, "text"),
+		tool("vm_mouse", "Inject mouse input (click, double_click, move, down, up, scroll, drag) into a running VM via QMP usb-tablet.", props{
+			"vm": vm, "action": pStr("Mouse action: click, double_click, move, down, up, scroll, or drag"),
+			"x": pNum("X coordinate (pixels, or 0..1 when normalized=true)"), "y": pNum("Y coordinate (pixels, or 0..1 when normalized=true)"),
+			"to_x": pNum("Destination X coordinate for drag"), "to_y": pNum("Destination Y coordinate for drag"),
+			"normalized": pBool("Interpret coordinates in 0..1 normalized screen space"),
+			"button":     pStr("Mouse button: left (default), middle, or right"),
+			"scroll_y":   pInt("Vertical scroll notches (positive=up, negative=down)"),
+		}, "action"),
+		tool("vm_logs", "Read trailing lines of a VM's QEMU/serial log.", props{"vm": vm, "lines": pInt("Trailing line count (default 200, max 2000)")}),
+		tool("vm_wait", "Wait until a VM is running, its QEMU Guest Agent responds, or SSH is ready.", props{
+			"vm": vm, "for": pStr("Condition: agent (default), running, or ssh"),
+			"timeout_sec": pInt("Timeout in seconds (default 60, max 600)"),
+		}),
+		tool("vm_file_read", "Read a file inside a running VM via QEMU Guest Agent (max 2 MiB).", props{
+			"vm": vm, "path": pStr("Absolute path inside the guest"), "base64": pBool("Return content base64-encoded"),
+		}, "path"),
+		tool("vm_file_write", "Write a file inside a running VM via QEMU Guest Agent (max 2 MiB).", props{
+			"vm": vm, "path": pStr("Absolute path inside the guest"), "content": pStr("File content (UTF-8 text or base64)"),
+			"base64": pBool("Decode content from base64"), "append": pBool("Append instead of overwriting"),
+		}, "path", "content"),
 		tool("vm_record_start", "Start recording the VM framebuffer to an MP4 file.", props{"vm": vm, "out_path": pStr("Optional MP4 output path"), "fps": pInt("FPS (1-30)")}),
 		tool("vm_record_stop", "Stop an active VM video recording and finalize the MP4.", props{"vm": vm}),
 		tool("vm_record_status", "Get current video recording status for a VM.", props{"vm": vm}),

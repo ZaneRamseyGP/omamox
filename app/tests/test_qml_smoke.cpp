@@ -1,3 +1,4 @@
+#include "agent_chat_controller.h"
 #include "desktop_item.h"
 #include "omamox_controller.h"
 #include "terminal_item.h"
@@ -28,6 +29,7 @@ private slots:
 
         ThemeManager theme;
         OmamoxController controller(tmp.filePath(QStringLiteral("hosts.json")), /*autoStartPolling=*/false);
+        AgentChatController agentChat(/*autoDiscover=*/false);
 
         QQmlApplicationEngine engine;
         QList<QQmlError> warnings;
@@ -37,6 +39,7 @@ private slots:
 
         engine.rootContext()->setContextProperty(QStringLiteral("Theme"), &theme);
         engine.rootContext()->setContextProperty(QStringLiteral("App"), &controller);
+        engine.rootContext()->setContextProperty(QStringLiteral("AgentChat"), &agentChat);
 
         engine.load(QUrl(QStringLiteral("qrc:/Omamox/Main.qml")));
 
@@ -58,6 +61,28 @@ private slots:
         emit theme.themeChanged();
         QCoreApplication::processEvents();
         QCOMPARE(win->color(), QColor(QStringLiteral("#282828")));
+
+        // Verify AgentChatDrawer renders with populated preview conversation and zero QML warnings
+        QVariantMap vm;
+        vm.insert(QStringLiteral("name"), QStringLiteral("dev-box"));
+        vm.insert(QStringLiteral("state"), QStringLiteral("stopped"));
+        vm.insert(QStringLiteral("preset"), QStringLiteral("medium"));
+        vm.insert(QStringLiteral("vcpus"), 4);
+        vm.insert(QStringLiteral("memory_mb"), 4096);
+        controller.seedPreviewState({{QStringLiteral("cpu_cores"), 16}}, {vm}, QStringLiteral("dev-box"));
+        agentChat.seedPreviewConversation(QStringLiteral("dev-box"));
+
+        QObject* detailView = nullptr;
+        for (QObject* obj : win->findChildren<QObject*>()) {
+            if (obj->property("agentDrawerOpen").isValid()) {
+                detailView = obj;
+                break;
+            }
+        }
+        QVERIFY(detailView != nullptr);
+        QVERIFY(detailView->setProperty("agentDrawerOpen", true));
+        QCoreApplication::processEvents();
+        QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings after opening AgentChatDrawer");
     }
 };
 

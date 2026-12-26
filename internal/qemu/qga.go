@@ -279,6 +279,136 @@ func GuestExec(sockPath, path string, args []string, stdin []byte, timeout time.
 	}
 }
 
+// MaxGuestFileBytes caps QGA guest-file read/write transfers safely at 2 MiB.
+const MaxGuestFileBytes = 2 << 20
+
+const (
+	qgaReadChunkBytes  = 64 * 1024
+	qgaWriteChunkBytes = 48 * 1024 // 48 KiB raw -> 64 KiB base64
+)
+
+func (c *qgaClient) openFile(path, mode string) (int64, error) {
+	rawHandle, err := c.call("guest-file-open", map[string]string{
+		"path": path,
+		"mode": mode,
+	})
+	if err != nil {
+		return 0, err
+	}
+	var handle int64
+	if err := json.Unmarshal(rawHandle, &handle); err != nil {
+		return 0, fmt.Errorf("qga guest-file-open decode handle: %w", err)
+	}
+	return handle, nil
+}
+
+func (c *qgaClient) closeFile(handle int64) {
+	_, _ = c.call("guest-file-close", map[string]int64{"handle": handle})
+}
+
+// GuestFileRead reads a file inside the guest via QGA guest-file-open/read/close,
+// failing if the file exceeds maxBytes (defaults to MaxGuestFileBytes).
+func GuestFileRead(sockPath, path string, maxBytes int, timeout time.Duration) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxGuestFileBytes
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	c, err := dialQGA(sockPath, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	handle, err := c.openFile(path, "r")
+	if err != nil {
+		return nil, err
+	}
+	defer c.closeFile(handle)
+
+	var out []byte
+	for {
+		rawRead, err := c.call("guest-file-read", map[string]any{
+			"handle": handle,
+			"count":  qgaReadChunkBytes,
+		})
+		if err != nil {
+			return nil, err
+		}
+		var chunk struct {
+			Count  int    `json:"count"`
+			BufB64 string `json:"buf-b64"`
+			EOF    bool   `json:"eof"`
+		}
+		if err := json.Unmarshal(rawRead, &chunk); err != nil {
+			return nil, fmt.Errorf("qga guest-file-read decode: %w", err)
+		}
+		if chunk.BufB64 != "" {
+			decoded, err := base64.StdEncoding.DecodeString(chunk.BufB64)
+			if err != nil {
+				return nil, fmt.Errorf("qga guest-file-read decode base64: %w", err)
+			}
+			if len(out)+len(decoded) > maxBytes {
+				return nil, fmt.Errorf("guest file %q exceeds %d byte limit", path, maxBytes)
+			}
+			out = append(out, decoded...)
+		}
+		if chunk.EOF || chunk.Count == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// GuestFileWrite writes data to a file inside the guest via QGA guest-file-open/write/close.
+func GuestFileWrite(sockPath, path string, data []byte, appendMode bool, timeout time.Duration) (int, error) {
+	if len(data) > MaxGuestFileBytes {
+		return 0, fmt.Errorf("guest file %q exceeds %d byte limit", path, MaxGuestFileBytes)
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	c, err := dialQGA(sockPath, timeout)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+
+	mode := "w"
+	if appendMode {
+		mode = "a"
+	}
+	handle, err := c.openFile(path, mode)
+	if err != nil {
+		return 0, err
+	}
+	defer c.closeFile(handle)
+
+	written := 0
+	for written < len(data) {
+		end := min(written+qgaWriteChunkBytes, len(data))
+		rawWrite, err := c.call("guest-file-write", map[string]any{
+			"handle":  handle,
+			"buf-b64": base64.StdEncoding.EncodeToString(data[written:end]),
+		})
+		if err != nil {
+			return written, err
+		}
+		var res struct {
+			Count int `json:"count"`
+		}
+		if err := json.Unmarshal(rawWrite, &res); err != nil {
+			return written, fmt.Errorf("qga guest-file-write decode: %w", err)
+		}
+		if res.Count <= 0 {
+			return written, errors.New("qga guest-file-write made no progress")
+		}
+		written += res.Count
+	}
+	return written, nil
+}
+
 // GuestTailscaleLogout performs a best-effort `tailscale logout` inside the guest via qemu-guest-agent
 // so ephemeral or deleted VMs cleanly deregister from the Tailnet.
 func GuestTailscaleLogout(sockPath string, timeout time.Duration) error {

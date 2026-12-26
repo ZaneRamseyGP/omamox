@@ -28,6 +28,11 @@ type mockKeyCall struct {
 	Text string
 }
 
+type mockMouseCall struct {
+	VM  string
+	Req model.MouseRequest
+}
+
 type mockBackend struct {
 	mu          sync.Mutex
 	defaults    model.HostDefaults
@@ -38,6 +43,10 @@ type mockBackend struct {
 	images      []*model.Image
 	execCalls   []mockExecCall
 	keyCalls    []mockKeyCall
+	mouseCalls  []mockMouseCall
+	waitCalls   []model.WaitRequest
+	guestFiles  map[string]map[string]string
+	vmLogs      map[string]string
 	deleted     []string
 	createdReqs []model.CreateVMRequest
 	pngPayload  []byte
@@ -53,6 +62,8 @@ func newMockBackend() *mockBackend {
 		vms:        make(map[string]*model.VM),
 		recordings: make(map[string]*model.RecordingStatus),
 		snapshots:  make(map[string][]*model.Snapshot),
+		guestFiles: make(map[string]map[string]string),
+		vmLogs:     make(map[string]string),
 		pngPayload: []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4},
 	}
 }
@@ -207,6 +218,85 @@ func (m *mockBackend) SendKeysVM(name string, keys []string, text string) error 
 	}
 	m.keyCalls = append(m.keyCalls, mockKeyCall{VM: name, Keys: append([]string(nil), keys...), Text: text})
 	return nil
+}
+
+func (m *mockBackend) MouseVM(name string, req model.MouseRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vms[name]; !ok {
+		return fmt.Errorf("vm %q not found", name)
+	}
+	m.mouseCalls = append(m.mouseCalls, mockMouseCall{VM: name, Req: req})
+	return nil
+}
+
+func (m *mockBackend) GetLogs(name string, tailLines int) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vms[name]; !ok {
+		return "", fmt.Errorf("vm %q not found", name)
+	}
+	if l, ok := m.vmLogs[name]; ok {
+		return fmt.Sprintf("%s (tail=%d)", l, tailLines), nil
+	}
+	return fmt.Sprintf("logs:%s:%d", name, tailLines), nil
+}
+
+func (m *mockBackend) WaitVM(name string, req model.WaitRequest) (*model.WaitResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	vm, ok := m.vms[name]
+	if !ok {
+		return nil, fmt.Errorf("vm %q not found", name)
+	}
+	m.waitCalls = append(m.waitCalls, req)
+	cond := req.For
+	if cond == "" {
+		cond = "agent"
+	}
+	return &model.WaitResult{VM: name, For: cond, Ready: true, ElapsedMs: 5, State: vm.State}, nil
+}
+
+func (m *mockBackend) ReadGuestFile(name, path string, asBase64 bool) (*model.GuestFileResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vms[name]; !ok {
+		return nil, fmt.Errorf("vm %q not found", name)
+	}
+	content, ok := m.guestFiles[name][path]
+	if !ok {
+		return nil, fmt.Errorf("file %q not found", path)
+	}
+	out := content
+	if asBase64 {
+		out = base64.StdEncoding.EncodeToString([]byte(content))
+	}
+	return &model.GuestFileResponse{Path: path, Content: out, Base64: asBase64, SizeBytes: len(content)}, nil
+}
+
+func (m *mockBackend) WriteGuestFile(name string, req model.GuestFileRequest) (*model.GuestFileResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.vms[name]; !ok {
+		return nil, fmt.Errorf("vm %q not found", name)
+	}
+	if m.guestFiles[name] == nil {
+		m.guestFiles[name] = make(map[string]string)
+	}
+	data := req.Content
+	if req.Base64 {
+		b, err := base64.StdEncoding.DecodeString(req.Content)
+		if err != nil {
+			return nil, err
+		}
+		data = string(b)
+	}
+	if req.Append {
+		m.guestFiles[name][req.Path] += data
+	} else {
+		m.guestFiles[name][req.Path] = data
+	}
+	return &model.GuestFileResponse{Path: req.Path, SizeBytes: len(data)}, nil
 }
 
 func (m *mockBackend) StartRecording(name, outPath string, fps int) (*model.RecordingStatus, error) {
@@ -430,6 +520,7 @@ func TestInitializePingAndToolsList(t *testing.T) {
 	wantTools := []string{
 		"vm_list", "vm_use", "vm_create", "vm_start", "vm_stop", "vm_delete",
 		"vm_exec", "vm_screenshot", "vm_send_keys", "vm_type",
+		"vm_mouse", "vm_logs", "vm_wait", "vm_file_read", "vm_file_write",
 		"vm_record_start", "vm_record_stop", "vm_record_status",
 		"vm_snapshot_create", "vm_snapshot_restore", "vm_template_save",
 		"vm_recipes_list", "vm_recipe_save", "vm_fleet_exec",
@@ -774,5 +865,107 @@ func TestFleetExecBoundedParallelAndFiltering(t *testing.T) {
 	}
 	if out2.Results[2].VM != "ghost-vm" || !strings.Contains(out2.Results[2].Error, "not found") {
 		t.Fatalf("expected ghost-vm error, got %+v", out2.Results[2])
+	}
+}
+
+func TestPreBoundActiveVMAndNewAgenticTools(t *testing.T) {
+	b := newMockBackend()
+	b.vms["bound-vm"] = &model.VM{Name: "bound-vm", State: model.StateRunning}
+	b.vmLogs["bound-vm"] = "kernel booted"
+
+	srv := NewServerWithActiveVM(b, "bound-vm")
+	lines := []string{
+		toolCall(1, "vm_list", map[string]any{}),
+		toolCall(2, "vm_mouse", map[string]any{"action": "click", "x": 120, "y": 240, "button": "right"}),
+		toolCall(3, "vm_logs", map[string]any{"lines": 50}),
+		toolCall(4, "vm_wait", map[string]any{"for": "ssh", "timeout_sec": 30}),
+		toolCall(5, "vm_file_write", map[string]any{"path": "/etc/hello.txt", "content": "hi from mcp"}),
+		toolCall(6, "vm_file_read", map[string]any{"path": "/etc/hello.txt"}),
+		toolCall(7, "vm_file_read", map[string]any{"path": "/etc/hello.txt", "base64": true}),
+		toolCall(8, "vm_mouse", map[string]any{}),
+		toolCall(9, "vm_file_read", map[string]any{}),
+	}
+
+	var out bytes.Buffer
+	if err := srv.Serve(strings.NewReader(strings.Join(lines, "\n")+"\n"), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	var resps []decodedResp
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var r decodedResp
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("decode resp: %v", err)
+		}
+		resps = append(resps, r)
+	}
+	if len(resps) != len(lines) {
+		t.Fatalf("expected %d responses, got %d", len(lines), len(resps))
+	}
+
+	// 1. vm_list reports pre-bound active_vm
+	tr1 := decodeToolResult(t, resps[0])
+	var listOut struct {
+		ActiveVM string `json:"active_vm"`
+	}
+	_ = json.Unmarshal([]byte(tr1.Content[0].Text), &listOut)
+	if listOut.ActiveVM != "bound-vm" {
+		t.Fatalf("expected pre-bound active_vm='bound-vm', got %q", listOut.ActiveVM)
+	}
+
+	// 2. vm_mouse ran against bound-vm
+	if tr2 := decodeToolResult(t, resps[1]); tr2.IsError {
+		t.Fatalf("vm_mouse error: %+v", tr2)
+	}
+	if len(b.mouseCalls) != 1 || b.mouseCalls[0].VM != "bound-vm" || b.mouseCalls[0].Req.Action != "click" || b.mouseCalls[0].Req.Button != "right" {
+		t.Fatalf("unexpected mouseCalls: %+v", b.mouseCalls)
+	}
+
+	// 3. vm_logs
+	tr3 := decodeToolResult(t, resps[2])
+	var logsOut struct {
+		VM   string `json:"vm"`
+		Logs string `json:"logs"`
+	}
+	_ = json.Unmarshal([]byte(tr3.Content[0].Text), &logsOut)
+	if logsOut.VM != "bound-vm" || logsOut.Logs != "kernel booted (tail=50)" {
+		t.Fatalf("unexpected vm_logs output: %+v", logsOut)
+	}
+
+	// 4. vm_wait
+	tr4 := decodeToolResult(t, resps[3])
+	var waitOut model.WaitResult
+	_ = json.Unmarshal([]byte(tr4.Content[0].Text), &waitOut)
+	if !waitOut.Ready || waitOut.For != "ssh" || len(b.waitCalls) != 1 || b.waitCalls[0].TimeoutSec != 30 {
+		t.Fatalf("unexpected vm_wait output: %+v calls=%+v", waitOut, b.waitCalls)
+	}
+
+	// 5, 6, 7. vm_file_write + vm_file_read (text & base64)
+	if tr5 := decodeToolResult(t, resps[4]); tr5.IsError {
+		t.Fatalf("vm_file_write error: %+v", tr5)
+	}
+	tr6 := decodeToolResult(t, resps[5])
+	var fr model.GuestFileResponse
+	_ = json.Unmarshal([]byte(tr6.Content[0].Text), &fr)
+	if fr.Content != "hi from mcp" || fr.SizeBytes != 11 || fr.Base64 {
+		t.Fatalf("unexpected vm_file_read text: %+v", fr)
+	}
+	tr7 := decodeToolResult(t, resps[6])
+	var frB64 model.GuestFileResponse
+	_ = json.Unmarshal([]byte(tr7.Content[0].Text), &frB64)
+	if !frB64.Base64 || frB64.Content != base64.StdEncoding.EncodeToString([]byte("hi from mcp")) {
+		t.Fatalf("unexpected vm_file_read base64: %+v", frB64)
+	}
+
+	// 8, 9. Missing required params return tool error
+	if tr8 := decodeToolResult(t, resps[7]); !tr8.IsError || !strings.Contains(tr8.Content[0].Text, "action") {
+		t.Fatalf("expected action required error, got %+v", tr8)
+	}
+	if tr9 := decodeToolResult(t, resps[8]); !tr9.IsError || !strings.Contains(tr9.Content[0].Text, "path") {
+		t.Fatalf("expected path required error, got %+v", tr9)
+	}
+
+	// Pre-bound activeVM must NOT be deleted on EOF!
+	if _, ok := b.vms["bound-vm"]; !ok || len(b.deleted) != 0 {
+		t.Fatalf("pre-bound activeVM must survive session EOF; deleted=%v", b.deleted)
 	}
 }

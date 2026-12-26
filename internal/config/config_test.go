@@ -157,4 +157,26 @@ func TestHostsLoadSaveAtomic(t *testing.T) {
 	if len(loaded) != 2 || loaded[0] != hosts[0] || loaded[1] != hosts[1] {
 		t.Fatalf("loaded hosts mismatch:\nwant=%+v\ngot=%+v", hosts, loaded)
 	}
+
+	// Verify GUI object format ({active_host_id, hosts}) loads cleanly and preserves use_tailscale_ssh.
+	guiPayload := `{
+  "active_host_id": "remote-1",
+  "hosts": [
+    {"id": "local", "name": "Local", "is_local": true},
+    {"id": "remote-1", "name": "DevHost", "is_local": false, "url": "https://devhost.tailnet.ts.net", "token": "tok-1", "use_tailscale_ssh": true},
+    {"id": "remote-2", "name": "Lab", "is_local": false, "url": "https://lab.tailnet.ts.net"}
+  ]
+}`
+	if err := os.WriteFile(wantPath, []byte(guiPayload), 0o600); err != nil {
+		t.Fatalf("write gui hosts.json: %v", err)
+	}
+	guiLoaded, err := LoadHosts()
+	if err != nil {
+		t.Fatalf("LoadHosts gui format: %v", err)
+	}
+	if len(guiLoaded) != 2 ||
+		guiLoaded[0].Name != "DevHost" || !guiLoaded[0].Default || !guiLoaded[0].UseTailscaleSSH || guiLoaded[0].Token != "tok-1" ||
+		guiLoaded[1].Name != "Lab" || guiLoaded[1].Default {
+		t.Fatalf("unexpected gui-format loaded hosts: %+v", guiLoaded)
+	}
 }

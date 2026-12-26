@@ -22,6 +22,7 @@
         <file>OmTextField.qml</file>
         <file>OmToolTip.qml</file>
         <file>Sidebar.qml</file>
+        <file>AgentChatDrawer.qml</file>
         <file>VmDetailView.qml</file>
         <file>TemplatesView.qml</file>
         <file>SettingsView.qml</file>

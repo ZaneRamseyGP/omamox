@@ -13,6 +13,7 @@ depends=(
   'qt6-declarative'
   'qt6-wayland'
   'libghostty-vt'
+  'ffmpeg'
 )
 depends_x86_64=(
   'qemu-hw-display-virtio-vga'
@@ -24,7 +25,6 @@ optdepends=(
   'qemu-hw-display-virtio-gpu-gl: 3D GPU acceleration (--gpu / virtio-gpu-gl)'
   'gliff: one-click native Hyprland remote desktop over SSH'
   'tailscale: automatic Tailnet enrollment, OAuth minting, and Tailscale Serve UI'
-  'ffmpeg: H.264 MP4 video recording of VM displays (omamox record)'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 # Replace 'SKIP' with the release tarball's SHA-256 checksum (e.g. via updpkgsums) before publishing a tagged release.

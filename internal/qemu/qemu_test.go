@@ -156,6 +156,311 @@ func TestQMPClientLifecycleAndSnapshots(t *testing.T) {
 	}
 }
 
+func TestQMPMouseInputEvents(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "qmp-mouse.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	type recordedEvent struct {
+		Type   string
+		Axis   string
+		Value  int
+		Button string
+		Down   bool
+	}
+	var (
+		mu      sync.Mutex
+		batches [][]recordedEvent
+	)
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write([]byte(`{"QMP":{"version":{"qemu":{"major":9,"minor":0,"micro":0}},"capabilities":[]}}` + "\n"))
+		rd := bufio.NewReader(conn)
+		for {
+			line, err := rd.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				Execute   string          `json:"execute"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			if err := json.Unmarshal(line, &req); err != nil {
+				return
+			}
+			if req.Execute == "input-send-event" {
+				var args struct {
+					Events []struct {
+						Type string         `json:"type"`
+						Data map[string]any `json:"data"`
+					} `json:"events"`
+				}
+				_ = json.Unmarshal(req.Arguments, &args)
+				var batch []recordedEvent
+				for _, ev := range args.Events {
+					rec := recordedEvent{Type: ev.Type}
+					if axis, ok := ev.Data["axis"].(string); ok {
+						rec.Axis = axis
+					}
+					if val, ok := ev.Data["value"].(float64); ok {
+						rec.Value = int(val)
+					}
+					if btn, ok := ev.Data["button"].(string); ok {
+						rec.Button = btn
+					}
+					if down, ok := ev.Data["down"].(bool); ok {
+						rec.Down = down
+					}
+					batch = append(batch, rec)
+				}
+				mu.Lock()
+				batches = append(batches, batch)
+				mu.Unlock()
+			}
+			_, _ = conn.Write([]byte(`{"return":{}}` + "\n"))
+		}
+	}()
+
+	c, err := DialQMP(sock, 2*time.Second)
+	if err != nil {
+		t.Fatalf("DialQMP: %v", err)
+	}
+	defer c.Close()
+
+	// Empty events rejected
+	if err := c.SendMouseEvent(nil); err == nil {
+		t.Fatalf("expected error for empty SendMouseEvent")
+	}
+	// Invalid button rejected
+	if err := c.MouseButton("bogus", true); err == nil {
+		t.Fatalf("expected error for invalid mouse button")
+	}
+
+	// Move with out-of-range coordinates clamps cleanly to 0..32767
+	if err := c.MouseMove(-10, 99999); err != nil {
+		t.Fatalf("MouseMove clamp: %v", err)
+	}
+	if err := c.MouseMove(16384, 8192); err != nil {
+		t.Fatalf("MouseMove mid: %v", err)
+	}
+	for _, btn := range []string{"left", "middle", "right", "wheel-up", "wheel-down"} {
+		if err := c.MouseButton(btn, true); err != nil {
+			t.Fatalf("MouseButton %s down: %v", btn, err)
+		}
+		if err := c.MouseButton(btn, false); err != nil {
+			t.Fatalf("MouseButton %s up: %v", btn, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 12 {
+		t.Fatalf("expected 12 input-send-event calls, got %d", len(batches))
+	}
+	if len(batches[0]) != 2 || batches[0][0].Axis != "x" || batches[0][0].Value != 0 || batches[0][1].Axis != "y" || batches[0][1].Value != MouseAbsMax {
+		t.Fatalf("expected clamped move (0, 32767), got %+v", batches[0])
+	}
+	if len(batches[1]) != 2 || batches[1][0].Value != 16384 || batches[1][1].Value != 8192 {
+		t.Fatalf("unexpected move (16384, 8192): %+v", batches[1])
+	}
+	if batches[2][0].Type != "btn" || batches[2][0].Button != "left" || !batches[2][0].Down {
+		t.Fatalf("unexpected left down event: %+v", batches[2])
+	}
+	if batches[11][0].Type != "btn" || batches[11][0].Button != "wheel-down" || batches[11][0].Down {
+		t.Fatalf("unexpected wheel-down up event: %+v", batches[11])
+	}
+}
+
+func TestGuestFileReadAndWrite(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "qga-file.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var (
+		mu          sync.Mutex
+		files       = map[string][]byte{"/etc/test.txt": []byte("hello world from guest!")}
+		openModes   []string
+		closedCount int
+		writeChunks int
+	)
+
+	go func() {
+		type openHandle struct {
+			path   string
+			mode   string
+			offset int
+		}
+		var nextHandle int64 = 100
+		handles := map[int64]*openHandle{}
+
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				rd := bufio.NewReader(c)
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimLeft(string(line), "\xff")
+					var req struct {
+						Execute   string          `json:"execute"`
+						Arguments json.RawMessage `json:"arguments"`
+					}
+					if err := json.Unmarshal([]byte(trimmed), &req); err != nil {
+						return
+					}
+					switch req.Execute {
+					case "guest-sync-delimited":
+						var a struct {
+							ID int64 `json:"id"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						reply, _ := json.Marshal(map[string]int64{"return": a.ID})
+						_, _ = c.Write(append([]byte{0xff}, append(reply, '\n')...))
+					case "guest-file-open":
+						var a struct {
+							Path string `json:"path"`
+							Mode string `json:"mode"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						mu.Lock()
+						openModes = append(openModes, a.Mode)
+						if a.Mode == "r" {
+							if _, ok := files[a.Path]; !ok {
+								mu.Unlock()
+								_, _ = c.Write([]byte(`{"error":{"class":"GenericError","desc":"file not found"}}` + "\n"))
+								continue
+							}
+						} else if a.Mode == "w" {
+							files[a.Path] = nil
+						}
+						nextHandle++
+						h := nextHandle
+						handles[h] = &openHandle{path: a.Path, mode: a.Mode}
+						mu.Unlock()
+						reply, _ := json.Marshal(map[string]int64{"return": h})
+						_, _ = c.Write(append(reply, '\n'))
+					case "guest-file-read":
+						var a struct {
+							Handle int64 `json:"handle"`
+							Count  int   `json:"count"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						mu.Lock()
+						oh := handles[a.Handle]
+						data := files[oh.path]
+						// Force multi-chunk reads (10 bytes at a time)
+						rem := data[oh.offset:]
+						n := min(len(rem), 10)
+						chunk := rem[:n]
+						oh.offset += n
+						eof := oh.offset >= len(data)
+						mu.Unlock()
+						reply, _ := json.Marshal(map[string]any{
+							"return": map[string]any{
+								"count":   n,
+								"buf-b64": base64.StdEncoding.EncodeToString(chunk),
+								"eof":     eof,
+							},
+						})
+						_, _ = c.Write(append(reply, '\n'))
+					case "guest-file-write":
+						var a struct {
+							Handle int64  `json:"handle"`
+							BufB64 string `json:"buf-b64"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						decoded, _ := base64.StdEncoding.DecodeString(a.BufB64)
+						mu.Lock()
+						oh := handles[a.Handle]
+						files[oh.path] = append(files[oh.path], decoded...)
+						writeChunks++
+						mu.Unlock()
+						reply, _ := json.Marshal(map[string]any{
+							"return": map[string]any{"count": len(decoded), "eof": false},
+						})
+						_, _ = c.Write(append(reply, '\n'))
+					case "guest-file-close":
+						var a struct {
+							Handle int64 `json:"handle"`
+						}
+						_ = json.Unmarshal(req.Arguments, &a)
+						mu.Lock()
+						delete(handles, a.Handle)
+						closedCount++
+						mu.Unlock()
+						_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	// 1. Multi-chunk read succeeds
+	got, err := GuestFileRead(sock, "/etc/test.txt", MaxGuestFileBytes, 2*time.Second)
+	if err != nil || string(got) != "hello world from guest!" {
+		t.Fatalf("GuestFileRead = %q err=%v", string(got), err)
+	}
+
+	// 2. Size limit enforced (and handle still closed)
+	if _, err := GuestFileRead(sock, "/etc/test.txt", 12, 2*time.Second); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+
+	// 3. Multi-chunk write (> 48 KiB) + readback
+	largePayload := []byte(strings.Repeat("omamox-file-chunk-", 4000)) // ~72 KiB -> 2 chunks
+	n, err := GuestFileWrite(sock, "/tmp/big.txt", largePayload, false, 2*time.Second)
+	if err != nil || n != len(largePayload) {
+		t.Fatalf("GuestFileWrite large: n=%d err=%v", n, err)
+	}
+	gotLarge, err := GuestFileRead(sock, "/tmp/big.txt", MaxGuestFileBytes, 2*time.Second)
+	if err != nil || string(gotLarge) != string(largePayload) {
+		t.Fatalf("readback mismatch: len=%d err=%v", len(gotLarge), err)
+	}
+
+	// 4. Append mode
+	if _, err := GuestFileWrite(sock, "/etc/test.txt", []byte(" +more"), true, 2*time.Second); err != nil {
+		t.Fatalf("GuestFileWrite append: %v", err)
+	}
+	gotAppended, err := GuestFileRead(sock, "/etc/test.txt", MaxGuestFileBytes, 2*time.Second)
+	if err != nil || string(gotAppended) != "hello world from guest! +more" {
+		t.Fatalf("appended readback = %q err=%v", string(gotAppended), err)
+	}
+
+	// 5. Rejects payload over 2 MiB before dialing
+	if _, err := GuestFileWrite(sock, "/tmp/too-big", make([]byte, MaxGuestFileBytes+1), false, time.Second); err == nil {
+		t.Fatalf("expected error for >2 MiB write")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if writeChunks < 3 {
+		t.Fatalf("expected multi-chunk writes (>=3), got %d", writeChunks)
+	}
+	if closedCount != 6 {
+		t.Fatalf("expected all 6 opened handles closed, got %d", closedCount)
+	}
+	if !slices.Contains(openModes, "a") {
+		t.Fatalf("expected append open mode 'a' in %v", openModes)
+	}
+}
+
 func TestQueryGuestIPs(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "qga.sock")
 	ln, err := net.Listen("unix", sock)

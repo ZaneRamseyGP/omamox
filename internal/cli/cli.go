@@ -109,6 +109,8 @@ func run(args []string) error {
 		return cmdSystemd(cfg, rest)
 	case "fleet":
 		return cmdFleet(cfg, hostOverride, addrOverride, tokenOverride, rest)
+	case "agent", "agents":
+		return cmdAgent(cfg, hostOverride, addrOverride, tokenOverride, rest)
 	case "mcp":
 		return cmdMCP(cfg, hostOverride, addrOverride, tokenOverride, rest)
 	}
@@ -166,6 +168,14 @@ func run(args []string) error {
 		return cmdSendKey(newClient(), rest)
 	case "type":
 		return cmdTypeText(newClient(), rest)
+	case "click":
+		return cmdClick(newClient(), rest)
+	case "mouse":
+		return cmdMouse(newClient(), rest)
+	case "wait":
+		return cmdWait(newClient(), rest)
+	case "file":
+		return cmdFile(newClient(), rest)
 	case "record":
 		return cmdRecord(isRemote, newClient(), rest)
 	case "snap", "snapshot":
@@ -228,14 +238,19 @@ Access, Agentic & Recording:
   cp [-r] <src> <dst>                     Copy files to/from a VM (<vm>:<path>)
   screenshot <vm> [--out shot.png]        Capture live VM framebuffer PNG
   send-key|type <vm> <keys|text>          Inject QKeyCode chords or text into a VM
+  click <vm> <x> <y> [--button ...]       Click (or --double) at screen coordinates
+  mouse <vm> <action> ...                 Drive mouse (move|click|double-click|down|up|scroll|drag)
+  wait <vm> [--for agent|running|ssh]     Wait until VM, guest agent, or SSH is ready
+  file read|write <vm> <guest-path>       Read or write a file inside a running VM via QGA
+  agent ls | <vm> [--agent id] [prompt]   List Omarchy agents or drive a VM with an AI agent
   record start|stop|status <vm>           Record VM display to H.264 MP4
-  mcp                                     Run built-in stdio MCP server for AI agents
+  mcp [--vm <name>]                       Run built-in stdio MCP server for AI agents
   open [<vm>|--new] [--print]             Open the Web UI (auto-starts daemon & auto-unlocks)
 
 Templates, Recipes, Fleet & Hypervisor:
   template ls|save|rm ...                 Manage reusable base disk templates
   recipe ls|show|save|pull|rm ...         Manage shareable Markdown VM recipes
-  host ls|add|rm ...                      Manage saved remote Omamox hosts
+  host ls|add|update|use|rm ...           Manage saved remote Omamox hosts
   fleet ls|exec|update [--all]            List, run commands, or update across hosts
   defaults [set ...]                      Inspect or set host-wide isolation & cloud-init defaults
   image ls|pull|import|seal|rm ...        Manage base templates & ISOs
@@ -641,6 +656,7 @@ func cmdNew(client *api.Client, args []string) error {
 	sshKey := fs.String("ssh-key", "", "Extra SSH public key to authorize")
 	autoStart := fs.Bool("auto-start", false, "Start VM automatically when daemon boots")
 	ephemeral := fs.Bool("ephemeral", false, "Auto-delete instance when stopped")
+	fs.BoolVar(ephemeral, "disposable", false, "Alias for --ephemeral")
 	gpu := fs.Bool("gpu", false, "Enable 3D GPU acceleration via virtio-gpu-gl")
 	noStart := fs.Bool("no-start", false, "Create VM without starting it")
 	noUEFI := fs.Bool("no-uefi", false, "Disable OVMF UEFI firmware")
@@ -861,6 +877,7 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	rm := fs.Bool("rm", false, "Disposable scratch VM: auto-delete on exit")
+	fs.BoolVar(rm, "disposable", false, "Alias for --rm")
 	mode := fs.String("mode", "tiny", "Omarchy mode: tiny or full")
 	full := fs.Bool("full", false, "Shortcut for --mode full (auto-enables 3D GPU when available)")
 	preset := fs.String("preset", "small", "Hardware preset: nano, small, medium, large")
@@ -2992,7 +3009,7 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 			pos = append(pos, args[i:]...)
 			break
 		}
-		if strings.HasPrefix(a, "-") && a != "-" {
+		if strings.HasPrefix(a, "-") && a != "-" && !isNegativeNumberArg(a) {
 			flags = append(flags, a)
 			if !strings.Contains(a, "=") {
 				name := strings.TrimLeft(a, "-")
@@ -3006,6 +3023,13 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 		pos = append(pos, a)
 	}
 	return append(flags, pos...)
+}
+
+func isNegativeNumberArg(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	return (s[1] >= '0' && s[1] <= '9') || s[1] == '.'
 }
 
 func expandHome(p string) string {

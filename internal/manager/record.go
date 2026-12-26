@@ -740,8 +740,9 @@ func parseRecordingVMName(filename string) string {
 	return strings.TrimSuffix(filename, filepath.Ext(filename))
 }
 
-// decodePPM decodes a binary P6 PPM image into an *image.NRGBA using pure Go stdlib.
-func decodePPM(data []byte) (*image.NRGBA, error) {
+// parsePPMHeader parses a binary P6 PPM header and returns its dimensions, maxval,
+// and byte offset where raw pixel data begins.
+func parsePPMHeader(data []byte) (width, height, maxVal, dataOffset int, err error) {
 	pos := 0
 	nextToken := func() (string, error) {
 		for pos < len(data) {
@@ -774,49 +775,57 @@ func decodePPM(data []byte) (*image.NRGBA, error) {
 
 	magic, err := nextToken()
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, err
 	}
 	if magic != "P6" {
-		return nil, fmt.Errorf("unsupported PPM format %q (expected P6)", magic)
+		return 0, 0, 0, 0, fmt.Errorf("unsupported PPM format %q (expected P6)", magic)
 	}
 
 	wTok, err := nextToken()
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, err
 	}
 	hTok, err := nextToken()
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, err
 	}
 	maxTok, err := nextToken()
 	if err != nil {
-		return nil, err
+		return 0, 0, 0, 0, err
 	}
 
-	width, err := strconv.Atoi(wTok)
+	width, err = strconv.Atoi(wTok)
 	if err != nil || width <= 0 || width > maxPPMDimension {
-		return nil, fmt.Errorf("invalid PPM width %q", wTok)
+		return 0, 0, 0, 0, fmt.Errorf("invalid PPM width %q", wTok)
 	}
-	height, err := strconv.Atoi(hTok)
+	height, err = strconv.Atoi(hTok)
 	if err != nil || height <= 0 || height > maxPPMDimension {
-		return nil, fmt.Errorf("invalid PPM height %q", hTok)
+		return 0, 0, 0, 0, fmt.Errorf("invalid PPM height %q", hTok)
 	}
 	if width*height > maxPPMPixels {
-		return nil, fmt.Errorf("PPM dimensions %dx%d exceed limit", width, height)
+		return 0, 0, 0, 0, fmt.Errorf("PPM dimensions %dx%d exceed limit", width, height)
 	}
-	maxVal, err := strconv.Atoi(maxTok)
+	maxVal, err = strconv.Atoi(maxTok)
 	if err != nil || maxVal < 1 || maxVal > 65535 {
-		return nil, fmt.Errorf("invalid PPM maxval %q", maxTok)
+		return 0, 0, 0, 0, fmt.Errorf("invalid PPM maxval %q", maxTok)
 	}
 
 	// Exactly one whitespace byte separates maxval from raw pixel raster data.
 	if pos >= len(data) {
-		return nil, errors.New("unexpected EOF after PPM maxval")
+		return 0, 0, 0, 0, errors.New("unexpected EOF after PPM maxval")
 	}
 	if c := data[pos]; c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-		return nil, errors.New("missing whitespace delimiter after PPM header")
+		return 0, 0, 0, 0, errors.New("missing whitespace delimiter after PPM header")
 	}
-	pos++
+	return width, height, maxVal, pos + 1, nil
+}
+
+// decodePPM decodes a binary P6 PPM image into an *image.NRGBA using pure Go stdlib.
+func decodePPM(data []byte) (*image.NRGBA, error) {
+	width, height, maxVal, pos, err := parsePPMHeader(data)
+	if err != nil {
+		return nil, err
+	}
 
 	pixels := data[pos:]
 	img := image.NewNRGBA(image.Rect(0, 0, width, height))

@@ -409,6 +409,27 @@ func (c *Client) SendKeysVM(name string, keys []string, text string) error {
 	return c.doWithClient(c.httpClient, http.MethodPost, vmPath(name, "/keys"), body, nil)
 }
 
+func (c *Client) MouseVM(name string, req model.MouseRequest) error {
+	return c.doWithClient(c.httpClient, http.MethodPost, vmPath(name, "/mouse"), req, nil)
+}
+
+func (c *Client) WaitVM(name string, req model.WaitRequest) (*model.WaitResult, error) {
+	return doPtr[model.WaitResult](c, true, http.MethodPost, vmPath(name, "/wait"), req)
+}
+
+func (c *Client) ReadGuestFile(name, path string, asBase64 bool) (*model.GuestFileResponse, error) {
+	q := url.Values{}
+	q.Set("path", path)
+	if asBase64 {
+		q.Set("base64", "true")
+	}
+	return doPtr[model.GuestFileResponse](c, false, http.MethodGet, vmPath(name, "/file?"+q.Encode()), nil)
+}
+
+func (c *Client) WriteGuestFile(name string, req model.GuestFileRequest) (*model.GuestFileResponse, error) {
+	return doPtr[model.GuestFileResponse](c, false, http.MethodPost, vmPath(name, "/file"), req)
+}
+
 func (c *Client) StartRecording(name, outPath string, fps int) (*model.RecordingStatus, error) {
 	body := struct {
 		OutPath string `json:"out_path,omitempty"`
@@ -473,7 +494,13 @@ func (c *Client) LaunchGliff(name string, headless bool) (*model.GliffInfo, erro
 }
 
 func (c *Client) VMLogs(name string, lines int) (string, error) {
-	out, err := doVal[struct{ Logs string `json:"logs"` }](c, false, http.MethodGet, fmt.Sprintf("%s?lines=%d", vmPath(name, "/logs"), lines), nil)
+	return c.GetLogs(name, lines)
+}
+
+func (c *Client) GetLogs(name string, tailLines int) (string, error) {
+	out, err := doVal[struct {
+		Logs string `json:"logs"`
+	}](c, false, http.MethodGet, fmt.Sprintf("%s?lines=%d", vmPath(name, "/logs"), tailLines), nil)
 	return out.Logs, err
 }
 

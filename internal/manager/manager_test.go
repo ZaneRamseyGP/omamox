@@ -29,6 +29,14 @@ type mockGuestExecCall struct {
 	Stdin    string
 }
 
+type mockMouseEvent struct {
+	Type   string
+	Axis   string
+	Value  int
+	Button string
+	Down   bool
+}
+
 type mockEnv struct {
 	mu                 sync.Mutex
 	snapshots          map[string][]model.Snapshot
@@ -38,14 +46,20 @@ type mockEnv struct {
 	qmpFailEject       bool
 	qmpEjectedDevs     []string
 	qmpSentKeys        [][]string
+	qmpMouseEvents     [][]mockMouseEvent
+	qmpScreendumpCalls int
 	qmpScreendumpPPM   []byte
 	qmpScreendumpErr   string
 	alivePIDs          map[int]bool
 	guestIPs           []string
 	guestPingErr       error
+	guestPingFn        func(sockPath string) error
 	guestExecErr       error
 	guestExecFn        func(sockPath, path string, args []string, stdin []byte) (int, string, string, error)
 	guestExecCalls     []mockGuestExecCall
+	guestFiles         map[string][]byte
+	guestFileAppend    map[string]bool
+	probeSSHFn         func(addr string, timeout time.Duration) bool
 	guestShutdownFn        func(sockPath, mode string) error
 	guestShutdownCalls     []string
 	guestSetTimeCalls      int
@@ -90,6 +104,8 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 		qmpStates:          make(map[string]string),
 		qmpIgnorePowerdown: make(map[string]bool),
 		alivePIDs:          make(map[int]bool),
+		guestFiles:         make(map[string][]byte),
+		guestFileAppend:    make(map[string]bool),
 		nextPID:            50000,
 		gliffBin:           "/usr/bin/gliff",
 	}
@@ -234,8 +250,45 @@ func newTestManagerTB(tb testing.TB) (*Manager, *mockEnv) {
 		},
 		guestPing: func(sockPath string, timeout time.Duration) error {
 			env.mu.Lock()
+			fn := env.guestPingFn
+			err := env.guestPingErr
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(sockPath)
+			}
+			return err
+		},
+		guestFileRead: func(sockPath, path string, maxBytes int, timeout time.Duration) ([]byte, error) {
+			env.mu.Lock()
 			defer env.mu.Unlock()
-			return env.guestPingErr
+			data, ok := env.guestFiles[path]
+			if !ok {
+				return nil, fmt.Errorf("qga guest-file-open (GenericError): file %q not found", path)
+			}
+			if maxBytes > 0 && len(data) > maxBytes {
+				return nil, fmt.Errorf("guest file %q exceeds %d byte limit", path, maxBytes)
+			}
+			return append([]byte(nil), data...), nil
+		},
+		guestFileWrite: func(sockPath, path string, data []byte, appendMode bool, timeout time.Duration) (int, error) {
+			env.mu.Lock()
+			defer env.mu.Unlock()
+			if appendMode {
+				env.guestFiles[path] = append(env.guestFiles[path], data...)
+			} else {
+				env.guestFiles[path] = append([]byte(nil), data...)
+			}
+			env.guestFileAppend[path] = appendMode
+			return len(data), nil
+		},
+		probeSSH: func(addr string, timeout time.Duration) bool {
+			env.mu.Lock()
+			fn := env.probeSSHFn
+			env.mu.Unlock()
+			if fn != nil {
+				return fn(addr, timeout)
+			}
+			return probeSSHReady(addr, timeout)
 		},
 		guestExec: func(sockPath, path string, args []string, stdin []byte, timeout time.Duration) (int, string, string, error) {
 			env.mu.Lock()
@@ -431,6 +484,7 @@ func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath, qmpSock st
 				case "screendump":
 					filename, _ := req.Arguments["filename"].(string)
 					env.mu.Lock()
+					env.qmpScreendumpCalls++
 					ppm := env.qmpScreendumpPPM
 					dumpErr := env.qmpScreendumpErr
 					env.mu.Unlock()
@@ -459,6 +513,36 @@ func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath, qmpSock st
 					}
 					env.mu.Lock()
 					env.qmpSentKeys = append(env.qmpSentKeys, chord)
+					env.mu.Unlock()
+					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+				case "input-send-event":
+					var batch []mockMouseEvent
+					if rawEvs, ok := req.Arguments["events"].([]any); ok {
+						for _, item := range rawEvs {
+							m, ok := item.(map[string]any)
+							if !ok {
+								continue
+							}
+							ev := mockMouseEvent{Type: fmt.Sprint(m["type"])}
+							if data, ok := m["data"].(map[string]any); ok {
+								if axis, ok := data["axis"].(string); ok {
+									ev.Axis = axis
+								}
+								if val, ok := data["value"].(float64); ok {
+									ev.Value = int(val)
+								}
+								if btn, ok := data["button"].(string); ok {
+									ev.Button = btn
+								}
+								if down, ok := data["down"].(bool); ok {
+									ev.Down = down
+								}
+							}
+							batch = append(batch, ev)
+						}
+					}
+					env.mu.Lock()
+					env.qmpMouseEvents = append(env.qmpMouseEvents, batch)
 					env.mu.Unlock()
 					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
 				case "system_powerdown":

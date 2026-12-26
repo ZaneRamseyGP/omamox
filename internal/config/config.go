@@ -153,6 +153,7 @@ func HostsPath() string {
 }
 
 // LoadHosts reads saved remote Omamox host entries from HostsPath().
+// It accepts both the CLI array format and the GUI object format ({active_host_id, hosts}).
 // A missing file returns an empty slice and nil error.
 func LoadHosts() ([]model.RemoteHost, error) {
 	b, err := os.ReadFile(HostsPath())
@@ -163,13 +164,45 @@ func LoadHosts() ([]model.RemoteHost, error) {
 		return nil, err
 	}
 	var hosts []model.RemoteHost
-	if err := json.Unmarshal(b, &hosts); err != nil {
+	if err := json.Unmarshal(b, &hosts); err == nil {
+		if hosts == nil {
+			return []model.RemoteHost{}, nil
+		}
+		return hosts, nil
+	}
+
+	// Fallback: native app object format {"active_host_id": "...", "hosts": [...]}.
+	var wrapped struct {
+		ActiveHostID string `json:"active_host_id"`
+		Hosts        []struct {
+			ID              string `json:"id"`
+			Name            string `json:"name"`
+			IsLocal         bool   `json:"is_local"`
+			URL             string `json:"url"`
+			Token           string `json:"token"`
+			UseTailscaleSSH bool   `json:"use_tailscale_ssh"`
+			Default         bool   `json:"default"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(b, &wrapped); err != nil {
 		return nil, fmt.Errorf("parse hosts config %s: %w", HostsPath(), err)
 	}
-	if hosts == nil {
-		return []model.RemoteHost{}, nil
+	out := make([]model.RemoteHost, 0, len(wrapped.Hosts))
+	for _, h := range wrapped.Hosts {
+		if h.IsLocal || h.ID == "local" {
+			continue
+		}
+		isDef := h.Default || (wrapped.ActiveHostID != "" && wrapped.ActiveHostID == h.ID)
+		out = append(out, model.RemoteHost{
+			ID:              h.ID,
+			Name:            h.Name,
+			URL:             h.URL,
+			Token:           h.Token,
+			UseTailscaleSSH: h.UseTailscaleSSH,
+			Default:         isDef,
+		})
 	}
-	return hosts, nil
+	return out, nil
 }
 
 // SaveHosts atomically writes saved remote Omamox host entries to HostsPath() with 0600 permissions.

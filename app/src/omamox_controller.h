@@ -43,6 +43,10 @@ class OmamoxController : public QObject {
     Q_PROPERTY(bool toastIsError READ toastIsError NOTIFY toastChanged)
     Q_PROPERTY(bool altHeld READ altHeld NOTIFY altHeldChanged)
 
+    Q_PROPERTY(bool startupOpenNew READ startupOpenNew NOTIFY startupOptionsChanged)
+    Q_PROPERTY(QString startupVmName READ startupVmName NOTIFY startupOptionsChanged)
+    Q_PROPERTY(QString startupTab READ startupTab NOTIFY startupOptionsChanged)
+
 public:
     explicit OmamoxController(const QString& hostsConfigPath = QString(),
                               bool autoStartPolling = true,
@@ -76,6 +80,11 @@ public:
     QString toastMessage() const { return m_toastMessage; }
     bool toastIsError() const { return m_toastIsError; }
     bool altHeld() const { return m_altHeld; }
+    bool startupOpenNew() const { return m_startupOpenNew; }
+    QString startupVmName() const { return m_startupVmName; }
+    QString startupTab() const { return m_startupTab; }
+    void setStartupOptions(bool openNew, const QString& vmName, const QString& tab);
+    void seedPreviewState(const QVariantMap& hostInfo, const QVariantList& vms, const QString& selectedVmName = QString());
     bool eventFilter(QObject* watched, QEvent* event) override;
 
     // Host management
@@ -118,6 +127,8 @@ public:
     // Utilities
     Q_INVOKABLE void copyToClipboard(const QString& text);
     Q_INVOKABLE void clearToast();
+    Q_INVOKABLE void consumeStartupOpenNew();
+    Q_INVOKABLE void consumeStartupTab();
     Q_INVOKABLE QString sshCommandForVm(const QVariantMap& vm) const;
     Q_INVOKABLE QString gliffCommandForVm(const QVariantMap& vm) const;
     Q_INVOKABLE QVariantMap terminalCommand(const QString& vmName, const QString& mode = QStringLiteral("ssh")) const;
@@ -141,6 +152,7 @@ signals:
     void recordingChanged();
     void toastChanged();
     void altHeldChanged();
+    void startupOptionsChanged();
     void vmCreated(const QString& name);
     void vmDeleted(const QString& name);
 
@@ -166,6 +178,7 @@ private:
     void endBusy(const QString& action);
     void clearBusy();
     QVariantMap findVmByName(const QString& name) const;
+    void applyVmList(const QVariantList& list);
     QString localSshConfigPath() const;
 
     struct VmSshTarget {
@@ -205,6 +218,9 @@ private:
     QString m_toastMessage;
     bool m_toastIsError = false;
     bool m_altHeld = false;
+    bool m_startupOpenNew = false;
+    QString m_startupVmName;
+    QString m_startupTab;
 
     // Must be last so in-flight requests are aborted before controller state is destroyed.
     ApiClient m_api;

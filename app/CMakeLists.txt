@@ -32,6 +32,8 @@ set(OMAMOX_CORE_SOURCES
     src/api_client.cpp
     src/omamox_controller.h
     src/omamox_controller.cpp
+    src/agent_chat_controller.h
+    src/agent_chat_controller.cpp
     src/vt_terminal.h
     src/vt_terminal.cpp
     src/pty_process.h
@@ -87,13 +89,20 @@ if(Qt6Test_FOUND)
     add_executable(test_vt_terminal tests/test_vt_terminal.cpp)
     target_link_libraries(test_vt_terminal PRIVATE omamox_core Qt6::Test)
     add_test(NAME vt_terminal COMMAND test_vt_terminal)
+    set_tests_properties(vt_terminal PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(test_theme_host tests/test_theme_host.cpp)
     target_link_libraries(test_theme_host PRIVATE omamox_core Qt6::Test)
     add_test(NAME theme_host COMMAND test_theme_host)
+    set_tests_properties(theme_host PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     add_executable(test_qml_smoke tests/test_qml_smoke.cpp)
     target_link_libraries(test_qml_smoke PRIVATE omamox_core Qt6::Test)
     add_test(NAME qml_smoke COMMAND test_qml_smoke)
     set_tests_properties(qml_smoke PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(test_agent_chat tests/test_agent_chat.cpp)
+    target_link_libraries(test_agent_chat PRIVATE omamox_core Qt6::Test)
+    add_test(NAME agent_chat COMMAND test_agent_chat)
+    set_tests_properties(agent_chat PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

@@ -145,6 +145,10 @@ type Backend interface {
 	ScreenshotVM(name string) ([]byte, error)
 	SendKeysVM(name string, keys []string) error
 	TypeTextVM(name string, text string) error
+	MouseVM(name string, req model.MouseRequest) error
+	WaitVM(ctx context.Context, name string, req model.WaitRequest) (*model.WaitResult, error)
+	ReadGuestFile(name, path string, asBase64 bool) (*model.GuestFileResponse, error)
+	WriteGuestFile(name string, req model.GuestFileRequest) (*model.GuestFileResponse, error)
 	StartRecording(name, outPath string, fps int) (model.RecordingStatus, error)
 	StopRecording(name string) (model.RecordingStatus, error)
 	RecordingStatus(name string) model.RecordingStatus
@@ -578,6 +582,10 @@ func (s *Server) registerRoutes() {
 	}))
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/screenshot", s.handleScreenshotVM)
 	s.mux.HandleFunc("POST /api/v1/vms/{name}/keys", s.handleSendKeysVM)
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/mouse", s.handleMouseVM)
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/wait", s.handleWaitVM)
+	s.mux.HandleFunc("GET /api/v1/vms/{name}/file", s.handleReadGuestFile)
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/file", s.handleWriteGuestFile)
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/record", s.handleRecordingStatus)
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/recordings", s.handleListRecordings)
 	s.mux.HandleFunc("POST /api/v1/vms/{name}/record/start", s.handleStartRecording)
@@ -1038,6 +1046,50 @@ func (s *Server) handleSendKeysVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "vm": name})
+}
+
+func (s *Server) handleMouseVM(w http.ResponseWriter, r *http.Request) {
+	var req model.MouseRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	if err := s.mgr.MouseVM(name, req); err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "vm": name, "action": req.Action})
+}
+
+func (s *Server) handleWaitVM(w http.ResponseWriter, r *http.Request) {
+	var req model.WaitRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.mgr.WaitVM(r.Context(), r.PathValue("name"), req)
+	writeResult(w, http.StatusOK, res, err)
+}
+
+func (s *Server) handleReadGuestFile(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimSpace(r.URL.Query().Get("path"))
+	if path == "" {
+		writeError(w, http.StatusBadRequest, "path query parameter is required")
+		return
+	}
+	res, err := s.mgr.ReadGuestFile(r.PathValue("name"), path, queryBool(r, "base64"))
+	writeResult(w, http.StatusOK, res, err)
+}
+
+func (s *Server) handleWriteGuestFile(w http.ResponseWriter, r *http.Request) {
+	var req model.GuestFileRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.mgr.WriteGuestFile(r.PathValue("name"), req)
+	writeResult(w, http.StatusOK, res, err)
 }
 
 func (s *Server) handleRecordingStatus(w http.ResponseWriter, r *http.Request) {
@@ -1715,6 +1767,8 @@ func writeBackendError(w http.ResponseWriter, err error) {
 		status = http.StatusConflict
 	case errors.Is(err, manager.ErrInvalid):
 		status = http.StatusBadRequest
+	case errors.Is(err, manager.ErrTimeout):
+		status = http.StatusGatewayTimeout
 	}
 	writeError(w, status, err.Error())
 }

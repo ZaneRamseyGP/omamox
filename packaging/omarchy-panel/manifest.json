@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "Omacom",
   "license": "MIT",
-  "description": "Omamox VM status, 1-click Scratch Tiny launches, and quick Control (via Gliff) / SSH access in the Omarchy bar.",
+  "description": "Virtual Omarchy VM status, 1-click Scratch Tiny launches, and quick Screen / Terminal access in the Omarchy bar.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Omamox",
-    "description": "Launch disposable Omarchy Tiny VMs, open Control (via Gliff) or SSH, and manage running instances.",
+    "description": "Launch disposable Omarchy Tiny VMs, open Screen or Terminal in Virtual Omarchy, and manage running instances.",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right",

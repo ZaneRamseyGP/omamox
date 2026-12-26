@@ -25,7 +25,24 @@ ApplicationWindow {
         function onVmCreated(name) {
             win.currentSection = "vm"
         }
+        function onSelectedVmChanged() {
+            if (App.selectedVmName.length > 0) {
+                win.currentSection = "vm"
+            }
+        }
+        function onStartupOptionsChanged() {
+            win.applyStartupOpenNew()
+        }
     }
+
+    function applyStartupOpenNew() {
+        if (App.startupOpenNew) {
+            App.consumeStartupOpenNew()
+            newVmDialog.openWithDefaults("", "base")
+        }
+    }
+
+    Component.onCompleted: applyStartupOpenNew()
 
     RowLayout {
         anchors.fill: parent

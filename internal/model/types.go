@@ -496,10 +496,55 @@ type RecordingStatus struct {
 	Error      string     `json:"error,omitempty"`
 }
 
-// RemoteHost describes a saved remote Omamox daemon endpoint for the CLI.
+// RemoteHost describes a saved remote Omamox daemon endpoint for the CLI and native app.
 type RemoteHost struct {
-	Name    string `json:"name"`
-	URL     string `json:"url"`
-	Token   string `json:"token,omitempty"`
-	Default bool   `json:"default,omitempty"`
+	ID              string `json:"id,omitempty"`
+	Name            string `json:"name"`
+	URL             string `json:"url"`
+	Token           string `json:"token,omitempty"`
+	UseTailscaleSSH bool   `json:"use_tailscale_ssh,omitempty"`
+	Default         bool   `json:"default,omitempty"`
+}
+
+// MouseRequest injects absolute pointer and mouse button events into a running VM via QMP.
+type MouseRequest struct {
+	Action     string  `json:"action"`               // click, double_click, move, down, up, scroll, drag
+	X          float64 `json:"x"`                    // pixel X (or 0..1 when Normalized is true)
+	Y          float64 `json:"y"`                    // pixel Y (or 0..1 when Normalized is true)
+	ToX        float64 `json:"to_x,omitempty"`       // drag destination X
+	ToY        float64 `json:"to_y,omitempty"`       // drag destination Y
+	Normalized bool    `json:"normalized,omitempty"` // interpret coordinates in [0, 1] range
+	Button     string  `json:"button,omitempty"`     // left (default), middle, right
+	ScrollY    int     `json:"scroll_y,omitempty"`   // vertical scroll notches (positive=up, negative=down)
+}
+
+// WaitRequest polls until a VM reaches a target readiness condition.
+type WaitRequest struct {
+	For        string `json:"for,omitempty"`         // agent (default), running, ssh
+	TimeoutSec int    `json:"timeout_sec,omitempty"` // default 60, max 600
+}
+
+// WaitResult reports the outcome of waiting for a VM readiness condition.
+type WaitResult struct {
+	VM        string  `json:"vm"`
+	For       string  `json:"for"`
+	Ready     bool    `json:"ready"`
+	ElapsedMs int64   `json:"elapsed_ms"`
+	State     VMState `json:"state"`
+}
+
+// GuestFileRequest reads or writes a file inside a running VM via QEMU Guest Agent.
+type GuestFileRequest struct {
+	Path    string `json:"path"`
+	Content string `json:"content,omitempty"` // UTF-8 text or base64 when Base64 is true
+	Base64  bool   `json:"base64,omitempty"`  // content is base64-encoded binary data
+	Append  bool   `json:"append,omitempty"`  // append instead of truncating on write
+}
+
+// GuestFileResponse returns file content or write status from QEMU Guest Agent.
+type GuestFileResponse struct {
+	Path      string `json:"path"`
+	Content   string `json:"content,omitempty"`
+	Base64    bool   `json:"base64,omitempty"`
+	SizeBytes int    `json:"size_bytes"`
 }

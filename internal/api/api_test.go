@@ -53,6 +53,9 @@ type mockBackend struct {
 	recordings       map[string]model.RecordingStatus
 	lastKeys         []string
 	lastText         string
+	lastMouse        model.MouseRequest
+	waitErr          error
+	guestFiles       map[string][]byte
 	screenshotBytes  []byte
 	hostGPUs         []model.HostGPU
 }
@@ -102,6 +105,7 @@ func newMockBackend(tmpDir string) *mockBackend {
 			},
 		},
 		recordings:      map[string]model.RecordingStatus{},
+		guestFiles:      map[string][]byte{},
 		screenshotBytes: []byte("\x89PNG\r\n\x1a\nmock-png-data"),
 	}
 }
@@ -605,6 +609,85 @@ func (m *mockBackend) VMLogs(name string, lines int) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("boot log (%d lines)", lines), nil
+}
+
+func (m *mockBackend) MouseVM(name string, req model.MouseRequest) error {
+	if _, err := m.GetVM(name); err != nil {
+		return err
+	}
+	if req.Action == "" {
+		return fmt.Errorf("%w: action is required", manager.ErrInvalid)
+	}
+	m.mu.Lock()
+	m.lastMouse = req
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockBackend) WaitVM(_ context.Context, name string, req model.WaitRequest) (*model.WaitResult, error) {
+	vm, err := m.GetVM(name)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	wErr := m.waitErr
+	m.mu.Unlock()
+	if wErr != nil {
+		return nil, wErr
+	}
+	cond := req.For
+	if cond == "" {
+		cond = "agent"
+	}
+	return &model.WaitResult{
+		VM:        vm.Name,
+		For:       cond,
+		Ready:     true,
+		ElapsedMs: 12,
+		State:     vm.State,
+	}, nil
+}
+
+func (m *mockBackend) ReadGuestFile(name, path string, asBase64 bool) (*model.GuestFileResponse, error) {
+	if _, err := m.GetVM(name); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	data, ok := m.guestFiles[path]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: file %q not found", manager.ErrNotFound, path)
+	}
+	content := string(data)
+	if asBase64 {
+		content = fmt.Sprintf("b64:%x", data)
+	}
+	return &model.GuestFileResponse{
+		Path:      path,
+		Content:   content,
+		Base64:    asBase64,
+		SizeBytes: len(data),
+	}, nil
+}
+
+func (m *mockBackend) WriteGuestFile(name string, req model.GuestFileRequest) (*model.GuestFileResponse, error) {
+	if _, err := m.GetVM(name); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Path) == "" {
+		return nil, fmt.Errorf("%w: path is required", manager.ErrInvalid)
+	}
+	m.mu.Lock()
+	if req.Append {
+		m.guestFiles[req.Path] = append(m.guestFiles[req.Path], []byte(req.Content)...)
+	} else {
+		m.guestFiles[req.Path] = []byte(req.Content)
+	}
+	m.mu.Unlock()
+	return &model.GuestFileResponse{
+		Path:      req.Path,
+		SizeBytes: len(req.Content),
+	}, nil
 }
 
 func (m *mockBackend) VMPaths(name string) qemu.VMPaths {
@@ -2297,5 +2380,83 @@ func TestAPIHostGPUs(t *testing.T) {
 	}
 	if len(gpus) != 2 || gpus[0].BDF != "0000:01:00.0" || !gpus[0].VFIOReady || len(gpus[0].AudioBDFs) != 1 || gpus[1].Vendor != "AMD" {
 		t.Fatalf("unexpected GPUs response: %+v", gpus)
+	}
+}
+
+func TestAgenticMouseWaitFilesAndLogsAPI(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	mb.vms["demo"] = &model.VM{Name: "demo", State: model.StateRunning}
+	srv := NewServer(mb, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := NewClientWithToken(mb.cfg, ts.URL, srv.Token())
+
+	// 1. MouseVM via POST /api/v1/vms/{name}/mouse
+	if err := client.MouseVM("demo", model.MouseRequest{
+		Action:     "drag",
+		X:          10,
+		Y:          20,
+		ToX:        100,
+		ToY:        200,
+		Button:     "left",
+		Normalized: false,
+	}); err != nil {
+		t.Fatalf("MouseVM: %v", err)
+	}
+	mb.mu.Lock()
+	gotMouse := mb.lastMouse
+	mb.mu.Unlock()
+	if gotMouse.Action != "drag" || gotMouse.X != 10 || gotMouse.ToY != 200 {
+		t.Fatalf("unexpected MouseRequest received by backend: %+v", gotMouse)
+	}
+
+	// 2. WaitVM via POST /api/v1/vms/{name}/wait (default & timeout mapping to 504)
+	wRes, err := client.WaitVM("demo", model.WaitRequest{For: "ssh", TimeoutSec: 15})
+	if err != nil || !wRes.Ready || wRes.For != "ssh" || wRes.VM != "demo" {
+		t.Fatalf("WaitVM: res=%+v err=%v", wRes, err)
+	}
+	mb.mu.Lock()
+	mb.waitErr = fmt.Errorf("%w: wait exceeded deadline", manager.ErrTimeout)
+	mb.mu.Unlock()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/vms/demo/wait", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("wait timeout req: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 Gateway Timeout on ErrTimeout, got %d", resp.StatusCode)
+	}
+
+	// 3. Guest file write + read (text + base64 + missing path 400)
+	if wFile, err := client.WriteGuestFile("demo", model.GuestFileRequest{
+		Path:    "/etc/demo.conf",
+		Content: "hello=1\n",
+	}); err != nil || wFile.SizeBytes != 8 {
+		t.Fatalf("WriteGuestFile: res=%+v err=%v", wFile, err)
+	}
+	if rFile, err := client.ReadGuestFile("demo", "/etc/demo.conf", false); err != nil || rFile.Content != "hello=1\n" || rFile.Base64 {
+		t.Fatalf("ReadGuestFile text: res=%+v err=%v", rFile, err)
+	}
+	if rFileB64, err := client.ReadGuestFile("demo", "/etc/demo.conf", true); err != nil || !rFileB64.Base64 || !strings.HasPrefix(rFileB64.Content, "b64:") {
+		t.Fatalf("ReadGuestFile base64: res=%+v err=%v", rFileB64, err)
+	}
+	badFileReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/vms/demo/file", nil)
+	badFileReq.Header.Set("Authorization", "Bearer "+srv.Token())
+	badResp, err := http.DefaultClient.Do(badFileReq)
+	if err != nil {
+		t.Fatalf("bad file req: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when path query missing, got %d", badResp.StatusCode)
+	}
+
+	// 4. GetLogs via GET /api/v1/vms/{name}/logs
+	logs, err := client.GetLogs("demo", 50)
+	if err != nil || logs != "boot log (50 lines)" {
+		t.Fatalf("GetLogs: got %q err=%v", logs, err)
 	}
 }
