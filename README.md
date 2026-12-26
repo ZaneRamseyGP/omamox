@@ -170,7 +170,7 @@ make test
 sudo make install
 ```
 
-Arch packaging files (`PKGBUILD`, `omamox.service`, `omamox-shutdown.service`, `Omamox.desktop`) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64` (including packaging `packaging/omarchy-panel/*` into `/usr/share/omamox/omarchy-panel/`).
+Arch packaging files (`PKGBUILD`, `omamox.service`, `omamox-shutdown.service`, `omamox.desktop` — presented as **Virtual Omarchy**) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64` (including packaging `packaging/omarchy-panel/*` into `/usr/share/omamox/omarchy-panel/`).
 
 ### Environment Variables
 

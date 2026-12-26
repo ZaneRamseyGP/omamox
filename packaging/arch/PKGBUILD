@@ -45,7 +45,7 @@ package() {
   install -Dm755 bin/omamox "${pkgdir}/usr/bin/omamox"
   install -Dm644 packaging/arch/omamox.service "${pkgdir}/usr/lib/systemd/user/omamox.service"
   install -Dm644 packaging/arch/omamox-shutdown.service "${pkgdir}/usr/lib/systemd/user/omamox-shutdown.service"
-  install -Dm644 packaging/arch/Omamox.desktop "${pkgdir}/usr/share/applications/Omamox.desktop"
+  install -Dm644 packaging/arch/omamox.desktop "${pkgdir}/usr/share/applications/omamox.desktop"
   install -Dm644 -t "${pkgdir}/usr/share/omamox/omarchy-panel" packaging/omarchy-panel/*
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }
