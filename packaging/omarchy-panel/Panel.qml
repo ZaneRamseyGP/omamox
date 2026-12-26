@@ -201,7 +201,6 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    labelText: !vertical && root.active ? String(omamox.runningCount) : ""
     iconComponent: Component {
       Item {
         OmamoxIcon {
