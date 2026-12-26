@@ -118,6 +118,11 @@ a {
   background: var(--bg-hover);
   border-color: var(--accent);
 }
+.mobile-menu-btn:focus-visible,
+.mobile-sidebar-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .mobile-sidebar-close {
   width: 28px;
   height: 28px;
@@ -173,19 +178,6 @@ a {
   font-size: 13.5px;
   letter-spacing: 0.11em;
   color: var(--text-strong);
-}
-
-.sidebar-brand-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.sidebar-new-btn {
-  padding: 4px 9px;
-  font-size: 12px;
-  gap: 5px;
 }
 
 .ws-dot {
@@ -505,6 +497,7 @@ a {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
@@ -513,6 +506,7 @@ a {
 
 .workspace.workspace-fixed {
   overflow: hidden;
+  scrollbar-gutter: auto;
   padding: 12px 18px 14px;
 }
 
@@ -659,6 +653,14 @@ a {
   border-color: var(--border);
 }
 
+.btn-icon-more {
+  min-width: 30px;
+  padding: 5px 7px;
+  font-size: 15px;
+  line-height: 1;
+  letter-spacing: 0.05em;
+}
+
 /* Floating Dropdown Menu */
 .dropdown-menu {
   position: fixed;
@@ -672,6 +674,24 @@ a {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.dropdown-menu.dropdown-compact {
+  min-width: 196px;
+}
+.dropdown-header {
+  padding: 6px 10px 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.dropdown-header strong {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-strong);
+}
+.dropdown-header span {
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 .dropdown-item {
   display: flex;
@@ -691,6 +711,13 @@ a {
 .dropdown-item:hover {
   background: var(--bg-hover);
   color: var(--text-strong);
+}
+.dropdown-item.dropdown-item-danger {
+  color: var(--rose);
+}
+.dropdown-item.dropdown-item-danger:hover {
+  background: var(--rose-dim);
+  color: var(--rose);
 }
 .dropdown-item .sub {
   display: block;
@@ -908,6 +935,40 @@ a {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.spec-sub {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.copy-inline {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  border-bottom: 1px dashed color-mix(in srgb, var(--text-muted) 50%, transparent);
+  border-radius: 2px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: color 0.12s, border-color 0.12s;
+}
+.copy-inline:hover {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.copy-inline:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 2px;
+}
 
 .vm-meta-row {
   display: flex;
@@ -1055,11 +1116,18 @@ a {
 }
 
 .vm-subnav-addr {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+.vm-subnav-sep {
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .vm-tab-body {
@@ -1068,9 +1136,13 @@ a {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding-bottom: 10px;
 }
 .vm-tab-body.no-scroll {
   overflow: hidden;
+  scrollbar-gutter: auto;
+  padding-bottom: 0;
 }
 
 /* Terminal & VNC Shells */
@@ -1223,15 +1295,33 @@ a {
 }
 
 /* Mobile Touch Soft-Key Strip */
-.term-softkeys {
+.term-softkeys-wrap {
   display: none;
-  align-items: center;
-  gap: 5px;
-  padding: 6px 8px;
+  position: relative;
   background: var(--bg-surface);
   border-top: 1px solid var(--border);
-  overflow-x: auto;
   flex-shrink: 0;
+}
+.term-softkeys-wrap::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 24px;
+  background: linear-gradient(to right, transparent, var(--bg-surface) 88%);
+  pointer-events: none;
+}
+
+.term-softkeys {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 26px 6px 8px;
+  overflow-x: auto;
+  scroll-behavior: smooth;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 8px;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
 }
@@ -1243,18 +1333,19 @@ a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 38px;
-  height: 34px;
-  padding: 0 9px;
+  min-width: 34px;
+  height: 33px;
+  padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--border-strong);
   background: var(--bg-elevated);
   color: var(--text-strong);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
+  scroll-snap-align: start;
   user-select: none;
   -webkit-user-select: none;
   touch-action: manipulation;
@@ -2166,8 +2257,8 @@ a {
 
 /* Responsive */
 @media (pointer: coarse) {
-  .term-softkeys {
-    display: flex;
+  .term-softkeys-wrap {
+    display: block;
   }
 }
 
@@ -2244,6 +2335,9 @@ a {
     width: 100%;
     gap: 7px;
     flex-wrap: nowrap;
+    min-width: 0;
+    padding: 2px;
+    margin: -2px;
     overflow: hidden;
   }
   .topbar-back-btn {
@@ -2356,8 +2450,8 @@ a {
     min-height: 120px;
     padding: 5px 6px;
   }
-  .term-softkeys {
-    display: flex;
+  .term-softkeys-wrap {
+    display: block;
   }
 
   .vnc-card {
@@ -2488,10 +2582,14 @@ a {
   .workspace.workspace-fixed {
     padding: 6px;
   }
+  .term-softkeys {
+    gap: 4px;
+    padding: 5px 24px 5px 6px;
+  }
   .softkey-btn {
-    min-width: 35px;
-    height: 32px;
-    padding: 0 8px;
-    font-size: 11.5px;
+    min-width: 31px;
+    height: 31px;
+    padding: 0 7px;
+    font-size: 11px;
   }
 }

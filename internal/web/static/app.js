@@ -138,11 +138,49 @@
     return vm.tiny_mode === false ? 'full' : 'tiny';
   }
 
-  function vmPrimaryAddr(vm) {
-    if (!vm) return '—';
-    if (vm.guest_ips && vm.guest_ips.length > 0) return vm.guest_ips[0];
-    if (vm.ssh_port) return `127.0.0.1:${vm.ssh_port}`;
-    return 'user-net';
+  function formatCompactMemMB(mb) {
+    if (!mb) return '0M';
+    if (mb >= 1024) return mb % 1024 === 0 ? `${mb / 1024}G` : `${(mb / 1024).toFixed(1)}G`;
+    return `${mb}M`;
+  }
+
+  function vmSSHCommand(vm) {
+    return vm && vm.name ? `ssh omamox-${vm.name}` : '';
+  }
+
+  function vmReachableAddr(vm) {
+    if (!vm) return '';
+    const ts = vmTailscaleTarget(vm);
+    if (ts) return ts;
+    if (vm.network_mode === 'bridge' && Array.isArray(vm.guest_ips)) {
+      const ip = vm.guest_ips.find((addr) => addr && !String(addr).startsWith('10.0.2.'));
+      if (ip) return ip;
+    }
+    return '';
+  }
+
+  function vmStorageInfo(vm) {
+    if (!vm) return { primary: '—', secondary: '', title: '' };
+    if (vm.ephemeral) {
+      return {
+        primary: 'Ephemeral',
+        secondary: 'Deletes on stop',
+        title: 'Ephemeral scratch instance — auto-deletes when stopped'
+      };
+    }
+    if (!vm.image && vm.iso && (vm.disk_actual_bytes || 0) < 50 * 1024 * 1024) {
+      return {
+        primary: 'Live ISO',
+        secondary: vm.iso,
+        title: `Live ISO (${vm.iso}) — changes are not persisted until installed to disk`
+      };
+    }
+    const used = vm.disk_actual_bytes ? `${formatBytes(vm.disk_actual_bytes)} used` : '';
+    return {
+      primary: `Persistent · ${vm.disk_gb}G`,
+      secondary: used,
+      title: used ? `Persistent disk: ${used} of ${vm.disk_gb} GB` : `Persistent ${vm.disk_gb} GB disk`
+    };
   }
 
   function vmTailscaleTarget(vm) {
@@ -162,10 +200,11 @@
     const isRunning = vm.state === 'running';
     const hasRSS = typeof vm.mem_rss_bytes === 'number' && vm.mem_rss_bytes > 0;
     const hasCPU = typeof vm.cpu_percent === 'number' && vm.cpu_percent > 0;
-    if (isRunning && (hasRSS || hasCPU)) {
-      const memStr = hasRSS ? formatCompactBytes(vm.mem_rss_bytes) : formatMemoryMB(vm.memory_mb);
-      const cpuStr = `${(vm.cpu_percent || 0).toFixed(1)}%`;
-      return `${memStr} · ${cpuStr}`;
+    if (isRunning && hasRSS) {
+      return `${formatCompactBytes(vm.mem_rss_bytes)} RSS · ${(vm.cpu_percent || 0).toFixed(1)}%`;
+    }
+    if (isRunning && hasCPU) {
+      return `${vm.vcpus}C · ${formatMemoryMB(vm.memory_mb)} · ${vm.cpu_percent.toFixed(1)}%`;
     }
     return `${vm.vcpus}C · ${formatMemoryMB(vm.memory_mb)}`;
   }
@@ -315,14 +354,14 @@
     }, duration);
   }
 
-  // ---- Dropdowns (Single Gliff ▾ menu) ----
+  // ---- Dropdowns ----
   function closeDropdown() {
     const root = document.getElementById('dropdown-root');
     if (root) root.innerHTML = '';
     state.dropdownOpen = null;
   }
 
-  function openGliffDropdown(anchorEl, vmName) {
+  function openDropdownMenu(anchorEl, html, onAction, extraClass = '') {
     if (state.dropdownOpen === anchorEl) {
       closeDropdown();
       return;
@@ -333,47 +372,8 @@
     const root = document.getElementById('dropdown-root');
     const rect = anchorEl.getBoundingClientRect();
     const menu = document.createElement('div');
-    menu.className = 'dropdown-menu';
-    const vm = getVM(vmName);
-    const tsGliffCmd = vmTailscaleGliffCmd(vm, state.gliffCache[vmName]);
-
-    menu.innerHTML = `
-      <button type="button" class="dropdown-item" data-act="gliff-normal">
-        <div>
-          <strong>Launch Gliff</strong>
-          <span class="sub">Native Hyprland session via SSH</span>
-        </div>
-        <span class="badge badge-cyan">1-click</span>
-      </button>
-      <button type="button" class="dropdown-item" data-act="gliff-headless">
-        <div>
-          <strong>Launch Gliff Headless</strong>
-          <span class="sub">Private dynamic virtual display</span>
-        </div>
-      </button>
-      <div class="dropdown-sep"></div>
-      <button type="button" class="dropdown-item" data-act="copy-gliff">
-        <div>
-          <strong>Copy Gliff Command</strong>
-          <span class="sub mono">gliff omamox-${esc(vmName)}</span>
-        </div>
-      </button>
-      ${tsGliffCmd ? `
-        <button type="button" class="dropdown-item" data-act="copy-ts-gliff">
-          <div>
-            <strong>Copy Tailnet Command</strong>
-            <span class="sub mono">${esc(tsGliffCmd)}</span>
-          </div>
-          <span class="badge badge-tailnet">Tailnet</span>
-        </button>
-      ` : ''}
-      <button type="button" class="dropdown-item" data-act="copy-ssh">
-        <div>
-          <strong>Copy SSH Command</strong>
-          <span class="sub mono">ssh omamox-${esc(vmName)}</span>
-        </div>
-      </button>
-    `;
+    menu.className = extraClass ? `dropdown-menu ${extraClass}` : 'dropdown-menu';
+    menu.innerHTML = html;
 
     root.appendChild(menu);
     const mw = menu.offsetWidth;
@@ -386,27 +386,109 @@
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
 
-    menu.addEventListener('click', async (e) => {
+    menu.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
       const act = btn.dataset.act;
       closeDropdown();
-      if (act === 'gliff-normal') {
-        await launchGliff(vmName, false);
-      } else if (act === 'gliff-headless') {
-        await launchGliff(vmName, true);
-      } else if (act === 'copy-gliff') {
-        const info = await fetchGliffInfo(vmName);
-        copyToClipboard((info && info.command) || `gliff omamox-${vmName}`, 'Gliff command copied');
-      } else if (act === 'copy-ts-gliff') {
-        const info = await fetchGliffInfo(vmName);
-        const cmd = vmTailscaleGliffCmd(getVM(vmName), info);
-        if (cmd) copyToClipboard(cmd, 'Tailnet Gliff command copied');
-      } else if (act === 'copy-ssh') {
-        const info = await fetchGliffInfo(vmName);
-        copyToClipboard((info && info.ssh_command) || `ssh omamox-${vmName}`, 'SSH command copied');
-      }
+      onAction(act);
     });
+  }
+
+  function openGliffDropdown(anchorEl, vmName) {
+    const vm = getVM(vmName);
+    const tsGliffCmd = vmTailscaleGliffCmd(vm, state.gliffCache[vmName]);
+
+    openDropdownMenu(
+      anchorEl,
+      `
+        <div class="dropdown-header">
+          <strong>Gliff</strong>
+          <span>Stream native Hyprland desktop over SSH</span>
+        </div>
+        <div class="dropdown-sep"></div>
+        <button type="button" class="dropdown-item" data-act="gliff-normal">
+          <div>
+            <strong>Launch Gliff</strong>
+            <span class="sub">Native Hyprland session via SSH</span>
+          </div>
+          <span class="badge badge-cyan">1-click</span>
+        </button>
+        <button type="button" class="dropdown-item" data-act="gliff-headless">
+          <div>
+            <strong>Launch Gliff Headless</strong>
+            <span class="sub">Private dynamic virtual display</span>
+          </div>
+        </button>
+        <div class="dropdown-sep"></div>
+        <button type="button" class="dropdown-item" data-act="copy-gliff">
+          <div>
+            <strong>Copy Gliff Command</strong>
+            <span class="sub mono">gliff omamox-${esc(vmName)}</span>
+          </div>
+        </button>
+        ${tsGliffCmd ? `
+          <button type="button" class="dropdown-item" data-act="copy-ts-gliff">
+            <div>
+              <strong>Copy Tailnet Command</strong>
+              <span class="sub mono">${esc(tsGliffCmd)}</span>
+            </div>
+            <span class="badge badge-tailnet">Tailnet</span>
+          </button>
+        ` : ''}
+        <button type="button" class="dropdown-item" data-act="copy-ssh">
+          <div>
+            <strong>Copy SSH Command</strong>
+            <span class="sub mono">ssh omamox-${esc(vmName)}</span>
+          </div>
+        </button>
+      `,
+      async (act) => {
+        if (act === 'gliff-normal') {
+          await launchGliff(vmName, false);
+        } else if (act === 'gliff-headless') {
+          await launchGliff(vmName, true);
+        } else if (act === 'copy-gliff') {
+          const info = await fetchGliffInfo(vmName);
+          copyToClipboard((info && info.command) || `gliff omamox-${vmName}`, 'Gliff command copied');
+        } else if (act === 'copy-ts-gliff') {
+          const info = await fetchGliffInfo(vmName);
+          const cmd = vmTailscaleGliffCmd(getVM(vmName), info);
+          if (cmd) copyToClipboard(cmd, 'Tailnet Gliff command copied');
+        } else if (act === 'copy-ssh') {
+          const info = await fetchGliffInfo(vmName);
+          copyToClipboard((info && info.ssh_command) || `ssh omamox-${vmName}`, 'SSH command copied');
+        }
+      }
+    );
+  }
+
+  function confirmForceStop(vmName) {
+    openConfirmModal({
+      title: `Force stop "${vmName}"?`,
+      message: 'Immediately terminates QEMU like pulling the power cord. Unsaved guest data may be lost.',
+      confirmText: 'Force stop',
+      danger: true,
+      onConfirm: () => vmPowerAction(vmName, 'stop', '?force=true')
+    });
+  }
+
+  function openVMMoreDropdown(anchorEl, vmName) {
+    openDropdownMenu(
+      anchorEl,
+      `
+        <button type="button" class="dropdown-item dropdown-item-danger" data-act="force-stop">
+          <div>
+            <strong>Force stop</strong>
+            <span class="sub">Immediately power off QEMU</span>
+          </div>
+        </button>
+      `,
+      (act) => {
+        if (act === 'force-stop') confirmForceStop(vmName);
+      },
+      'dropdown-compact'
+    );
   }
 
   function toggleRow({ name, id, title, desc, badgeHTML = '', checked = false, disabled = false }) {
@@ -1177,8 +1259,7 @@
   // ---- Sidebar & Topbar Rendering ----
   function renderSidebar() {
     document.querySelectorAll('.nav-item').forEach((btn) => {
-      const active = btn.dataset.view === 'instances' && (state.view === 'instances' || state.view === 'vm');
-      btn.classList.toggle('active', active);
+      btn.classList.toggle('active', btn.dataset.view === state.view);
     });
 
     const settingsBtn = document.getElementById('sidebar-settings-btn');
@@ -1277,22 +1358,22 @@
         <span class="badge badge-${esc(vm.state)}">${esc(vm.state)}</span>
         <span class="badge ${m === 'tiny' ? 'badge-tiny' : 'badge-full'}">${m === 'tiny' ? 'TINY' : 'FULL'}</span>
         ${vm.ephemeral ? '<span class="badge badge-scratch" title="Disposable scratch VM — auto-deletes when stopped">SCRATCH</span>' : ''}
-        <span class="topbar-live-metric mono hide-mobile" id="vm-topbar-metric">${esc(formatVMCompute(vm))}</span>
+        <span class="topbar-live-metric mono hide-mobile" id="vm-topbar-metric" title="Host QEMU RSS memory &amp; CPU (${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)} allocated)">${esc(formatVMCompute(vm))}</span>
       `;
 
       right.innerHTML = `
         ${isRunning ? `
-          <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Gliff &amp; SSH actions">Gliff ▾</button>
+          <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Gliff — stream native Hyprland desktop over SSH">Gliff ▾</button>
           <button type="button" class="btn btn-sm" data-vm-act="restart" data-vm="${esc(vm.name)}" title="Reboot guest">Restart</button>
           <button type="button" class="btn btn-warn btn-sm" data-vm-act="stop" data-vm="${esc(vm.name)}" title="Graceful shutdown">Stop</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-vm-act="force-stop" data-vm="${esc(vm.name)}" title="Force power off" style="color:var(--rose)">Force</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More power actions" title="More power actions">⋯</button>
         ` : ''}
         ${isStarting || isStopping ? `
-          <button type="button" class="btn btn-danger btn-sm" data-vm-act="force-stop" data-vm="${esc(vm.name)}" title="Force power off">Force</button>
+          <button type="button" class="btn btn-danger btn-sm" data-vm-act="force-stop" data-vm="${esc(vm.name)}" title="Immediately power off QEMU">Force stop</button>
         ` : ''}
         ${isPaused ? `
           <button type="button" class="btn btn-success btn-sm" data-vm-act="resume" data-vm="${esc(vm.name)}">Resume</button>
-          <button type="button" class="btn btn-danger btn-sm" data-vm-act="force-stop" data-vm="${esc(vm.name)}">Force</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More power actions" title="More power actions">⋯</button>
         ` : ''}
         ${isStopped ? `
           <button type="button" class="btn btn-success btn-sm" data-vm-act="start" data-vm="${esc(vm.name)}">▶ Start</button>
@@ -1322,8 +1403,7 @@
     const ws = document.getElementById('workspace');
     if (!ws) return;
 
-    const fixed = state.view === 'vm' && (state.vmTab === 'terminal' || state.vmTab === 'screen');
-    ws.classList.toggle('workspace-fixed', fixed);
+    ws.classList.toggle('workspace-fixed', state.view === 'vm');
 
     if (state.view === 'instances') renderInstancesView(ws);
     else if (state.view === 'vm') renderVMWorkspace(ws);
@@ -1382,7 +1462,7 @@
         <section class="empty-onboarding">
           <div class="onboarding-hero">
             <h2>Ready to launch your first Omarchy instance</h2>
-            <p>Spin up lightweight <strong>Omarchy Tiny</strong> (~350 MB idle) or <strong>Full Omarchy</strong> desktop VMs with automatic SSH keys, passwordless auto-login, live snapshots, and 1-click Gliff.</p>
+            <p>Spin up lightweight <strong>Omarchy Tiny</strong> (lean headless) or <strong>Full Omarchy</strong> desktop VMs with automatic SSH keys, passwordless auto-login, live snapshots, and 1-click Gliff.</p>
           </div>
           <div class="onboarding-steps">
             <div class="onboarding-step">
@@ -1487,9 +1567,22 @@
     const m = vmMode(vm);
     const isRunning = vm.state === 'running';
     const isPaused = vm.state === 'paused';
-    const diskStr = vm.disk_actual_bytes
-      ? `${formatBytes(vm.disk_actual_bytes)} / ${vm.disk_gb}G`
-      : `${vm.disk_gb} GB`;
+    const hasRSS = isRunning && typeof vm.mem_rss_bytes === 'number' && vm.mem_rss_bytes > 0;
+    const hasCPU = isRunning && typeof vm.cpu_percent === 'number' && vm.cpu_percent > 0;
+    const computeLabel = hasRSS ? 'Host RAM' : 'Compute';
+    const computeVal = hasRSS
+      ? `${formatCompactBytes(vm.mem_rss_bytes)} / ${formatCompactMemMB(vm.memory_mb)} host`
+      : `${vm.vcpus}C · ${formatMemoryMB(vm.memory_mb)}`;
+    const computeSub = hasRSS
+      ? `${(vm.cpu_percent || 0).toFixed(1)}% CPU · ${vm.vcpus} vCPU`
+      : (hasCPU ? `${vm.cpu_percent.toFixed(1)}% CPU` : '');
+    const computeTitle = hasRSS
+      ? `Host QEMU RSS: ${formatCompactBytes(vm.mem_rss_bytes)} of ${formatMemoryMB(vm.memory_mb)} allocated · ${vm.vcpus} vCPU`
+      : `${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)}`;
+
+    const storage = vmStorageInfo(vm);
+    const sshCmd = vmSSHCommand(vm);
+    const reachableAddr = vmReachableAddr(vm);
 
     return `
       <article class="vm-card">
@@ -1508,22 +1601,27 @@
 
         <div class="vm-specs">
           <div class="spec-cell spec-cell-compute">
-            <span class="spec-k">${isRunning && (vm.mem_rss_bytes > 0 || vm.cpu_percent > 0) ? 'Live' : 'Compute'}</span>
-            <span class="spec-v" title="${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)}">${esc(formatVMCompute(vm))}</span>
+            <span class="spec-k">${computeLabel}</span>
+            <span class="spec-v" title="${esc(computeTitle)}">${esc(computeVal)}</span>
+            ${computeSub ? `<span class="spec-sub">${esc(computeSub)}</span>` : ''}
           </div>
           <div class="spec-cell">
-            <span class="spec-k">Disk</span>
-            <span class="spec-v">${diskStr}</span>
+            <span class="spec-k">Storage</span>
+            <span class="spec-v" title="${esc(storage.title)}">${esc(storage.primary)}</span>
+            ${storage.secondary ? `<span class="spec-sub" title="${esc(storage.title)}">${esc(storage.secondary)}</span>` : ''}
           </div>
           <div class="spec-cell">
-            <span class="spec-k">Address</span>
-            <span class="spec-v">${esc(vmPrimaryAddr(vm))}</span>
+            <span class="spec-k">Connect</span>
+            <span class="spec-v">
+              <button type="button" class="copy-inline mono" data-copy-text="${esc(sshCmd)}" data-copy-label="SSH command copied" title="Click to copy: ${esc(sshCmd)}">${esc(sshCmd)}</button>
+            </span>
+            ${reachableAddr ? `<span class="spec-sub"><button type="button" class="copy-inline mono" data-copy-text="${esc(reachableAddr)}" data-copy-label="Address copied" title="Click to copy: ${esc(reachableAddr)}">${esc(reachableAddr)}</button></span>` : ''}
           </div>
         </div>
 
         <div class="vm-meta-row">
           <span class="mono" style="color:var(--text-secondary)">
-            ${esc(vm.username || 'omarchy')}@omamox-${esc(vm.name)}
+            ${esc(vm.username || 'omarchy')} · ${esc(vm.image || (vm.iso ? vm.iso : 'blank disk'))}
           </span>
           <span class="mono" style="color:var(--text-muted)">
             ${isRunning && vm.started_at ? `up ${formatRelativeTime(vm.started_at)}` : (vm.preset || 'custom')}
@@ -1536,7 +1634,7 @@
           <div class="vm-card-actions-left">
             ${isRunning ? `
               <button type="button" class="btn btn-primary btn-sm" data-open-vm="${esc(vm.name)}" data-open-tab="terminal">&gt;_ Terminal</button>
-              <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}">Gliff ▾</button>
+              <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Gliff — stream native Hyprland desktop over SSH">Gliff ▾</button>
             ` : isPaused ? `
               <button type="button" class="btn btn-success btn-sm" data-vm-act="resume" data-vm="${esc(vm.name)}">▶ Resume</button>
               <button type="button" class="btn btn-sm" data-open-vm="${esc(vm.name)}" data-open-tab="settings">Settings</button>
@@ -1569,6 +1667,8 @@
       { id: 'screen', label: 'Screen' },
       { id: 'settings', label: 'Settings' }
     ];
+    const sshCmd = vmSSHCommand(vm);
+    const reachableAddr = vmReachableAddr(vm);
 
     ws.innerHTML = `
       <div class="vm-workspace">
@@ -1578,7 +1678,10 @@
               .map((t) => `<button type="button" class="tab-btn ${state.vmTab === t.id ? 'active' : ''}" data-vm-tab="${t.id}">${t.label}</button>`)
               .join('')}
           </div>
-          <span class="vm-subnav-addr mono">${esc(vm.username || 'omarchy')}@omamox-${esc(vm.name)} · ${esc(vmPrimaryAddr(vm))}</span>
+          <div class="vm-subnav-addr mono">
+            <button type="button" class="copy-inline mono" data-copy-text="${esc(sshCmd)}" data-copy-label="SSH command copied" title="Click to copy: ${esc(sshCmd)}">${esc(sshCmd)}</button>
+            ${reachableAddr ? `<span class="vm-subnav-sep">·</span><button type="button" class="copy-inline mono" data-copy-text="${esc(reachableAddr)}" data-copy-label="Address copied" title="Click to copy: ${esc(reachableAddr)}">${esc(reachableAddr)}</button>` : ''}
+          </div>
         </div>
         <div class="vm-tab-body ${state.vmTab === 'terminal' || state.vmTab === 'screen' ? 'no-scroll' : ''}" id="vm-tab-body"></div>
       </div>
@@ -1822,26 +1925,28 @@
           </div>
           <div class="term-header-right">
             <button type="button" class="btn btn-ghost btn-xs" id="term-reconnect-btn" title="Reconnect active terminal">↻<span class="hide-mobile"> Reconnect</span></button>
-            <button type="button" class="btn btn-xs" id="term-snap-btn" title="Take a live timestamped snapshot now">Snapshot</button>
+            <button type="button" class="btn btn-xs" id="term-snap-btn" title="Save live VM RAM + disk snapshot">Snapshot VM</button>
           </div>
         </div>
 
         <div class="term-viewport" id="term-viewport"></div>
 
-        <div class="term-softkeys" id="term-softkeys" aria-label="Terminal touch keys">
-          <button type="button" class="softkey-btn softkey-kbd" id="term-softkey-kbd" title="Show virtual keyboard" aria-label="Show keyboard">⌨</button>
-          <button type="button" class="softkey-btn" data-softkey="Escape">ESC</button>
-          <button type="button" class="softkey-btn" data-softkey="Tab">TAB</button>
-          <button type="button" class="softkey-btn" id="term-softkey-ctrl" data-softmod="ctrl" aria-pressed="false">CTRL</button>
-          <button type="button" class="softkey-btn" data-softkey="ArrowUp" aria-label="Up arrow">↑</button>
-          <button type="button" class="softkey-btn" data-softkey="ArrowDown" aria-label="Down arrow">↓</button>
-          <button type="button" class="softkey-btn" data-softkey="ArrowLeft" aria-label="Left arrow">←</button>
-          <button type="button" class="softkey-btn" data-softkey="ArrowRight" aria-label="Right arrow">→</button>
-          <button type="button" class="softkey-btn" data-softkey="|">|</button>
-          <button type="button" class="softkey-btn" data-softkey="/">/</button>
-          <button type="button" class="softkey-btn" data-softkey="~">~</button>
-          <button type="button" class="softkey-btn softkey-danger" data-softkey="Ctrl+C">^C</button>
-          <button type="button" class="softkey-btn" data-softkey="Ctrl+D">^D</button>
+        <div class="term-softkeys-wrap">
+          <div class="term-softkeys" id="term-softkeys" aria-label="Terminal touch keys">
+            <button type="button" class="softkey-btn softkey-kbd" id="term-softkey-kbd" title="Show virtual keyboard" aria-label="Show keyboard">⌨</button>
+            <button type="button" class="softkey-btn" data-softkey="Escape">ESC</button>
+            <button type="button" class="softkey-btn" data-softkey="Tab">TAB</button>
+            <button type="button" class="softkey-btn" id="term-softkey-ctrl" data-softmod="ctrl" aria-pressed="false">CTRL</button>
+            <button type="button" class="softkey-btn" data-softkey="ArrowUp" aria-label="Up arrow">↑</button>
+            <button type="button" class="softkey-btn" data-softkey="ArrowDown" aria-label="Down arrow">↓</button>
+            <button type="button" class="softkey-btn" data-softkey="ArrowLeft" aria-label="Left arrow">←</button>
+            <button type="button" class="softkey-btn" data-softkey="ArrowRight" aria-label="Right arrow">→</button>
+            <button type="button" class="softkey-btn" data-softkey="|">|</button>
+            <button type="button" class="softkey-btn" data-softkey="/">/</button>
+            <button type="button" class="softkey-btn" data-softkey="~">~</button>
+            <button type="button" class="softkey-btn softkey-danger" data-softkey="Ctrl+C">^C</button>
+            <button type="button" class="softkey-btn" data-softkey="Ctrl+D">^D</button>
+          </div>
         </div>
       </div>
     `;
@@ -1876,7 +1981,7 @@
         toast(`Snapshot failed: ${err.message}`, 'error');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Snapshot';
+        btn.textContent = 'Snapshot VM';
       }
     });
 
@@ -2009,7 +2114,7 @@
             <span class="mono" style="font-size:11.5px;color:var(--text-muted)" id="vnc-res-text"></span>
           </div>
           <div class="vnc-toolbar-group">
-            <button type="button" class="btn btn-gliff btn-xs" id="vnc-gliff-btn" ${!isRunning ? 'disabled' : ''}>Open in Gliff</button>
+            <button type="button" class="btn btn-gliff btn-xs" id="vnc-gliff-btn" title="Stream native Hyprland desktop over SSH via Gliff" ${!isRunning ? 'disabled' : ''}>Open in Gliff</button>
             <button type="button" class="btn btn-ghost btn-xs mono" data-vnc-combo="super-space" title="Omarchy App Launcher">Super+Space</button>
             <button type="button" class="btn btn-ghost btn-xs mono" data-vnc-combo="super-ret" title="Open Terminal">Super+Return</button>
             <button type="button" class="btn btn-ghost btn-xs mono" data-vnc-combo="cad" title="Send Ctrl+Alt+Del">Ctrl+Alt+Del</button>
@@ -2142,10 +2247,15 @@
     const isLive = vm.state === 'running' || vm.state === 'paused';
     const snaps = state.snapshotsCache[vm.name] || [];
     const defaultSnap = defaultSnapshotName();
-    const sshAlias = `omamox-${vm.name}`;
+    const sshCmd = vmSSHCommand(vm);
+    const reachableAddr = vmReachableAddr(vm);
     const tsSummary = vm.tailscale_ip
       ? `${vm.tailscale_ip}${vm.tailscale_dns ? ` (${vm.tailscale_dns})` : ''}`
-      : (vm.tailscale ? 'Enrolling on boot' : 'Off');
+      : (vm.tailscale ? 'Enrolling on boot' : '');
+    const networkSummary = tsSummary
+      ? `Tailnet · ${tsSummary}`
+      : (vm.network_mode === 'bridge' && reachableAddr ? `Bridge · ${reachableAddr}` : `User NAT${vm.ssh_port ? ` (host :${vm.ssh_port})` : ''}`);
+    const hwLockAttr = !isStopped ? 'disabled title="Stop instance to change hardware"' : '';
     const openLogsNow = state.pendingOpenLogs;
     state.pendingOpenLogs = false;
 
@@ -2193,7 +2303,7 @@
                         <td style="text-align:right">
                           <div style="display:inline-flex;gap:6px">
                             <button type="button" class="btn btn-xs" data-snap-restore="${esc(s.name)}">Restore</button>
-                            <button type="button" class="btn btn-xs" data-snap-branch="${esc(s.name)}" ${isStopped ? '' : 'disabled title="Stop instance to branch from a snapshot"'}>Branch</button>
+                            <button type="button" class="btn btn-xs" data-snap-branch="${esc(s.name)}" ${isStopped ? 'title="Create a new instance branched from this snapshot"' : 'disabled title="Stop instance to branch from a snapshot"'}>Branch</button>
                             <button type="button" class="btn btn-danger btn-xs" data-snap-delete="${esc(s.name)}">Delete</button>
                           </div>
                         </td>
@@ -2210,7 +2320,7 @@
           <div class="panel-head">
             <div>
               <h3 class="panel-title">Configuration &amp; Actions</h3>
-              <p class="panel-sub">${isStopped ? 'Adjust hardware, mode, or notes for this stopped instance.' : 'Stop the instance to edit vCPUs, memory, disk, or mode.'}</p>
+              <p class="panel-sub">${isStopped ? 'Adjust hardware, mode, auto-start, or notes.' : 'Auto-Start and Notes can be edited live while running.'}</p>
             </div>
             ${vm.ephemeral ? '<span class="badge badge-scratch" title="Disposable scratch VM — auto-deletes when stopped">Disposable Scratch</span>' : ''}
           </div>
@@ -2218,13 +2328,13 @@
           <div class="kv-list">
             <span class="kv-k">Name</span>
             <span class="kv-v mono">${esc(vm.name)}</span>
-            <span class="kv-k">Address</span>
-            <span class="kv-v mono">${esc(vmPrimaryAddr(vm))}${(vm.tailscale_ip || vm.tailscale) ? ` · Tailnet ${esc(tsSummary)}` : ''}</span>
             <span class="kv-k">SSH</span>
             <span class="kv-v mono" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <span>ssh ${esc(sshAlias)}</span>
-              <button type="button" class="btn btn-ghost btn-xs" id="cfg-copy-ssh">Copy</button>
+              <button type="button" class="copy-inline mono" data-copy-text="${esc(sshCmd)}" data-copy-label="SSH command copied" title="Click to copy: ${esc(sshCmd)}">${esc(sshCmd)}</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-copy-text="${esc(sshCmd)}" data-copy-label="SSH command copied">Copy</button>
             </span>
+            <span class="kv-k">Network</span>
+            <span class="kv-v mono">${esc(networkSummary)}</span>
             <span class="kv-k">Source</span>
             <span class="kv-v mono">${esc(vm.image || (vm.iso ? `ISO: ${vm.iso}` : 'Blank disk'))} · ${esc(vm.username || 'omarchy')}${vm.passwordless_login ? ' (autologin)' : ''}</span>
             ${(vm.shares && vm.shares.length) ? `
@@ -2243,24 +2353,25 @@
             <div class="form-grid-4">
               <div class="field">
                 <label>Mode</label>
-                <select class="select" name="mode" ${!isStopped ? 'disabled' : ''}>
+                <select class="select" name="mode" ${hwLockAttr}>
                   <option value="tiny" ${m === 'tiny' ? 'selected' : ''}>Omarchy Tiny</option>
                   <option value="full" ${m === 'full' ? 'selected' : ''}>Full Omarchy</option>
                 </select>
               </div>
               <div class="field">
                 <label>vCPUs</label>
-                <input class="input mono" type="number" name="vcpus" min="1" max="64" value="${vm.vcpus}" ${!isStopped ? 'disabled' : ''}>
+                <input class="input mono" type="number" name="vcpus" min="1" max="64" value="${vm.vcpus}" ${hwLockAttr}>
               </div>
               <div class="field">
                 <label>Memory (MB)</label>
-                <input class="input mono" type="number" name="memory_mb" min="512" step="256" value="${vm.memory_mb}" ${!isStopped ? 'disabled' : ''}>
+                <input class="input mono" type="number" name="memory_mb" min="512" step="256" value="${vm.memory_mb}" ${hwLockAttr}>
               </div>
               <div class="field">
                 <label>Disk (GB)</label>
-                <input class="input mono" type="number" name="disk_gb" min="${vm.disk_gb || 4}" max="2048" value="${vm.disk_gb}" ${!isStopped ? 'disabled' : ''}>
+                <input class="input mono" type="number" name="disk_gb" min="${vm.disk_gb || 4}" max="2048" value="${vm.disk_gb}" ${hwLockAttr}>
               </div>
             </div>
+            ${!isStopped ? '<div class="hint-text">Stop instance to change hardware.</div>' : ''}
 
             <div class="form-grid-2">
               ${toggleRow({ name: 'passwordless_login', title: 'Passwordless Auto-Login', desc: `Auto-login ${vm.username || 'omarchy'} on boot`, checked: !!vm.passwordless_login, disabled: !isStopped })}
@@ -2273,7 +2384,7 @@
             </div>
 
             <div style="display:flex;justify-content:flex-end">
-              <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="cfg-save-btn" disabled>Save Changes</button>
             </div>
           </form>
 
@@ -2281,12 +2392,13 @@
 
           <div class="panel-actions" style="justify-content:space-between">
             <div class="panel-actions">
-              <button type="button" class="btn btn-sm" id="cfg-clone-btn" ${!isStopped ? 'disabled title="Stop instance to clone"' : ''}>Clone</button>
-              <button type="button" class="btn btn-sm" id="cfg-seal-btn" title="${isStopped ? 'Seal into a reusable base template image' : 'Auto-preps guest, shuts down, and seals into a reusable base image'}">Seal as Base</button>
+              <button type="button" class="btn btn-sm" id="cfg-clone-btn" ${!isStopped ? 'disabled title="Stop instance to clone"' : 'title="Create an independent copy of this instance"'}>Clone</button>
+              <button type="button" class="btn btn-sm" id="cfg-seal-btn" title="${isStopped ? 'Seal into a reusable base image' : 'Auto-prep, stop, and seal into a reusable base image'}">Seal as Base</button>
               <button type="button" class="btn btn-sm" id="cfg-export-btn" ${!isStopped ? 'disabled title="Stop instance to export"' : 'title="Download portable .tar.gz archive"'}>Export (.tar.gz)</button>
             </div>
             <button type="button" class="btn btn-danger btn-sm" id="cfg-delete-btn">Delete</button>
           </div>
+          ${!isStopped ? '<div class="hint-text">Stop instance to clone or export.</div>' : ''}
         </section>
 
         <!-- 3. Collapsible Boot & QEMU Logs Drawer -->
@@ -2365,9 +2477,6 @@
     });
 
     // Config & action handlers
-    body.querySelector('#cfg-copy-ssh')?.addEventListener('click', () => {
-      copyToClipboard(`ssh ${sshAlias}`, 'SSH command copied');
-    });
     body.querySelector('#cfg-clone-btn').addEventListener('click', () => {
       if (isStopped) openCloneModal(vm.name);
     });
@@ -2399,13 +2508,11 @@
     });
 
     const editForm = body.querySelector('#cfg-edit-form');
-    editForm.addEventListener('input', () => { editForm.dataset.dirty = 'true'; });
-    editForm.addEventListener('change', () => { editForm.dataset.dirty = 'true'; });
-    editForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
+    const saveBtn = body.querySelector('#cfg-save-btn');
+    const buildConfigPatch = () => {
+      const fd = new FormData(editForm);
       const payload = {};
-      const nextAutoStart = e.target.elements.auto_start.checked;
+      const nextAutoStart = editForm.elements.auto_start.checked;
       if (nextAutoStart !== !!vm.auto_start) payload.auto_start = nextAutoStart;
       const nextNotes = String(fd.get('notes') || '');
       if (nextNotes !== String(vm.notes || '')) payload.notes = nextNotes;
@@ -2422,17 +2529,26 @@
         if (!Number.isNaN(memVal) && memVal !== vm.memory_mb) payload.memory_mb = memVal;
         const diskVal = parseInt(fd.get('disk_gb'), 10);
         if (!Number.isNaN(diskVal) && diskVal !== vm.disk_gb) payload.disk_gb = diskVal;
-        const nextPwless = e.target.elements.passwordless_login.checked;
+        const nextPwless = editForm.elements.passwordless_login.checked;
         if (nextPwless !== !!vm.passwordless_login) payload.passwordless_login = nextPwless;
       }
-
+      return payload;
+    };
+    const syncConfigDirty = () => {
+      const dirty = Object.keys(buildConfigPatch()).length > 0;
+      editForm.dataset.dirty = dirty ? 'true' : 'false';
+      if (saveBtn) saveBtn.disabled = !dirty;
+    };
+    editForm.addEventListener('input', syncConfigDirty);
+    editForm.addEventListener('change', syncConfigDirty);
+    editForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const payload = buildConfigPatch();
       if (Object.keys(payload).length === 0) {
-        editForm.dataset.dirty = 'false';
-        toast('No changes to save', 'info', 2000);
+        syncConfigDirty();
         return;
       }
-
-      try {
+      withBusyButton(saveBtn, 'Saving...', async () => {
         const updated = await api('PATCH', `/api/v1/vms/${encodeURIComponent(vm.name)}`, payload);
         upsertVM(updated);
         editForm.dataset.dirty = 'false';
@@ -2440,9 +2556,7 @@
         renderSidebar();
         renderTopbar();
         renderIfActiveTab(vm.name, 'settings');
-      } catch (err) {
-        toast(`Update failed: ${err.message}`, 'error');
-      }
+      }, 'Update failed');
     });
 
     // Lazy-loaded Boot & QEMU Logs drawer
@@ -3344,7 +3458,7 @@
           <div class="mode-picker" id="nv-mode-picker">
             <button type="button" class="mode-option tiny selected" data-mode="tiny">
               <span class="mode-option-head"><span>Omarchy Tiny</span><span class="badge badge-tiny">DEFAULT</span></span>
-              <span class="mode-option-desc">~350 MB · SSH &amp; Gliff</span>
+              <span class="mode-option-desc">Lean headless · SSH &amp; Gliff</span>
             </button>
             <button type="button" class="mode-option full" data-mode="full">
               <span class="mode-option-head"><span>Full Omarchy</span><span class="badge badge-full">DESKTOP</span></span>
@@ -3778,8 +3892,14 @@
   };
 
   document.addEventListener('click', (e) => {
-    if (state.dropdownOpen && !e.target.closest('.dropdown-menu') && !e.target.closest('[data-gliff-menu]')) {
+    if (state.dropdownOpen && !e.target.closest('.dropdown-menu') && !e.target.closest('[data-gliff-menu], [data-vm-more-menu]')) {
       closeDropdown();
+    }
+
+    const copyEl = e.target.closest('[data-copy-text]');
+    if (copyEl) {
+      e.stopPropagation();
+      return copyToClipboard(copyEl.dataset.copyText, copyEl.dataset.copyLabel || 'Copied to clipboard');
     }
 
     if (e.target.closest('#mobile-menu-btn')) {
@@ -3809,15 +3929,16 @@
       return ACTION_HANDLERS[actionEl.dataset.action](actionEl);
     }
 
-    if (e.target.closest('#btn-new-instance, #sidebar-new-vm-btn')) {
-      setSidebarOpen(false);
-      return openNewVMModal();
-    }
-
     const gliffMenu = e.target.closest('[data-gliff-menu]');
     if (gliffMenu) {
       e.stopPropagation();
       return openGliffDropdown(gliffMenu, gliffMenu.dataset.gliffMenu);
+    }
+
+    const moreMenu = e.target.closest('[data-vm-more-menu]');
+    if (moreMenu) {
+      e.stopPropagation();
+      return openVMMoreDropdown(moreMenu, moreMenu.dataset.vmMoreMenu);
     }
 
     const openVM = e.target.closest('[data-open-vm]');
@@ -3827,17 +3948,8 @@
     if (vmAct) {
       e.stopPropagation();
       const { vmAct: act, vm: vmName } = vmAct.dataset;
-      if (act === 'force-stop') {
-        openConfirmModal({
-          title: `Force power off "${vmName}"?`,
-          message: 'Immediately terminates QEMU like pulling the power cord. Unsaved guest data may be lost.',
-          confirmText: 'Force Stop',
-          danger: true,
-          onConfirm: () => vmPowerAction(vmName, 'stop', '?force=true')
-        });
-      } else {
-        vmPowerAction(vmName, act);
-      }
+      if (act === 'force-stop') confirmForceStop(vmName);
+      else vmPowerAction(vmName, act);
       return;
     }
 
