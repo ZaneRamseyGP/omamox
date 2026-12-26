@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 	"omamox/internal/config"
 	"omamox/internal/model"
 	"omamox/internal/qemu"
+	"omamox/internal/recipes"
 	"omamox/internal/sshkeys"
 	"omamox/internal/store"
 )
@@ -51,6 +54,7 @@ var (
 // thoroughly unit tested even on hosts without qemu-system-x86_64 or qemu-img.
 type backendOps struct {
 	detect                 func() qemu.Capabilities
+	detectHostGPUs         func() []model.HostGPU
 	detectHostTailscale    func() qemu.HostTailscaleStatus
 	createBlankDisk        func(destPath string, sizeGB int) error
 	createOverlayDisk      func(destPath, basePath, baseFormat string, sizeGB int) error
@@ -80,6 +84,7 @@ type backendOps struct {
 	pullDiskSpaceBuffer    *int64
 	manifestBaseURL        string
 	lookPathGliff          func() (string, error)
+	lookPathFFmpeg         func() (string, error)
 	spawnGliff             func(bin string, args []string) error
 	ensureSSHInclude       func(sshConfigPath string) error
 	hostSSHKey             func() string
@@ -88,6 +93,7 @@ type backendOps struct {
 func defaultBackendOps() backendOps {
 	return backendOps{
 		detect:                 qemu.Detect,
+		detectHostGPUs:         qemu.DetectHostGPUs,
 		detectHostTailscale:    qemu.DetectHostTailscale,
 		createBlankDisk:        qemu.CreateBlankDisk,
 		createOverlayDisk:      qemu.CreateOverlayDisk,
@@ -115,6 +121,7 @@ func defaultBackendOps() backendOps {
 		setTailscaleServe:      qemu.SetTailscaleServe,
 		availableDiskBytes:     statfsAvailableBytes,
 		lookPathGliff:          func() (string, error) { return exec.LookPath("gliff") },
+		lookPathFFmpeg:         func() (string, error) { return exec.LookPath("ffmpeg") },
 		spawnGliff:             spawnGliffDetached,
 		ensureSSHInclude:       sshkeys.EnsureUserSSHInclude,
 		hostSSHKey:             config.DefaultSSHPublicKey,
@@ -143,8 +150,20 @@ type Manager struct {
 	authKeys   []model.AuthorizedSSHKey
 	tsMu       sync.Mutex // serializes Tailscale key & config file operations
 
+	defaultsMu   sync.Mutex // serializes defaults.json read/write operations
+	hostDefaults model.HostDefaults
+	recipesMu    sync.Mutex // serializes user recipe file writes/deletes
+
+	recMu         sync.Mutex // guards active & completed VM video recorders
+	recordings    map[string]*vmRecorder
+	lastRecording map[string]model.RecordingStatus
+
 	procMu      sync.Mutex // guards procSamples map
 	procSamples map[int]qemu.ProcSample
+
+	scrubCheckMu       sync.Mutex // guards lastScrubCheck timestamps
+	lastScrubCheck     map[string]time.Time
+	scrubCheckInterval time.Duration
 
 	pullMu      sync.Mutex // guards pullJobs, pullCancels, and pullClosed
 	pullJobs    map[string]*model.PullJob
@@ -202,20 +221,29 @@ func newWithOps(cfg config.Config, ops backendOps) (*Manager, error) {
 		pendingPorts:     make(map[int]struct{}),
 		pendingMACs:      make(map[string]struct{}),
 		pendingImages:    make(map[string]struct{}),
-		vmLocks:          make(map[string]*sync.Mutex),
-		procSamples:      make(map[int]qemu.ProcSample),
-		pullJobs:         make(map[string]*model.PullJob),
-		pullCancels:      make(map[string]context.CancelFunc),
-		subs:             make(map[int]chan model.Event),
-		stopCh:           make(chan struct{}),
-		poolWarming:      make(map[string]context.CancelFunc),
-		poolWakeCh:       make(chan struct{}, 1),
-		poolWarmTimeout:  defaultPoolWarmLimit,
-		poolSyncInterval: defaultPoolSyncEvery,
-		stopGraceTimeout: 20 * time.Second,
-		stopForceTimeout: 3 * time.Second,
+		vmLocks:            make(map[string]*sync.Mutex),
+		recordings:         make(map[string]*vmRecorder),
+		lastRecording:      make(map[string]model.RecordingStatus),
+		procSamples:        make(map[int]qemu.ProcSample),
+		lastScrubCheck:     make(map[string]time.Time),
+		scrubCheckInterval: 15 * time.Second,
+		pullJobs:           make(map[string]*model.PullJob),
+		pullCancels:        make(map[string]context.CancelFunc),
+		subs:               make(map[int]chan model.Event),
+		stopCh:             make(chan struct{}),
+		poolWarming:        make(map[string]context.CancelFunc),
+		poolWakeCh:         make(chan struct{}, 1),
+		poolWarmTimeout:    defaultPoolWarmLimit,
+		poolSyncInterval:   defaultPoolSyncEvery,
+		stopGraceTimeout:   20 * time.Second,
+		stopForceTimeout:   3 * time.Second,
 	}
 	m.poolCfg = m.loadPoolConfig()
+	hostDefaults, err := m.loadHostDefaults()
+	if err != nil {
+		return nil, err
+	}
+	m.hostDefaults = hostDefaults
 	m.authKeys = m.loadAuthorizedSSHKeys()
 	m.maybeAutoAuthorizeHostSSHKey()
 
@@ -382,6 +410,14 @@ func (m *Manager) HostInfo() model.HostInfo {
 	return qemu.HostStats(m.cfg.DataDir, len(vms), running, len(m.store.ListImages()))
 }
 
+// HostGPUs returns PCI VGA/3D GPUs discovered on the host along with IOMMU & VFIO status.
+func (m *Manager) HostGPUs() []model.HostGPU {
+	if m.ops.detectHostGPUs != nil {
+		return m.ops.detectHostGPUs()
+	}
+	return qemu.DetectHostGPUs()
+}
+
 // Doctor returns host readiness checks including QEMU, KVM, OVMF, Gliff, and SSH identity.
 func (m *Manager) Doctor() []model.DoctorCheck {
 	checks := qemu.Doctor(m.cfg.DataDir)
@@ -394,6 +430,240 @@ func (m *Manager) Doctor() []model.DoctorCheck {
 
 // Presets returns the built-in Omarchy VM resource profiles.
 func (m *Manager) Presets() []model.Preset { return config.Presets() }
+
+func defaultHostDefaults() model.HostDefaults {
+	return model.HostDefaults{
+		IsolateNetwork:        false,
+		PureTailscaleSSH:      false,
+		TailscaleAcceptRoutes: true,
+		DefaultCloudInit:      "",
+	}
+}
+
+func (m *Manager) loadHostDefaults() (model.HostDefaults, error) {
+	cfg := defaultHostDefaults()
+	path := m.cfg.DefaultsPath()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cfg, nil
+		}
+		return model.HostDefaults{}, fmt.Errorf("read host defaults %s: %w", path, err)
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return model.HostDefaults{}, fmt.Errorf("parse host defaults %s (refusing to fall back to insecure defaults): %w", path, err)
+	}
+	if cfg.DefaultCloudInit != "" {
+		_, norm, err := qemu.ValidateCustomCloudInit(cfg.DefaultCloudInit)
+		if err != nil {
+			return model.HostDefaults{}, fmt.Errorf("invalid default_cloud_init in %s: %w", path, err)
+		}
+		cfg.DefaultCloudInit = norm
+	}
+	return cfg, nil
+}
+
+// GetDefaults returns host-wide default VM isolation, Tailscale, and cloud-init settings.
+func (m *Manager) GetDefaults() model.HostDefaults {
+	m.defaultsMu.Lock()
+	defer m.defaultsMu.Unlock()
+	return m.hostDefaults
+}
+
+// SetDefaults validates and atomically persists host-wide default VM settings to defaults.json.
+func (m *Manager) SetDefaults(req model.UpdateHostDefaultsRequest) (model.HostDefaults, error) {
+	var normalizedCI string
+	if req.DefaultCloudInit != nil {
+		_, norm, err := qemu.ValidateCustomCloudInit(*req.DefaultCloudInit)
+		if err != nil {
+			return model.HostDefaults{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		normalizedCI = norm
+	}
+
+	m.defaultsMu.Lock()
+	next := m.hostDefaults
+	if req.IsolateNetwork != nil {
+		next.IsolateNetwork = *req.IsolateNetwork
+	}
+	if req.PureTailscaleSSH != nil {
+		next.PureTailscaleSSH = *req.PureTailscaleSSH
+	}
+	if req.TailscaleAcceptRoutes != nil {
+		next.TailscaleAcceptRoutes = *req.TailscaleAcceptRoutes
+	}
+	if req.DefaultCloudInit != nil {
+		next.DefaultCloudInit = normalizedCI
+	}
+	raw, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		m.defaultsMu.Unlock()
+		return model.HostDefaults{}, err
+	}
+	raw = append(raw, '\n')
+	if err := config.WriteFileAtomic(m.cfg.DefaultsPath(), raw, 0o600); err != nil {
+		m.defaultsMu.Unlock()
+		return model.HostDefaults{}, fmt.Errorf("write host defaults: %w", err)
+	}
+	m.hostDefaults = next
+	m.defaultsMu.Unlock()
+
+	m.emit("defaults.updated", "", next)
+	return next, nil
+}
+
+// ListRecipes returns all embedded built-in recipes merged with user recipes.
+// User recipes override built-in recipes with the same name.
+func (m *Manager) ListRecipes() ([]*model.Recipe, error) {
+	m.recipesMu.Lock()
+	defer m.recipesMu.Unlock()
+	return recipes.LoadAll(m.cfg.RecipesDir())
+}
+
+// GetRecipe returns a single recipe by name, preferring user recipes over built-ins.
+func (m *Manager) GetRecipe(name string) (*model.Recipe, error) {
+	name = strings.TrimSpace(name)
+	if err := recipes.ValidateName(name); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+
+	m.recipesMu.Lock()
+	defer m.recipesMu.Unlock()
+
+	userPath := filepath.Join(m.cfg.RecipesDir(), name+".md")
+	if b, err := os.ReadFile(userPath); err == nil {
+		r, perr := recipes.Parse(string(b))
+		if perr != nil {
+			return nil, fmt.Errorf("%w: parse recipe %q: %v", ErrInvalid, name, perr)
+		}
+		r.BuiltIn = false
+		return r, nil
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read recipe %q: %w", name, err)
+	}
+
+	builtins, err := recipes.BuiltIns()
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range builtins {
+		if r.Name == name {
+			return r, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: recipe %q not found", ErrNotFound, name)
+}
+
+// SaveRecipe parses, validates, and atomically saves a Markdown recipe to RecipesDir.
+func (m *Manager) SaveRecipe(raw string) (*model.Recipe, error) {
+	return m.saveRecipe(raw, true)
+}
+
+func (m *Manager) saveRecipe(raw string, allowOverwrite bool) (*model.Recipe, error) {
+	r, err := recipes.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	r.BuiltIn = false
+
+	m.recipesMu.Lock()
+	if err := os.MkdirAll(m.cfg.RecipesDir(), 0o700); err != nil {
+		m.recipesMu.Unlock()
+		return nil, fmt.Errorf("create recipes dir: %w", err)
+	}
+	_ = os.Chmod(m.cfg.RecipesDir(), 0o700)
+	dest := filepath.Join(m.cfg.RecipesDir(), r.Name+".md")
+	if !allowOverwrite {
+		if _, statErr := os.Stat(dest); statErr == nil {
+			m.recipesMu.Unlock()
+			return nil, fmt.Errorf("%w: recipe %q already exists (pass --force to overwrite)", ErrConflict, r.Name)
+		}
+		if builtins, berr := recipes.BuiltIns(); berr == nil {
+			for _, b := range builtins {
+				if b.Name == r.Name {
+					m.recipesMu.Unlock()
+					return nil, fmt.Errorf("%w: recipe %q shadows a built-in recipe (pass --force to overwrite)", ErrConflict, r.Name)
+				}
+			}
+		}
+	}
+	if err := config.WriteFileAtomic(dest, []byte(r.Raw), 0o600); err != nil {
+		m.recipesMu.Unlock()
+		return nil, fmt.Errorf("write recipe %q: %w", r.Name, err)
+	}
+	m.recipesMu.Unlock()
+
+	m.emit("recipe.updated", "", r)
+	return r, nil
+}
+
+// DeleteRecipe deletes a user-saved recipe by name. Built-in recipes without a user override cannot be deleted.
+func (m *Manager) DeleteRecipe(name string) error {
+	name = strings.TrimSpace(name)
+	if err := recipes.ValidateName(name); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+
+	m.recipesMu.Lock()
+	userPath := filepath.Join(m.cfg.RecipesDir(), name+".md")
+	err := os.Remove(userPath)
+	m.recipesMu.Unlock()
+
+	if err != nil {
+		if os.IsNotExist(err) {
+			if builtins, berr := recipes.BuiltIns(); berr == nil {
+				for _, r := range builtins {
+					if r.Name == name {
+						return fmt.Errorf("%w: cannot delete built-in recipe %q", ErrConflict, name)
+					}
+				}
+			}
+			return fmt.Errorf("%w: recipe %q not found", ErrNotFound, name)
+		}
+		return fmt.Errorf("delete recipe %q: %w", name, err)
+	}
+
+	m.emit("recipe.deleted", "", map[string]string{"name": name})
+	return nil
+}
+
+const maxPullRecipeBytes = 256 * 1024
+
+// PullRecipe fetches a Markdown recipe from an HTTPS URL (size-capped at 256 KiB),
+// parses and validates it, forces any port forwards to host loopback (127.0.0.1),
+// and saves it into RecipesDir (refusing to overwrite an existing recipe unless force is true).
+func (m *Manager) PullRecipe(rawURL string, force bool) (*model.Recipe, error) {
+	u, err := validatePullURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	resp, err := newPullHTTPClient(10*time.Second, 5).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch recipe %s: %w", u.String(), err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch recipe %s: unexpected HTTP status %s", u.String(), resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPullRecipeBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read recipe %s: %w", u.String(), err)
+	}
+	if len(body) > maxPullRecipeBytes {
+		return nil, fmt.Errorf("%w: recipe from %s exceeds %d KiB limit", ErrInvalid, u.String(), maxPullRecipeBytes/1024)
+	}
+	sanitized, err := recipes.ForceLoopbackPorts(string(body))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return m.saveRecipe(sanitized, force)
+}
 
 // SSHKeyInfo returns Omamox's managed Ed25519 SSH identity metadata,
 // saved authorized public keys, and detected host SSH public key.
@@ -1231,6 +1501,12 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 			return nil, err
 		}
 	}
+	if spec.virtIOWinISO != "" {
+		if _, err := m.resolveISOPath(spec.virtIOWinISO); err != nil {
+			m.catMu.Unlock()
+			return nil, err
+		}
+	}
 
 	// Reserve VM's own PortForwards before allocating SSHPort so they never collide.
 	usedPorts := m.usedPortsLocked("")
@@ -1245,7 +1521,7 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 	}
 
 	sshPort := 0
-	if spec.netMode == "user" {
+	if spec.netMode == "user" && !spec.noSSHForward && !spec.pureTailscaleSSH {
 		port, err := m.allocateSSHPortExcluding(usedPorts)
 		if err != nil {
 			m.catMu.Unlock()
@@ -1303,9 +1579,15 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 		DiskGB:            diskGB,
 		TinyMode:          spec.tinyMode,
 		UEFI:              spec.uefi,
-		Ephemeral:         spec.ephemeral,
-		GPUAccel:          spec.gpuAccel,
-		Arch:              runtime.GOARCH,
+		Ephemeral:             spec.ephemeral,
+		GPUAccel:              spec.gpuAccel,
+		Windows:               spec.windows,
+		TPM:                   spec.tpm,
+		SecureBoot:            spec.secureBoot,
+		VirtIOWinISO:          spec.virtIOWinISO,
+		PCIDevices:            append([]string(nil), spec.pciDevices...),
+		LookingGlassMB:        spec.lookingGlassMB,
+		Arch:                  runtime.GOARCH,
 		MachineType:       machineType,
 		NetworkMode:       spec.netMode,
 		BridgeName:        spec.bridgeName,
@@ -1318,15 +1600,20 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 		PasswordSet:       spec.password != "",
 		PasswordlessLogin: spec.passwordless,
 		AutoStart:         spec.autoStart,
-		Tailscale:         spec.tsEnabled,
-		TailscaleSSH:      spec.tsSSH,
-		TailscaleTags:     spec.tsTags,
-		Notes:             spec.notes,
+		Tailscale:             spec.tsEnabled,
+		TailscaleSSH:          spec.tsSSH,
+		TailscaleTags:         spec.tsTags,
+		IsolateNetwork:        spec.isolateNetwork,
+		PureTailscaleSSH:      spec.pureTailscaleSSH,
+		NoSSHForward:          spec.noSSHForward,
+		TailscaleAcceptRoutes: cloneBoolPtr(spec.tsAcceptRoutes),
+		CloudInit:             spec.cloudInit,
+		Notes:                 spec.notes,
 		State:             model.StateStopped,
 		CreatedAt:         time.Now().UTC(),
 	}
 
-	// Run independent VM preparation steps concurrently (disk creation, seed.iso + pending bootstrap secrets, OVMF_VARS copy)
+	// Run independent VM preparation steps concurrently (disk creation, seed/unattend ISO, OVMF_VARS & TPM state)
 	prepTasks := []func() error{
 		func() error {
 			if baseImg != nil {
@@ -1335,6 +1622,20 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 			return m.ops.createBlankDisk(paths.Disk, diskGB)
 		},
 		func() error {
+			if vm.Windows {
+				// Fresh Windows ISO install: write pure-Go Autounattend.xml seed ISO.
+				// Clones from a sealed master Windows template skip cloud-init seed generation.
+				if vm.ISO != "" {
+					if err := qemu.WriteWindowsUnattendISO(paths.SeedISO, qemu.WindowsUnattendOptions{
+						Hostname: vm.Name,
+						Username: vm.Username,
+						Password: spec.password,
+					}); err != nil {
+						return fmt.Errorf("write windows autounattend iso: %w", err)
+					}
+				}
+				return nil
+			}
 			if err := writeBootstrapSecrets(paths.BootstrapFile, spec.password, spec.tsAuthKey); err != nil {
 				return fmt.Errorf("write bootstrap secrets: %w", err)
 			}
@@ -1343,11 +1644,32 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 			}
 			return nil
 		},
-	}
-	if vm.UEFI && m.ops.ensureOVMFVars != nil {
-		prepTasks = append(prepTasks, func() error {
-			return m.ops.ensureOVMFVars(paths, caps, m.cfg.CacheDir())
-		})
+		func() error {
+			hasSidecarOVMF := false
+			if baseImg != nil {
+				sidecarOVMF := imageOVMFVarsSidecar(baseImg.Path)
+				if fi, statErr := os.Stat(sidecarOVMF); statErr == nil && fi.Mode().IsRegular() {
+					if err := qemu.CopyFile(sidecarOVMF, paths.OVMFVarsQCOW2); err != nil {
+						return fmt.Errorf("clone template OVMF_VARS: %w", err)
+					}
+					hasSidecarOVMF = true
+				}
+				sidecarTPM := imageTPMSidecarDir(baseImg.Path)
+				if fi, statErr := os.Stat(sidecarTPM); statErr == nil && fi.IsDir() {
+					if err := copyDir(sidecarTPM, paths.TPMDir); err != nil {
+						return fmt.Errorf("clone template TPM state: %w", err)
+					}
+				}
+			}
+			if !hasSidecarOVMF && vm.UEFI && m.ops.ensureOVMFVars != nil {
+				ovmfCaps := caps
+				if vm.SecureBoot && ovmfCaps.OVMFSecbootVarsPath != "" {
+					ovmfCaps.OVMFVarsPath = ovmfCaps.OVMFSecbootVarsPath
+				}
+				return m.ops.ensureOVMFVars(paths, ovmfCaps, m.cfg.CacheDir())
+			}
+			return nil
+		},
 	}
 	if err := runParallel(prepTasks...); err != nil {
 		cleanup()
@@ -1406,10 +1728,40 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 
 	needsStopped := req.VCPUs != nil || req.MemoryMB != nil || req.DiskGB != nil ||
 		req.Mode != nil || req.TinyMode != nil || req.PasswordlessLogin != nil ||
-		req.ISO != nil || req.PortForwards != nil || req.Shares != nil || req.GPUAccel != nil
+		req.ISO != nil || req.PortForwards != nil || req.Shares != nil || req.GPUAccel != nil ||
+		req.Windows != nil || req.TPM != nil || req.SecureBoot != nil ||
+		req.VirtIOWinISO != nil || req.PCIDevices != nil || req.LookingGlassMB != nil
 
 	if needsStopped && vm.State != model.StateStopped && vm.State != model.StateError {
 		return nil, fmt.Errorf("%w: stop VM %q before modifying hardware or boot settings", ErrConflict, name)
+	}
+
+	var normPCIDevices []string
+	if req.PCIDevices != nil {
+		var pciErr error
+		normPCIDevices, pciErr = qemu.ValidatePCIDevices(req.PCIDevices)
+		if pciErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalid, pciErr)
+		}
+	}
+	if req.LookingGlassMB != nil && *req.LookingGlassMB != 0 && (*req.LookingGlassMB < 16 || *req.LookingGlassMB > 512) {
+		return nil, fmt.Errorf("%w: looking_glass_mb must be 0 or between 16 and 512 (got %d)", ErrInvalid, *req.LookingGlassMB)
+	}
+	if req.VirtIOWinISO != nil && strings.TrimSpace(*req.VirtIOWinISO) != "" {
+		if _, err := m.resolveISOPath(strings.TrimSpace(*req.VirtIOWinISO)); err != nil {
+			return nil, err
+		}
+	}
+	if req.SecureBoot != nil && *req.SecureBoot && !vm.UEFI {
+		return nil, fmt.Errorf("%w: secure_boot requires UEFI", ErrInvalid)
+	}
+	if vm.IsolateNetwork {
+		if len(normPCIDevices) > 0 {
+			return nil, fmt.Errorf("%w: isolate_network cannot be combined with PCI device passthrough", ErrInvalid)
+		}
+		if len(req.PortForwards) > 0 {
+			return nil, fmt.Errorf("%w: isolate_network cannot be combined with host port forwards", ErrInvalid)
+		}
 	}
 
 	var newMode string
@@ -1488,6 +1840,24 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 		if req.GPUAccel != nil {
 			v.GPUAccel = *req.GPUAccel
 		}
+		if req.Windows != nil {
+			v.Windows = *req.Windows
+		}
+		if req.TPM != nil {
+			v.TPM = *req.TPM
+		}
+		if req.SecureBoot != nil {
+			v.SecureBoot = *req.SecureBoot
+		}
+		if req.VirtIOWinISO != nil {
+			v.VirtIOWinISO = strings.TrimSpace(*req.VirtIOWinISO)
+		}
+		if req.PCIDevices != nil {
+			v.PCIDevices = append([]string(nil), normPCIDevices...)
+		}
+		if req.LookingGlassMB != nil {
+			v.LookingGlassMB = *req.LookingGlassMB
+		}
 		if req.ISO != nil {
 			v.ISO = strings.TrimSpace(*req.ISO)
 		}
@@ -1508,10 +1878,10 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 
 	// Only regenerate seed.iso when provisioning-relevant fields actually changed,
 	// preserving any pending pre-first-boot secrets stored in bootstrap.json.
-	provChanged := updated.Mode != vm.Mode ||
+	provChanged := !updated.Windows && (updated.Mode != vm.Mode ||
 		updated.TinyMode != vm.TinyMode ||
 		updated.PasswordlessLogin != vm.PasswordlessLogin ||
-		!slices.Equal(updated.Shares, vm.Shares)
+		!slices.Equal(updated.Shares, vm.Shares))
 	if provChanged {
 		sec, _ := readBootstrapSecrets(paths.BootstrapFile)
 		if err := m.writeSeedISO(updated, paths, sec.Password, sec.TailscaleAuthKey); err != nil {
@@ -1537,6 +1907,7 @@ func (m *Manager) DeleteVM(name string) error {
 	paths := m.vmPathsFor(vm)
 	isStandby := vm.PoolStandby
 	oldPID := vm.PID
+	m.stopRecordingIfActive(name)
 	vm, _ = m.reconcileVMLocked(vm)
 	if vm.State == model.StateRunning && vm.Tailscale {
 		_ = m.guestTailscaleLogout(paths.QGASock, 3*time.Second)
@@ -1548,6 +1919,9 @@ func (m *Manager) DeleteVM(name string) error {
 	}
 	m.deleteProcSample(oldPID)
 	m.deleteProcSample(vm.PID)
+	m.clearScrubCheck(name)
+	qemu.StopTPM(paths)
+	qemu.CleanupLookingGlassSHM(vm.EffectiveRuntimeName())
 
 	if err := m.store.DeleteVM(name); err != nil {
 		if errors.Is(err, ErrNotFound) && vm.Ephemeral {
@@ -1591,9 +1965,12 @@ func (m *Manager) startVMLocked(name string) (*model.VM, error) {
 	if _, err := os.Stat(paths.Disk); err != nil {
 		return nil, fmt.Errorf("vm disk missing (%s): %w", paths.Disk, err)
 	}
-	if _, err := os.Stat(paths.SeedISO); err != nil {
-		sec, _ := readBootstrapSecrets(paths.BootstrapFile)
-		_ = m.writeSeedISO(vm, paths, sec.Password, sec.TailscaleAuthKey)
+	if !vm.Windows {
+		if _, err := os.Stat(paths.SeedISO); err != nil {
+			if sec, ok := readBootstrapSecrets(paths.BootstrapFile); ok {
+				_ = m.writeSeedISO(vm, paths, sec.Password, sec.TailscaleAuthKey)
+			}
+		}
 	}
 
 	boot := qemu.BootOptions{
@@ -1601,6 +1978,12 @@ func (m *Manager) startVMLocked(name string) (*model.VM, error) {
 	}
 	if vm.ISO != "" {
 		boot.ISOPath, err = m.resolveISOPath(vm.ISO)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if vm.VirtIOWinISO != "" {
+		boot.VirtIOWinISOPath, err = m.resolveISOPath(vm.VirtIOWinISO)
 		if err != nil {
 			return nil, err
 		}
@@ -1670,6 +2053,9 @@ func (m *Manager) StopVM(name string, force bool) (*model.VM, error) {
 }
 
 func (m *Manager) stopVMLocked(name string, force, autoDeleteEphemeral bool) (*model.VM, error) {
+	// Always finalize any active video recording BEFORE stopping QEMU or deleting ephemeral dirs.
+	m.stopRecordingIfActive(name)
+
 	vm, err := m.store.GetVM(name)
 	if err != nil {
 		return nil, err
@@ -1679,6 +2065,8 @@ func (m *Manager) stopVMLocked(name string, force, autoDeleteEphemeral bool) (*m
 	runtimeName := vm.EffectiveRuntimeName()
 
 	if vm.State == model.StateStopped && (vm.PID == 0 || !m.ops.processAlive(vm.PID, runtimeName)) {
+		qemu.StopTPM(paths)
+		qemu.CleanupLookingGlassSHM(runtimeName)
 		return vm, nil
 	}
 
@@ -1739,6 +2127,12 @@ func (m *Manager) markStoppedLocked(name string, paths qemu.VMPaths, oldPID int,
 	for _, s := range []string{paths.QMPSock, paths.VNCSock, paths.SerialSock, paths.QGASock, paths.PIDFile} {
 		_ = os.Remove(s)
 	}
+	qemu.StopTPM(paths)
+	runtimeName := name
+	if cur, err := m.store.GetVM(name); err == nil && cur != nil {
+		runtimeName = cur.EffectiveRuntimeName()
+	}
+	qemu.CleanupLookingGlassSHM(runtimeName)
 	m.deleteProcSample(oldPID)
 
 	updated, err := m.store.UpdateVM(name, func(v *model.VM) error {
@@ -2030,6 +2424,17 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 		}
 	}
 
+	cloneIsolate := srcVM.IsolateNetwork || m.GetDefaults().IsolateNetwork
+	if cloneIsolate {
+		if srcVM.NetworkMode == "bridge" {
+			return nil, fmt.Errorf("%w: isolate_network cannot be combined with bridge networking", ErrInvalid)
+		}
+		if len(srcVM.PCIDevices) > 0 {
+			return nil, fmt.Errorf("%w: isolate_network cannot be combined with PCI device passthrough", ErrInvalid)
+		}
+	}
+	cloneNoSSHForward := srcVM.NoSSHForward || cloneIsolate
+
 	m.catMu.Lock()
 	if m.vmNameOrRuntimeExistsLocked(dstName) {
 		m.catMu.Unlock()
@@ -2037,7 +2442,7 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	}
 
 	sshPort := 0
-	if srcVM.NetworkMode == "" || srcVM.NetworkMode == "user" {
+	if (srcVM.NetworkMode == "" || srcVM.NetworkMode == "user") && !cloneNoSSHForward && !srcVM.PureTailscaleSSH {
 		p, err := m.allocateSSHPortExcluding(m.usedPortsLocked(""))
 		if err != nil {
 			m.catMu.Unlock()
@@ -2095,6 +2500,8 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	}
 	cloned.MACAddress = macAddr
 	cloned.SSHPort = sshPort
+	cloned.IsolateNetwork = cloneIsolate
+	cloned.NoSSHForward = cloneNoSSHForward
 	cloned.PortForwards = nil // avoid host port collisions with source VM
 	cloned.State = model.StateStopped
 	cloned.PID = 0
@@ -2106,8 +2513,16 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 	cloned.StartedAt = nil
 	cloned.LastError = ""
 	cloned.CreatedAt = time.Now().UTC()
+	cloned.TailscaleAcceptRoutes = cloneBoolPtr(srcVM.TailscaleAcceptRoutes)
+	if cloneIsolate && !srcVM.IsolateNetwork {
+		f := false
+		cloned.TailscaleAcceptRoutes = &f
+	}
 	if srcVM.Shares != nil {
 		cloned.Shares = append([]model.ShareMount(nil), srcVM.Shares...)
+	}
+	if srcVM.PCIDevices != nil {
+		cloned.PCIDevices = append([]string(nil), srcVM.PCIDevices...)
 	}
 
 	cloneTSKey := ""
@@ -2134,6 +2549,9 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 			return nil
 		},
 		func() error {
+			if cloned.Windows {
+				return nil
+			}
 			if err := writeBootstrapSecrets(dstPaths.BootstrapFile, "", cloneTSKey); err != nil {
 				return fmt.Errorf("write cloned bootstrap secrets: %w", err)
 			}
@@ -2143,6 +2561,11 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 			return nil
 		},
 		func() error {
+			if fi, err := os.Stat(srcPaths.TPMDir); err == nil && fi.IsDir() {
+				if cerr := copyDir(srcPaths.TPMDir, dstPaths.TPMDir); cerr != nil {
+					return fmt.Errorf("copy TPM state: %w", cerr)
+				}
+			}
 			if snapName != "" && srcPaths.OVMFVarsQCOW2 != "" {
 				if _, err := os.Stat(srcPaths.OVMFVarsQCOW2); err == nil {
 					if m.diskHasSnapshot(srcPaths.OVMFVarsQCOW2, snapName) {
@@ -2238,27 +2661,66 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 
 	if vm.State == model.StateRunning {
 		paths := m.vmPathsFor(vm)
-		if err := m.guestPing(paths.QGASock, 3*time.Second); err != nil {
-			return nil, fmt.Errorf("%w: VM %q is running and qemu-guest-agent is not responding (%v); stop VM before sealing", ErrConflict, name, err)
+		if vm.Windows {
+			if req.Sysprep {
+				if err := m.guestPing(paths.QGASock, 3*time.Second); err != nil {
+					return nil, fmt.Errorf("%w: VM %q is running and qemu-guest-agent is not responding (%v); stop VM or install qemu-guest-agent before sealing with --sysprep", ErrConflict, name, err)
+				}
+				exitCode, _, stderr, execErr := m.guestExec(
+					paths.QGASock,
+					`C:\Windows\System32\Sysprep\sysprep.exe`,
+					[]string{"/generalize", "/oobe", "/shutdown", "/quiet"},
+					nil,
+					180*time.Second,
+				)
+				if execErr == nil && exitCode != 0 {
+					return nil, fmt.Errorf("windows sysprep for %q exited with code %d: %s", name, exitCode, strings.TrimSpace(stderr))
+				}
+				waitLimit := m.stopGraceDuration()
+				if m.stopGraceTimeout == 0 {
+					waitLimit = 120 * time.Second
+				}
+				if m.waitProcessExit(vm.PID, vm.EffectiveRuntimeName(), waitLimit) {
+					stopped, err := m.markStoppedLocked(name, paths, vm.PID, false)
+					if err != nil {
+						return nil, err
+					}
+					vm = stopped
+				} else if execErr != nil {
+					return nil, fmt.Errorf("windows sysprep for %q: %w", name, execErr)
+				} else {
+					return nil, fmt.Errorf("%w: Windows VM %q did not shut down after sysprep within timeout", ErrConflict, name)
+				}
+			} else {
+				stopped, err := m.stopVMLocked(name, false, false)
+				if err != nil {
+					return nil, fmt.Errorf("gracefully shut down Windows VM %q before sealing: %w", name, err)
+				}
+				vm = stopped
+			}
+		} else {
+			if err := m.guestPing(paths.QGASock, 3*time.Second); err != nil {
+				return nil, fmt.Errorf("%w: VM %q is running and qemu-guest-agent is not responding (%v); stop VM before sealing", ErrConflict, name, err)
+			}
+			exitCode, _, stderr, execErr := m.guestExec(
+				paths.QGASock,
+				"/bin/bash",
+				[]string{"-s"},
+				[]byte(sealAutoPrepScript()),
+				60*time.Second,
+			)
+			if execErr != nil {
+				return nil, fmt.Errorf("auto-prep guest %q before sealing: %w", name, execErr)
+			}
+			if exitCode != 0 {
+				return nil, fmt.Errorf("auto-prep guest %q exited with code %d: %s", name, exitCode, strings.TrimSpace(stderr))
+			}
+			stopped, err := m.stopVMLocked(name, false, false)
+			if err != nil {
+				return nil, fmt.Errorf("gracefully shut down %q after auto-prep: %w", name, err)
+			}
+			vm = stopped
 		}
-		exitCode, _, stderr, execErr := m.guestExec(
-			paths.QGASock,
-			"/bin/bash",
-			[]string{"-s"},
-			[]byte(sealAutoPrepScript()),
-			60*time.Second,
-		)
-		if execErr != nil {
-			return nil, fmt.Errorf("auto-prep guest %q before sealing: %w", name, execErr)
-		}
-		if exitCode != 0 {
-			return nil, fmt.Errorf("auto-prep guest %q exited with code %d: %s", name, exitCode, strings.TrimSpace(stderr))
-		}
-		stopped, err := m.stopVMLocked(name, false, false)
-		if err != nil {
-			return nil, fmt.Errorf("gracefully shut down %q after auto-prep: %w", name, err)
-		}
-		vm = stopped
 	}
 
 	if vm.State != model.StateStopped && vm.State != model.StateError {
@@ -2268,12 +2730,35 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 		return nil, fmt.Errorf("%w: VM %q process is still alive; stop it before sealing", ErrConflict, name)
 	}
 
+	srcPaths := m.vmPathsFor(vm)
 	destPath := filepath.Join(m.cfg.ImagesDir(), imgName+".qcow2")
-	if err := m.ops.convertToBase(m.vmPathsFor(vm).Disk, destPath); err != nil {
+	if err := m.ops.convertToBase(srcPaths.Disk, destPath); err != nil {
 		_ = os.Remove(destPath)
 		return nil, err
 	}
 	_ = os.Chmod(destPath, 0o600)
+
+	// Preserve Secure Boot OVMF_VARS and TPM 2.0 state alongside the sealed template
+	// (critical for disposable Windows 11 master templates).
+	sidecarOVMF := imageOVMFVarsSidecar(destPath)
+	sidecarTPM := imageTPMSidecarDir(destPath)
+	cleanupSealed := func() {
+		_ = os.Remove(destPath)
+		_ = os.Remove(sidecarOVMF)
+		_ = os.RemoveAll(sidecarTPM)
+	}
+	if fi, statErr := os.Stat(srcPaths.OVMFVarsQCOW2); statErr == nil && fi.Mode().IsRegular() {
+		if err := qemu.CopyFile(srcPaths.OVMFVarsQCOW2, sidecarOVMF); err != nil {
+			cleanupSealed()
+			return nil, fmt.Errorf("save template OVMF_VARS sidecar: %w", err)
+		}
+	}
+	if fi, statErr := os.Stat(srcPaths.TPMDir); statErr == nil && fi.IsDir() {
+		if err := copyDir(srcPaths.TPMDir, sidecarTPM); err != nil {
+			cleanupSealed()
+			return nil, fmt.Errorf("save template TPM sidecar: %w", err)
+		}
+	}
 
 	var sizeBytes, virtualSize int64
 	if info, err := m.ops.inspectDisk(destPath); err == nil && info != nil {
@@ -2304,7 +2789,7 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 	released = true
 	m.catMu.Unlock()
 	if err != nil {
-		_ = os.Remove(destPath)
+		cleanupSealed()
 		return nil, err
 	}
 	m.emit("image.updated", "", img)
@@ -2314,14 +2799,24 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 
 // sealAutoPrepScript builds the non-interactive root guest prep & identity cleanup
 // script executed via qemu-guest-agent before sealing a running VM into a base template.
-// On Omarchy Cloud guests it delegates directly to omarchy-cloud-seal so Layer-2
-// golden images keep cloud-init, vkms, and hardened credential wiping intact.
+// On Omarchy Cloud guests (99-omarchy.cfg), it performs a clean inline reset of machine
+// identity, cloud-init state, SSH host keys, Tailscale state, pacman keyring, and Omamox
+// markers while preserving the user's cloned repos, runtimes, and preconfigured agents.
 func sealAutoPrepScript() string {
 	cloudBranch := `#!/bin/bash
 set -euo pipefail
-if [ -x /usr/local/bin/omarchy-cloud-seal ]; then
-  rm -f /var/lib/omamox-provisioned /var/lib/omamox-seed.sha256 /var/lib/omamox-tailscale-joined /var/lib/omamox-instance-id /etc/omamox/tailscale.env
-  /usr/local/bin/omarchy-cloud-seal --keep-users
+if [ -f /etc/cloud/cloud.cfg.d/99-omarchy.cfg ]; then
+  systemctl stop tailscaled.service 2>/dev/null || true
+  cloud-init clean --logs --seed --configs all 2>/dev/null || true
+  rm -f /etc/ssh/ssh_host_*
+  rm -rf /var/lib/tailscale/*
+  chmod 0644 /etc/machine-id 2>/dev/null || true
+  truncate -s 0 /etc/machine-id
+  chmod 0444 /etc/machine-id
+  rm -rf /etc/pacman.d/gnupg
+  mkdir -p /var/lib/omarchy/image
+  touch /var/lib/omarchy/image/pacman-keyring
+  rm -f /var/lib/omamox-* /etc/omamox/tailscale.env
   sync
   exit 0
 fi
@@ -2397,6 +2892,9 @@ func (m *Manager) GliffInfo(name string) (*model.GliffInfo, error) {
 	}
 	entry, ok := m.sshEntryForVM(vm)
 	if !ok {
+		if vm.NoSSHForward || vm.PureTailscaleSSH {
+			return nil, fmt.Errorf("%w: Tailscale address not yet reported for VM %q", ErrConflict, name)
+		}
 		return nil, fmt.Errorf("%w: guest IP not yet reported by qemu-guest-agent for bridge VM %q", ErrConflict, name)
 	}
 	return m.buildGliffInfo(vm, entry, false), nil
@@ -2414,6 +2912,9 @@ func (m *Manager) LaunchGliff(name string, headless bool) (*model.GliffInfo, err
 	}
 	entry, ok := m.sshEntryForVM(vm)
 	if !ok {
+		if vm.NoSSHForward || vm.PureTailscaleSSH {
+			return nil, fmt.Errorf("%w: Tailscale address not yet reported for VM %q", ErrConflict, name)
+		}
 		return nil, fmt.Errorf("%w: guest IP not yet reported by qemu-guest-agent for bridge VM %q", ErrConflict, name)
 	}
 
@@ -2893,7 +3394,7 @@ func (m *Manager) DeleteImage(name string) error {
 		return err
 	}
 	for _, vm := range m.store.ListVMs() {
-		if vm.Image == name || vm.ISO == name {
+		if vm.Image == name || vm.ISO == name || vm.VirtIOWinISO == name {
 			m.catMu.Unlock()
 			return fmt.Errorf("%w: image %q is in use by VM %q", ErrConflict, name, vm.Name)
 		}
@@ -2916,8 +3417,52 @@ func (m *Manager) DeleteImage(name string) error {
 	imagesDir := filepath.Clean(m.cfg.ImagesDir()) + string(os.PathSeparator)
 	if !sharedFile && strings.HasPrefix(filepath.Clean(img.Path), imagesDir) {
 		_ = os.Remove(img.Path)
+		_ = os.Remove(imageOVMFVarsSidecar(img.Path))
+		_ = os.RemoveAll(imageTPMSidecarDir(img.Path))
 	}
 	m.emit("image.deleted", "", map[string]string{"name": name})
+	return nil
+}
+
+func imageSidecarBase(imgPath string) string {
+	ext := filepath.Ext(imgPath)
+	if ext != "" {
+		return strings.TrimSuffix(imgPath, ext)
+	}
+	return imgPath
+}
+
+func imageOVMFVarsSidecar(imgPath string) string {
+	return imageSidecarBase(imgPath) + ".ovmf_vars.qcow2"
+}
+
+func imageTPMSidecarDir(imgPath string) string {
+	return imageSidecarBase(imgPath) + ".tpm"
+}
+
+func copyDir(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		srcPath := filepath.Join(src, e.Name())
+		dstPath := filepath.Join(dst, e.Name())
+		if e.IsDir() {
+			if err := copyDir(srcPath, dstPath); err != nil {
+				return err
+			}
+			continue
+		}
+		if e.Type().IsRegular() {
+			if err := qemu.CopyFile(srcPath, dstPath); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -2995,6 +3540,7 @@ func (m *Manager) reconcileAll() {
 		}
 		prevState := cur.State
 		prevIPs := append([]string(nil), cur.GuestIPs...)
+		prevTSIP, prevTSDNS := cur.TailscaleIP, cur.TailscaleDNS
 		updated, changed := m.reconcileVMLocked(cur)
 		unlock()
 
@@ -3005,7 +3551,7 @@ func (m *Manager) reconcileAll() {
 			poolChanged = true
 			continue
 		}
-		if updated.State != prevState || !slices.Equal(updated.GuestIPs, prevIPs) {
+		if updated.State != prevState || !slices.Equal(updated.GuestIPs, prevIPs) || updated.TailscaleIP != prevTSIP || updated.TailscaleDNS != prevTSDNS {
 			_ = m.syncSSHConfig()
 		}
 		m.emit("vm.updated", updated.Name, updated)
@@ -3020,9 +3566,10 @@ func (m *Manager) reconcileAll() {
 func (m *Manager) reconcileAndPublishLocked(vm *model.VM) *model.VM {
 	prevState := vm.State
 	prevIPs := append([]string(nil), vm.GuestIPs...)
+	prevTSIP, prevTSDNS := vm.TailscaleIP, vm.TailscaleDNS
 	updated, changed := m.reconcileVMLocked(vm)
 	if changed && !updated.PoolStandby {
-		if updated.State != prevState || !slices.Equal(updated.GuestIPs, prevIPs) {
+		if updated.State != prevState || !slices.Equal(updated.GuestIPs, prevIPs) || updated.TailscaleIP != prevTSIP || updated.TailscaleDNS != prevTSDNS {
 			_ = m.syncSSHConfig()
 		}
 		m.emit("vm.updated", updated.Name, updated)
@@ -3088,8 +3635,15 @@ func (m *Manager) reconcileVMLocked(vm *model.VM) (*model.VM, bool) {
 		newMemRSS = 0
 	}
 
+	if transitionedToStopped {
+		m.clearScrubCheck(vm.Name)
+		qemu.StopTPM(paths)
+		qemu.CleanupLookingGlassSHM(runtimeName)
+	}
+
 	// Auto-delete disposable/ephemeral VMs on clean guest self-shutdown.
 	if transitionedToStopped && vm.Ephemeral && !vm.PoolStandby {
+		m.stopRecordingIfActive(vm.Name)
 		for _, s := range []string{paths.QMPSock, paths.VNCSock, paths.SerialSock, paths.QGASock, paths.PIDFile} {
 			_ = os.Remove(s)
 		}
@@ -3186,6 +3740,9 @@ func writeBootstrapSecrets(path, password, tsAuthKey string) error {
 		}
 		return nil
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(bootstrapSecrets{
 		Password:         password,
 		TailscaleAuthKey: strings.TrimSpace(tsAuthKey),
@@ -3209,39 +3766,117 @@ func readBootstrapSecrets(path string) (bootstrapSecrets, bool) {
 	return sec, true
 }
 
+func (m *Manager) shouldCheckScrub(vmName string) bool {
+	interval := m.scrubCheckInterval
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	now := time.Now()
+	m.scrubCheckMu.Lock()
+	defer m.scrubCheckMu.Unlock()
+	if last, ok := m.lastScrubCheck[vmName]; ok && now.Sub(last) < interval {
+		return false
+	}
+	m.lastScrubCheck[vmName] = now
+	return true
+}
+
+func (m *Manager) clearScrubCheck(vmName string) {
+	m.scrubCheckMu.Lock()
+	delete(m.lastScrubCheck, vmName)
+	m.scrubCheckMu.Unlock()
+}
+
 func (m *Manager) maybeScrubBootstrapSecretsLocked(vm *model.VM, paths qemu.VMPaths) {
+	if vm.Windows {
+		if paths.SeedISO == "" {
+			return
+		}
+		if _, err := os.Stat(paths.SeedISO); err != nil {
+			return
+		}
+		if !m.shouldCheckScrub(vm.Name) {
+			return
+		}
+		if err := m.guestPing(paths.QGASock, 1500*time.Millisecond); err != nil {
+			return
+		}
+		if qmp, qerr := qemu.DialQMP(paths.QMPSock, 2*time.Second); qerr == nil {
+			_ = qmp.EjectCDROM(qemu.SeedCDROMDeviceID)
+			qmp.Close()
+		}
+		_ = os.Remove(paths.SeedISO)
+		_ = os.Remove(paths.BootstrapFile)
+		m.clearScrubCheck(vm.Name)
+		return
+	}
+
 	if vm.InstanceID == "" || paths.BootstrapFile == "" {
 		return
 	}
 	if _, err := os.Stat(paths.BootstrapFile); err != nil {
 		return
 	}
+	if !m.shouldCheckScrub(vm.Name) {
+		return
+	}
 	code, stdout, _, err := m.guestExec(paths.QGASock, "/bin/cat", []string{"/var/lib/omamox-instance-id"}, nil, 1500*time.Millisecond)
 	if err != nil || code != 0 || strings.TrimSpace(stdout) != vm.InstanceID {
 		return
 	}
+
+	ejected := false
+	if qmp, qerr := qemu.DialQMP(paths.QMPSock, 2*time.Second); qerr == nil {
+		if eerr := qmp.EjectCDROM(qemu.SeedCDROMDeviceID); eerr == nil {
+			ejected = true
+		}
+		qmp.Close()
+	}
+	if ejected {
+		_ = os.Remove(paths.SeedISO)
+		_ = os.Remove(paths.BootstrapFile)
+		m.clearScrubCheck(vm.Name)
+		return
+	}
+
+	// Fallback for legacy VMs started before removable seed CD-ROM support.
 	if err := m.writeSeedISO(vm, paths, "", ""); err == nil {
 		_ = os.Remove(paths.BootstrapFile)
+		m.clearScrubCheck(vm.Name)
 	}
 }
 
 func (m *Manager) writeSeedISO(vm *model.VM, paths qemu.VMPaths, password, tsAuthKey string) error {
+	if err := os.MkdirAll(filepath.Dir(paths.SeedISO), 0o700); err != nil {
+		return err
+	}
 	return qemu.WriteSeedISO(paths.SeedISO, qemu.ProvisionOptions{
-		InstanceID:        vm.InstanceID,
-		Hostname:          vm.Name,
-		TailscaleHostname: m.tailscaleHostname(vm.Name),
-		Username:          vm.Username,
-		Password:          password,
-		SSHPublicKeys:     m.authorizedKeysForVM(vm.SSHPublicKey),
-		Mode:              vm.Mode,
-		TinyMode:          vm.TinyMode,
-		PasswordlessLogin: vm.PasswordlessLogin,
-		Shares:            vm.Shares,
-		Tailscale:         vm.Tailscale,
-		TailscaleAuthKey:  tsAuthKey,
-		TailscaleSSH:      vm.TailscaleSSH,
-		TailscaleTags:     vm.TailscaleTags,
+		InstanceID:            vm.InstanceID,
+		Hostname:              vm.Name,
+		TailscaleHostname:     m.tailscaleHostname(vm.Name),
+		Username:              vm.Username,
+		Password:              password,
+		SSHPublicKeys:         m.authorizedKeysForVM(vm.SSHPublicKey),
+		Mode:                  vm.Mode,
+		TinyMode:              vm.TinyMode,
+		PasswordlessLogin:     vm.PasswordlessLogin,
+		Shares:                vm.Shares,
+		Tailscale:             vm.Tailscale,
+		TailscaleAuthKey:      tsAuthKey,
+		TailscaleSSH:          vm.TailscaleSSH,
+		TailscaleTags:         vm.TailscaleTags,
+		PureTailscaleSSH:      vm.PureTailscaleSSH,
+		TailscaleAcceptRoutes: vm.TailscaleAcceptRoutes,
+		CustomCloudInit:       vm.CloudInit,
 	})
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 func generateInstanceID() string {
@@ -3394,12 +4029,28 @@ func validateOptionalFilePath(raw, label string) (string, error) {
 }
 
 // sshEntryForVM returns the SSH HostEntry for a VM and whether it has a reachable target.
-// For bridge-mode VMs without a reported guest IP, it returns (_, false) so SSH/Gliff never
-// silently connect to the host's own 127.0.0.1:22.
+// For bridge-mode VMs without a reported guest IP or no-SSH-forward VMs without a Tailscale
+// address, it returns (_, false) so SSH/Gliff never emit broken 127.0.0.1:0 or 127.0.0.1:22 blocks.
 func (m *Manager) sshEntryForVM(vm *model.VM) (sshkeys.HostEntry, bool) {
 	user := vm.Username
 	if user == "" {
 		user = config.DefaultUsername
+	}
+	if vm.NoSSHForward || vm.PureTailscaleSSH {
+		target := strings.TrimSpace(vm.TailscaleDNS)
+		if target == "" {
+			target = strings.TrimSpace(vm.TailscaleIP)
+		}
+		if target == "" {
+			return sshkeys.HostEntry{}, false
+		}
+		return sshkeys.HostEntry{
+			VMName:   vm.Name,
+			Alias:    sshkeys.Alias(vm.Name),
+			HostName: target,
+			Port:     22,
+			User:     user,
+		}, true
 	}
 	if vm.NetworkMode == "bridge" {
 		if len(vm.GuestIPs) == 0 {

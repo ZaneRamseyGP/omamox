@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Virtual Omarchy
+GenericName=Virtual Machine Manager
+Comment=Run and manage local and remote Omarchy virtual machines
+Exec=omamox-app
+Icon=computer
+Terminal=false
+Categories=System;Emulator;
+Keywords=virtual;omarchy;omamox;tiny;qemu;kvm;vm;virtualization;devbox;
+StartupWMClass=virtual-omarchy

@@ -58,7 +58,7 @@ func Run(args []string) int {
 
 func run(args []string) error {
 	cfg := config.Default()
-	var addrOverride, tokenOverride string
+	var hostOverride, addrOverride, tokenOverride string
 
 	// Parse leading global flags before the subcommand.
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
@@ -69,6 +69,10 @@ func run(args []string) error {
 		case args[0] == "-v" || args[0] == "--version":
 			fmt.Fprintf(os.Stdout, "omamox %s\n", Version)
 			return nil
+		case args[0] == "--host" && len(args) >= 2:
+			hostOverride, args = args[1], args[2:]
+		case strings.HasPrefix(args[0], "--host="):
+			hostOverride, args = strings.TrimPrefix(args[0], "--host="), args[1:]
 		case args[0] == "--addr" && len(args) >= 2:
 			addrOverride, args = args[1], args[2:]
 		case strings.HasPrefix(args[0], "--addr="):
@@ -87,15 +91,9 @@ func run(args []string) error {
 		return nil
 	}
 
-	newClient := func() *api.Client {
-		c := api.NewClient(cfg, addrOverride)
-		if tokenOverride != "" {
-			c.SetToken(tokenOverride)
-		}
-		return c
-	}
-
 	cmd, rest := args[0], args[1:]
+
+	// Local-only / host-config commands do not require resolving a remote host.
 	switch cmd {
 	case "help", "-h", "--help":
 		printRootUsage(os.Stdout)
@@ -103,16 +101,38 @@ func run(args []string) error {
 	case "version", "-v", "--version":
 		fmt.Fprintf(os.Stdout, "omamox %s\n", Version)
 		return nil
+	case "host", "hosts":
+		return cmdHost(rest)
+	case "token":
+		return cmdToken(cfg, rest)
+	case "systemd":
+		return cmdSystemd(cfg, rest)
+	case "fleet":
+		return cmdFleet(cfg, hostOverride, addrOverride, tokenOverride, rest)
+	case "mcp":
+		return cmdMCP(cfg, hostOverride, addrOverride, tokenOverride, rest)
+	}
+
+	effectiveAddr, effectiveToken, isRemote, err := resolveTargetHost(hostOverride, addrOverride, tokenOverride)
+	if err != nil {
+		return err
+	}
+
+	newClient := func() *api.Client {
+		return api.NewClientWithToken(cfg, effectiveAddr, effectiveToken)
+	}
+
+	switch cmd {
 	case "daemon", "serve":
 		return cmdDaemon(cfg, addrOverride, tokenOverride, newClient, rest)
 	case "open":
-		return cmdOpen(cfg, addrOverride, tokenOverride, newClient, rest)
+		return cmdOpen(cfg, effectiveAddr, effectiveToken, newClient, rest)
 	case "panel-status":
-		return cmdPanelStatus(cfg, addrOverride, newClient(), rest)
+		return cmdPanelStatus(cfg, effectiveAddr, newClient(), rest)
 	case "new", "create":
 		return cmdNew(newClient(), rest)
 	case "run":
-		return cmdRun(addrOverride, newClient(), rest)
+		return cmdRun(effectiveAddr, newClient(), rest)
 	case "ls", "list":
 		return cmdList(newClient(), rest)
 	case "inspect", "show", "info":
@@ -129,17 +149,25 @@ func run(args []string) error {
 	case "rm", "delete":
 		return cmdRemove(newClient(), rest)
 	case "ssh":
-		return cmdSSH(cfg, addrOverride, newClient(), rest)
+		return cmdSSH(cfg, effectiveAddr, newClient(), rest)
 	case "exec":
 		return cmdExec(newClient(), rest)
 	case "cp":
-		return cmdCP(addrOverride, newClient(), rest)
+		return cmdCP(effectiveAddr, newClient(), rest)
 	case "control", "gliff":
-		return cmdControl(newClient(), rest)
+		return cmdControlWithRemote(newClient(), isRemote, rest)
 	case "console":
-		return cmdConsole(cfg, addrOverride, newClient(), rest)
+		return cmdConsole(cfg, effectiveAddr, newClient(), rest)
 	case "screen", "vnc", "desktop":
 		return cmdScreen(newClient(), rest)
+	case "screenshot":
+		return cmdScreenshot(newClient(), rest)
+	case "send-key", "send-keys":
+		return cmdSendKey(newClient(), rest)
+	case "type":
+		return cmdTypeText(newClient(), rest)
+	case "record":
+		return cmdRecord(isRemote, newClient(), rest)
 	case "snap", "snapshot":
 		return cmdSnap(newClient(), rest)
 	case "clone":
@@ -151,9 +179,15 @@ func run(args []string) error {
 	case "shutdown":
 		return cmdShutdown(newClient(), rest)
 	case "image", "images":
-		return cmdImage(cfg, addrOverride, newClient(), rest)
+		return cmdImage(cfg, effectiveAddr, newClient(), rest)
+	case "template", "templates":
+		return cmdTemplate(newClient(), rest)
+	case "recipe", "recipes":
+		return cmdRecipe(newClient(), rest)
+	case "defaults":
+		return cmdDefaults(newClient(), rest)
 	case "key", "ssh-key":
-		return cmdKey(cfg, addrOverride, newClient(), rest)
+		return cmdKey(cfg, effectiveAddr, newClient(), rest)
 	case "keys", "ssh-keys":
 		return cmdKeys(newClient(), rest)
 	case "tailscale", "tailnet":
@@ -162,12 +196,10 @@ func run(args []string) error {
 		return cmdPool(newClient(), rest)
 	case "logs":
 		return cmdLogs(newClient(), rest)
-	case "token":
-		return cmdToken(cfg, rest)
+	case "gpu", "gpus":
+		return cmdGPU(effectiveAddr, newClient(), rest)
 	case "doctor":
-		return cmdDoctor(cfg, addrOverride, newClient(), rest)
-	case "systemd":
-		return cmdSystemd(cfg, rest)
+		return cmdDoctor(cfg, effectiveAddr, newClient(), rest)
 	default:
 		return fmt.Errorf("unknown command %q (run 'omamox --help')", cmd)
 	}
@@ -177,33 +209,46 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprint(w, `omamox — Focused QEMU hypervisor & Web UI for Omarchy Tiny and Full Omarchy
 
 Usage:
-  omamox [--addr host:port] [--token secret] <command> [arguments]
+  omamox [--host name] [--addr host:port] [--token secret] <command> [arguments]
 
 Instances:
-  run [<name>] [--rm] [--control] [flags] Launch (or claim warm), attach via SSH or Control (--rm auto-deletes)
-  new <name> [--full] [--size s|m|l]      Create a new Omarchy Tiny (default) or Full Omarchy VM
+  run [<name>] [--rm] [--control] [--record out.mp4]
+                                          Launch (or claim warm), attach via SSH or Control
+  new <name> [--full] [--size s|m|l] [--recipe r] [--isolate-network]
+                                          Create a new Omarchy Tiny (default) or Full Omarchy VM
   ls [--json]                             List instances with live CPU %, RAM RSS, and endpoints
   start|stop|restart|rm <vm>              Control instance power state or delete an instance
   snap ls|create|restore|rm <vm> [s]      Manage live (RAM+disk) and offline snapshots
   clone <src>[@<snap>] <dst> [--start]    Clone an instance (or branch from a snapshot)
   export|import <vm|archive>              Export or import portable .tar.gz VM archives
 
-Access & Desktop:
-  ssh <vm> [--serial] [-- <cmd...>]       SSH into a VM (or --serial for direct serial console)
+Access, Agentic & Recording:
+  ssh <vm> [--serial] [-- <cmd...>]       SSH into a VM (Tailscale SSH direct when pure/remote)
   control <vm> [--headless] [--print]     Control a VM's remote desktop via Gliff
   cp [-r] <src> <dst>                     Copy files to/from a VM (<vm>:<path>)
+  screenshot <vm> [--out shot.png]        Capture live VM framebuffer PNG
+  send-key|type <vm> <keys|text>          Inject QKeyCode chords or text into a VM
+  record start|stop|status <vm>           Record VM display to H.264 MP4
+  mcp                                     Run built-in stdio MCP server for AI agents
   open [<vm>|--new] [--print]             Open the Web UI (auto-starts daemon & auto-unlocks)
 
-Images, Tailnet & Daemon:
-  image ls|pull|import|seal|rm ...       Manage base templates & ISOs (seal auto-preps running VMs)
+Templates, Recipes, Fleet & Hypervisor:
+  template ls|save|rm ...                 Manage reusable base disk templates
+  recipe ls|show|save|pull|rm ...         Manage shareable Markdown VM recipes
+  host ls|add|rm ...                      Manage saved remote Omamox hosts
+  fleet ls|exec|update [--all]            List, run commands, or update across hosts
+  defaults [set ...]                      Inspect or set host-wide isolation & cloud-init defaults
+  image ls|pull|import|seal|rm ...        Manage base templates & ISOs
   tailscale [status|set-oauth|set-key|set-prefix|serve]
-                                         Configure Tailnet enrollment & Tailscale Serve HTTPS
-  daemon [install|doctor|flags...]       Run the daemon, install systemd units, or check host readiness
-  keys [ls|add|rm]                       Manage authorized SSH public keys injected into new VMs
+                                          Configure Tailnet enrollment & Tailscale Serve HTTPS
+  daemon [install|doctor|flags...]        Run the daemon, install systemd units, or check readiness
+  gpu [ls]                                Inspect host GPUs, IOMMU groups, and VFIO readiness
+  keys [ls|add|rm]                        Manage authorized SSH public keys injected into new VMs
 
 Additional commands: inspect, logs, exec, console, screen, pool, key, token, shutdown, systemd, version.
 
 Environment:
+  OMAMOX_HOST                   Saved remote host name (from ~/.config/omamox/hosts.json)
   OMAMOX_LISTEN                 Daemon HTTP address (default 127.0.0.1:8090)
   OMAMOX_TOKEN                  TCP API token override (auto-generated into keys/api.token if unset)
   OMAMOX_ALLOW_HOSTS            Comma-separated extra allowed Host headers for TCP requests
@@ -608,6 +653,8 @@ func cmdNew(client *api.Client, args []string) error {
 	waitTimeout := fs.Duration("wait-timeout", 30*time.Second, "Maximum time to wait for SSH readiness")
 	notes := fs.String("notes", "", "Optional notes")
 	asJSON := fs.Bool("json", false, "Print JSON output")
+	devBoxFlags := addDevBoxCreateFlags(fs)
+	winFlags := addWindowsCreateFlags(fs)
 
 	var sharesRaw, portsRaw stringSliceFlag
 	fs.Var(&sharesRaw, "share", "Host share mount [tag:]/host/path[:ro] (repeatable)")
@@ -617,7 +664,7 @@ func cmdNew(client *api.Client, args []string) error {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return errors.New("usage: omamox new <name> [--full] [--size s|m|l] [--image base] [--iso path] [--share path]")
+		return errors.New("usage: omamox new <name> [--full] [--size s|m|l] [--image base] [--recipe name|file.md] [--iso path] [--share path]")
 	}
 
 	m, err := resolveModeFlags(fs, *mode, *full)
@@ -676,6 +723,21 @@ func cmdNew(client *api.Client, args []string) error {
 		GPUAccel:          *gpu,
 		StartNow:          !*noStart,
 		Notes:             *notes,
+	}
+	hasRecipe, err := applyDevBoxCreateFlags(fs, devBoxFlags, &req)
+	if err != nil {
+		return err
+	}
+	if err := applyWindowsCreateFlags(winFlags, &req); err != nil {
+		return err
+	}
+	if hasRecipe {
+		if !flagWasSet(fs, "preset", "size") {
+			req.Preset = ""
+		}
+		if !flagWasSet(fs, "mode", "full") {
+			req.Mode = ""
+		}
 	}
 	if *tsEnable {
 		t := true
@@ -811,6 +873,10 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 	headless := fs.Bool("headless", false, "Stream desktop in headless private virtual display mode via Gliff")
 	username := fs.String("user", config.DefaultUsername, "Guest username")
 	waitTimeout := fs.Duration("wait-timeout", 60*time.Second, "Maximum time to wait for SSH readiness")
+	recordOut := fs.String("record", "", "Record VM display to an .mp4 file while running")
+	recordFPS := fs.Int("record-fps", 10, "Recording frame rate (1..30) when --record is set")
+	devBoxFlags := addDevBoxCreateFlags(fs)
+	winFlags := addWindowsCreateFlags(fs)
 	if err := parseFlags(fs, before); err != nil {
 		return err
 	}
@@ -823,9 +889,7 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 	if err != nil {
 		return err
 	}
-	if !useControl && isRemoteAddr(addrOverride) {
-		return errors.New("omamox run requires local access for interactive SSH; pass --control or use 'omamox new' + Web UI Terminal for remote daemons")
-	}
+	remote := isRemoteAddr(addrOverride)
 
 	name := ""
 	if fs.NArg() >= 1 {
@@ -836,15 +900,14 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 	}
 
 	imgName := strings.TrimSpace(*image)
-	if imgName == "" {
+	if imgName == "" && !*winFlags.windows {
 		if imgs, err := client.ListImages(); err == nil {
 			imgName = pickDefaultBaseImage(imgs)
 		}
 	}
 
 	pwless := true
-	startedAt := time.Now()
-	vm, err := client.CreateVM(model.CreateVMRequest{
+	createReq := model.CreateVMRequest{
 		Name:              name,
 		Mode:              m,
 		Preset:            presetVal,
@@ -854,7 +917,25 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 		Ephemeral:         *rm,
 		GPUAccel:          *gpu,
 		StartNow:          true,
-	})
+	}
+	hasRecipe, err := applyDevBoxCreateFlags(fs, devBoxFlags, &createReq)
+	if err != nil {
+		return err
+	}
+	if err := applyWindowsCreateFlags(winFlags, &createReq); err != nil {
+		return err
+	}
+	if hasRecipe {
+		if !flagWasSet(fs, "preset", "size") {
+			createReq.Preset = ""
+		}
+		if !flagWasSet(fs, "mode", "full") {
+			createReq.Mode = ""
+		}
+	}
+
+	startedAt := time.Now()
+	vm, err := client.CreateVM(createReq)
 	if err != nil {
 		return err
 	}
@@ -866,8 +947,24 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 		fmt.Fprintf(os.Stderr, "Started %s (%s, %s) in %s\n", vm.Name, vmMode(vm), vm.Preset, formatDuration(elapsed))
 	}
 
+	var recordingActive bool
+	var stopRecOnce sync.Once
+	stopRecording := func() {
+		if !recordingActive {
+			return
+		}
+		stopRecOnce.Do(func() {
+			if st, serr := client.StopRecording(vm.Name); serr == nil {
+				fmt.Fprintf(os.Stderr, "Saved recording: %s (%s, %d frames)\n", st.Path, formatBytes(uint64(max(st.SizeBytes, 0))), st.Frames)
+			} else {
+				fmt.Fprintf(os.Stderr, "Warning: failed to finalize recording for %s: %v\n", vm.Name, serr)
+			}
+		})
+	}
+
 	var cleanupOnce sync.Once
 	cleanup := func(forceFirst bool) {
+		stopRecording()
 		if !*rm {
 			return
 		}
@@ -888,6 +985,22 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 		})
 	}
 
+	if recPath := strings.TrimSpace(*recordOut); recPath != "" {
+		if !remote {
+			recPath = expandHome(recPath)
+			if abs, aerr := filepath.Abs(recPath); aerr == nil {
+				recPath = abs
+			}
+		}
+		st, rerr := client.StartRecording(vm.Name, recPath, *recordFPS)
+		if rerr != nil {
+			cleanup(true)
+			return fmt.Errorf("start recording: %w", rerr)
+		}
+		recordingActive = true
+		fmt.Fprintf(os.Stderr, "Recording %s -> %s (%d fps)\n", vm.Name, st.Path, st.FPS)
+	}
+
 	if err := waitForVMSSH(ctx, client, vm, *waitTimeout, true); err != nil {
 		cleanup(true)
 		if errors.Is(err, context.Canceled) {
@@ -895,9 +1008,25 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 		}
 		return err
 	}
+	if latest, err := client.GetVM(vm.Name); err == nil {
+		vm = latest
+	}
 
 	if useControl {
-		if *rm && !isRemoteAddr(addrOverride) {
+		if target, wantDirect := tailscaleTarget(vm, remote); wantDirect && target != "" {
+			info := &model.GliffInfo{
+				SSHAlias: target,
+				Command:  "gliff " + target,
+			}
+			fmt.Printf("Controlling %s via Gliff (%s)\n", vm.Name, info.SSHAlias)
+			runErr := runVMGliffForeground(ctx, info, *headless)
+			cleanup(ctx.Err() != nil || runErr != nil)
+			if ctx.Err() != nil {
+				return exitCodeError{code: 130}
+			}
+			return runErr
+		}
+		if *rm && !remote {
 			info, err := client.GliffInfo(vm.Name)
 			if err != nil {
 				cleanup(true)
@@ -924,13 +1053,14 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 		} else {
 			fmt.Printf("Control command: %s\n", info.Command)
 		}
+		stopRecording()
 		if *rm {
 			fmt.Fprintf(os.Stderr, "Note: ephemeral instance %s will auto-delete when stopped.\n", vm.Name)
 		}
 		return nil
 	}
 
-	runErr := runVMSSH(ctx, client, vm, extraCmd)
+	runErr := runVMSSH(ctx, remote, client, vm, extraCmd)
 	cleanup(ctx.Err() != nil || runErr != nil)
 	if ctx.Err() != nil {
 		return exitCodeError{code: 130}
@@ -1007,6 +1137,24 @@ func cmdInspect(client *api.Client, args []string) error {
 	}
 	if vm.GPUAccel {
 		fmt.Printf("GPU Accel:          enabled (virtio-gpu-gl)\n")
+	}
+	if vm.Windows {
+		fmt.Printf("Windows Profile:    enabled (Hyper-V enlightenments, localtime RTC)\n")
+	}
+	if vm.TPM {
+		fmt.Printf("TPM 2.0:            enabled (swtpm)\n")
+	}
+	if vm.SecureBoot {
+		fmt.Printf("Secure Boot:        enabled (UEFI SMM)\n")
+	}
+	if vm.VirtIOWinISO != "" {
+		fmt.Printf("VirtIO ISO:         %s\n", vm.VirtIOWinISO)
+	}
+	if len(vm.PCIDevices) > 0 {
+		fmt.Printf("PCI Passthrough:    %s\n", strings.Join(vm.PCIDevices, ", "))
+	}
+	if vm.LookingGlassMB > 0 {
+		fmt.Printf("Looking Glass:      %d MB (/dev/shm/omamox-lg-%s)\n", vm.LookingGlassMB, vm.EffectiveRuntimeName())
 	}
 	if vm.Arch != "" {
 		fmt.Printf("Architecture:       %s\n", vm.Arch)
@@ -1204,27 +1352,37 @@ func cmdSSH(cfg config.Config, addrOverride string, client *api.Client, args []s
 		return cmdConsole(cfg, addrOverride, client, []string{name})
 	}
 
-	if isRemoteAddr(addrOverride) {
-		return errors.New("omamox ssh requires local access to the daemon's managed SSH key and forwarded ports; for remote daemons, connect directly with 'ssh <user>@<tailnet-dns>' or use the Web UI Terminal")
-	}
 	if len(extra) > 0 && extra[0] == "--" {
 		extra = extra[1:]
 	}
 
+	remote := isRemoteAddr(addrOverride)
 	vm, err := client.GetVM(name)
 	if err != nil {
+		if remote {
+			return fmt.Errorf("omamox ssh cannot reach remote VM %q (%v); connect directly with 'ssh <user>@<tailnet-dns>' or use the Web UI Terminal", name, err)
+		}
 		return err
 	}
 	if vm.State != model.StateRunning {
 		return fmt.Errorf("instance %q is %s (start it first with: omamox start %s)", vm.Name, vm.State, vm.Name)
 	}
-	if vm.NetworkMode == "bridge" && len(vm.GuestIPs) == 0 {
+	if _, wantDirect := tailscaleTarget(vm, remote); !wantDirect && vm.NetworkMode == "bridge" && len(vm.GuestIPs) == 0 {
 		return fmt.Errorf("guest IP for bridge-mode instance %q not yet reported by qemu-guest-agent (wait a few seconds or run 'omamox ssh --serial %s')", vm.Name, vm.Name)
 	}
-	return runVMSSH(context.Background(), client, vm, extra)
+	return runVMSSH(context.Background(), remote, client, vm, extra)
 }
 
-func runVMSSH(ctx context.Context, client *api.Client, vm *model.VM, extra []string) error {
+func runVMSSH(ctx context.Context, isRemote bool, client *api.Client, vm *model.VM, extra []string) error {
+	if target, wantDirect := tailscaleTarget(vm, isRemote); wantDirect {
+		if target == "" {
+			if isRemote {
+				return fmt.Errorf("remote instance %q has no Tailscale address yet; connect directly with 'ssh <user>@<tailnet-dns>' or use the Web UI Terminal", vm.Name)
+			}
+			return fmt.Errorf("instance %q has no Tailscale address yet; connect via Web UI Terminal or wait for Tailscale enrollment", vm.Name)
+		}
+		return runDirectTailscaleSSH(ctx, target, extra)
+	}
 	keyInfo, err := client.SSHKeyInfo()
 	if err != nil {
 		return err
@@ -1389,6 +1547,10 @@ func cmdCP(addrOverride string, client *api.Client, args []string) error {
 }
 
 func cmdControl(client *api.Client, args []string) error {
+	return cmdControlWithRemote(client, false, args)
+}
+
+func cmdControlWithRemote(client *api.Client, isRemote bool, args []string) error {
 	fs := flag.NewFlagSet("control", flag.ContinueOnError)
 	headless := fs.Bool("headless", false, "Stream desktop in headless private virtual display mode via Gliff")
 	printOnly := fs.Bool("print", false, "Print the Gliff command instead of launching")
@@ -1399,6 +1561,42 @@ func cmdControl(client *api.Client, args []string) error {
 		return errors.New("usage: omamox control <name> [--headless] [--print]")
 	}
 	name := fs.Arg(0)
+
+	// When using pure Tailscale SSH, disabled host SSH forwarding, or a remote host
+	// whose VM has a Tailscale address, launch Gliff directly against Tailscale DNS/IP.
+	if vm, err := client.GetVM(name); err == nil {
+		target, wantDirect := tailscaleTarget(vm, isRemote)
+		if wantDirect && (target != "" || vm.PureTailscaleSSH) {
+			if target == "" {
+				return fmt.Errorf("instance %q has no Tailscale address yet; wait for Tailscale enrollment or check 'omamox inspect %s'", name, name)
+			}
+			cmdStr := "gliff " + target
+			gliffArgs := []string{target}
+			if *headless {
+				cmdStr = "gliff --headless " + target
+				gliffArgs = []string{"--headless", target}
+			}
+			if *printOnly {
+				fmt.Println(cmdStr)
+				return nil
+			}
+			gliffBin, lookErr := exec.LookPath("gliff")
+			if lookErr != nil {
+				fmt.Printf("Gliff is not installed locally. Run from a machine with Gliff:\n  %s\n", cmdStr)
+				return nil
+			}
+			cmd := exec.Command(gliffBin, gliffArgs...)
+			if startErr := cmd.Start(); startErr != nil {
+				return fmt.Errorf("launch gliff: %w", startErr)
+			}
+			modeStr := "desktop"
+			if *headless {
+				modeStr = "headless"
+			}
+			fmt.Printf("Controlling %s (%s via Gliff) -> %s\n", name, modeStr, target)
+			return nil
+		}
+	}
 
 	chooseCmd := func(info *model.GliffInfo) string {
 		if *headless && info.HeadlessCommand != "" {
@@ -1841,16 +2039,18 @@ func cmdImage(cfg config.Config, addrOverride string, client *api.Client, args [
 		fs := flag.NewFlagSet("image seal", flag.ContinueOnError)
 		desc := fs.String("desc", "", "Template description")
 		tinyReady := fs.Bool("tiny-ready", true, "Mark sealed template as Omarchy Tiny ready")
+		sysprep := fs.Bool("sysprep", false, "Run Windows Sysprep (/generalize /oobe /shutdown) before sealing a running Windows VM")
 		if err := parseFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() < 2 {
-			return errors.New("usage: omamox image seal <vm> <image-name> [--desc ...]")
+			return errors.New("usage: omamox image seal <vm> <image-name> [--desc ...] [--sysprep]")
 		}
 		img, err := client.SealVM(fs.Arg(0), model.SealVMRequest{
 			ImageName:   fs.Arg(1),
 			Description: *desc,
 			TinyReady:   *tinyReady,
+			Sysprep:     *sysprep,
 		})
 		if err != nil {
 			return err

@@ -251,6 +251,15 @@ func (m *Manager) resolvePullShortcut(spec pullSpec) (pullSpec, error) {
 		spec.Desc = firstNonEmpty(spec.Desc, defaultOmarchyISODesc)
 		return spec, nil
 
+	case "virtio-win":
+		spec.URL = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+		spec.Name = firstNonEmpty(spec.Name, "virtio-win")
+		if spec.Kind == "" {
+			spec.Kind = model.ImageKindISO
+		}
+		spec.Desc = firstNonEmpty(spec.Desc, "Fedora VirtIO Windows drivers & QEMU Guest Agent ISO")
+		return spec, nil
+
 	case "omarchy-iso-edge":
 		mf, err := fetchOmarchyManifest(fmt.Sprintf("%s/edge/latest.json", m.manifestBase()))
 		if err != nil {

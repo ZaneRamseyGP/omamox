@@ -9,17 +9,22 @@ license=('MIT')
 depends=(
   'qemu-base'
   'openssh'
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-wayland'
+  'libghostty-vt'
 )
 depends_x86_64=(
   'qemu-hw-display-virtio-vga'
   'edk2-ovmf'
 )
-makedepends=('go')
+makedepends=('go' 'cmake')
 optdepends=(
   'edk2-aarch64: UEFI firmware for ARM64 (aarch64) hosts'
   'qemu-hw-display-virtio-gpu-gl: 3D GPU acceleration (--gpu / virtio-gpu-gl)'
   'gliff: one-click native Hyprland remote desktop over SSH'
   'tailscale: automatic Tailnet enrollment, OAuth minting, and Tailscale Serve UI'
+  'ffmpeg: H.264 MP4 video recording of VM displays (omamox record)'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 # Replace 'SKIP' with the release tarball's SHA-256 checksum (e.g. via updpkgsums) before publishing a tagged release.
@@ -33,20 +38,27 @@ build() {
     -ldflags="-s -w -X omamox/internal/cli.Version=${pkgver}" \
     -o bin/omamox \
     ./cmd/omamox
+  if [ -d app ]; then
+    cmake -S app -B app/build -DCMAKE_BUILD_TYPE=Release
+    cmake --build app/build
+  fi
 }
 
 check() {
   cd "${pkgname}-${pkgver}"
-  go test -count=1 ./...
+  go test -p 4 -count=1 ./...
 }
 
 package() {
   cd "${pkgname}-${pkgver}"
   install -Dm755 bin/omamox "${pkgdir}/usr/bin/omamox"
+  if [ -x app/build/omamox-app ]; then
+    install -Dm755 app/build/omamox-app "${pkgdir}/usr/bin/omamox-app"
+  fi
   install -Dm755 packaging/arch/omarchy-vm "${pkgdir}/usr/bin/omarchy-vm"
   install -Dm644 packaging/arch/omamox.service "${pkgdir}/usr/lib/systemd/user/omamox.service"
   install -Dm644 packaging/arch/omamox-shutdown.service "${pkgdir}/usr/lib/systemd/user/omamox-shutdown.service"
-  install -Dm644 packaging/arch/omamox.desktop "${pkgdir}/usr/share/applications/omamox.desktop"
+  install -Dm644 packaging/arch/virtual-omarchy.desktop "${pkgdir}/usr/share/applications/virtual-omarchy.desktop"
   install -Dm644 -t "${pkgdir}/usr/share/omamox/omarchy-panel" packaging/omarchy-panel/*
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

@@ -108,6 +108,7 @@ type Backend interface {
 	Config() config.Config
 	Subscribe() (<-chan model.Event, func())
 	HostInfo() model.HostInfo
+	HostGPUs() []model.HostGPU
 	Doctor() []model.DoctorCheck
 	Presets() []model.Preset
 	SSHKeyInfo() model.SSHKeyInfo
@@ -121,6 +122,13 @@ type Backend interface {
 	PoolStatus() model.PoolStatus
 	SetPoolConfig(req model.UpdatePoolRequest) (model.PoolStatus, error)
 	DrainPool() (model.PoolStatus, error)
+	GetDefaults() model.HostDefaults
+	SetDefaults(req model.UpdateHostDefaultsRequest) (model.HostDefaults, error)
+	ListRecipes() ([]*model.Recipe, error)
+	GetRecipe(name string) (*model.Recipe, error)
+	SaveRecipe(raw string) (*model.Recipe, error)
+	PullRecipe(rawURL string, force bool) (*model.Recipe, error)
+	DeleteRecipe(name string) error
 	ListVMs() []*model.VM
 	GetVM(name string) (*model.VM, error)
 	CreateVM(req model.CreateVMRequest) (*model.VM, error)
@@ -134,6 +142,13 @@ type Backend interface {
 	CloneVM(src string, req model.CloneVMRequest) (*model.VM, error)
 	SealVM(name string, req model.SealVMRequest) (*model.Image, error)
 	ExecVM(name string, req model.ExecRequest) (*model.ExecResult, error)
+	ScreenshotVM(name string) ([]byte, error)
+	SendKeysVM(name string, keys []string) error
+	TypeTextVM(name string, text string) error
+	StartRecording(name, outPath string, fps int) (model.RecordingStatus, error)
+	StopRecording(name string) (model.RecordingStatus, error)
+	RecordingStatus(name string) model.RecordingStatus
+	ListRecordings(name string) ([]model.RecordingStatus, error)
 	ExportVMToWriter(name string, w io.Writer) error
 	ImportVM(archivePath, newName string) (*model.VM, error)
 	StopAllVMs() []error
@@ -458,6 +473,7 @@ func (s *Server) registerRoutes() {
 
 	// Host & diagnostics
 	s.mux.HandleFunc("GET /api/v1/host", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.mgr.HostInfo()) })
+	s.mux.HandleFunc("GET /api/v1/host/gpus", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.HostGPUs())) })
 	s.mux.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.Doctor())) })
 	s.mux.HandleFunc("GET /api/v1/presets", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.Presets())) })
 	s.mux.HandleFunc("GET /api/v1/ssh-key", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, s.mgr.SSHKeyInfo()) })
@@ -501,6 +517,37 @@ func (s *Server) registerRoutes() {
 		writeResult(w, http.StatusOK, st, err)
 	})
 
+	// Host defaults & recipes
+	s.mux.HandleFunc("GET /api/v1/defaults", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, s.mgr.GetDefaults())
+	})
+	s.mux.HandleFunc("PUT /api/v1/defaults", jsonHandler(http.StatusOK, func(_ *http.Request, req model.UpdateHostDefaultsRequest) (model.HostDefaults, error) {
+		return s.mgr.SetDefaults(req)
+	}))
+	s.mux.HandleFunc("GET /api/v1/recipes", func(w http.ResponseWriter, _ *http.Request) {
+		list, err := s.mgr.ListRecipes()
+		writeResult(w, http.StatusOK, nonNilSlice(list), err)
+	})
+	s.mux.HandleFunc("POST /api/v1/recipes", jsonHandler(http.StatusCreated, func(_ *http.Request, req struct {
+		Raw string `json:"raw"`
+	}) (*model.Recipe, error) {
+		return s.mgr.SaveRecipe(req.Raw)
+	}))
+	s.mux.HandleFunc("POST /api/v1/recipes/pull", jsonHandler(http.StatusCreated, func(_ *http.Request, req struct {
+		URL   string `json:"url"`
+		Force bool   `json:"force"`
+	}) (*model.Recipe, error) {
+		return s.mgr.PullRecipe(req.URL, req.Force)
+	}))
+	s.mux.HandleFunc("GET /api/v1/recipes/{name}", func(w http.ResponseWriter, r *http.Request) {
+		rec, err := s.mgr.GetRecipe(r.PathValue("name"))
+		writeResult(w, http.StatusOK, rec, err)
+	})
+	s.mux.HandleFunc("DELETE /api/v1/recipes/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		writeResult(w, http.StatusOK, map[string]any{"ok": true, "deleted": name}, s.mgr.DeleteRecipe(name))
+	})
+
 	// VMs CRUD & lifecycle
 	s.mux.HandleFunc("GET /api/v1/vms", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, nonNilSlice(s.mgr.ListVMs())) })
 	s.mux.HandleFunc("POST /api/v1/vms", jsonHandler(http.StatusCreated, func(_ *http.Request, req model.CreateVMRequest) (*model.VM, error) {
@@ -529,6 +576,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/vms/{name}/exec", jsonHandler(http.StatusOK, func(r *http.Request, req model.ExecRequest) (*model.ExecResult, error) {
 		return s.mgr.ExecVM(r.PathValue("name"), req)
 	}))
+	s.mux.HandleFunc("GET /api/v1/vms/{name}/screenshot", s.handleScreenshotVM)
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/keys", s.handleSendKeysVM)
+	s.mux.HandleFunc("GET /api/v1/vms/{name}/record", s.handleRecordingStatus)
+	s.mux.HandleFunc("GET /api/v1/vms/{name}/recordings", s.handleListRecordings)
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/record/start", s.handleStartRecording)
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/record/stop", s.handleStopRecording)
+	s.mux.HandleFunc("GET /api/v1/recordings/{filename}", s.handleServeRecording)
 	s.mux.HandleFunc("GET /api/v1/vms/{name}/export", s.handleExportVM)
 
 	// Gliff, logs & SSH readiness
@@ -943,6 +997,134 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, err := s.mgr.CreateSnapshot(r.PathValue("name"), body.Name)
 	writeResult(w, http.StatusCreated, snap, err)
+}
+
+func (s *Server) handleScreenshotVM(w http.ResponseWriter, r *http.Request) {
+	pngBytes, err := s.mgr.ScreenshotVM(r.PathValue("name"))
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pngBytes)
+}
+
+func (s *Server) handleSendKeysVM(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Keys []string `json:"keys"`
+		Text string   `json:"text"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(body.Keys) == 0 && body.Text == "" {
+		writeError(w, http.StatusBadRequest, "keys or text is required")
+		return
+	}
+	name := r.PathValue("name")
+	if len(body.Keys) > 0 {
+		if err := s.mgr.SendKeysVM(name, body.Keys); err != nil {
+			writeBackendError(w, err)
+			return
+		}
+	}
+	if body.Text != "" {
+		if err := s.mgr.TypeTextVM(name, body.Text); err != nil {
+			writeBackendError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "vm": name})
+}
+
+func (s *Server) handleRecordingStatus(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, err := s.mgr.GetVM(name); err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.RecordingStatus(name))
+}
+
+func (s *Server) handleListRecordings(w http.ResponseWriter, r *http.Request) {
+	recs, err := s.mgr.ListRecordings(r.PathValue("name"))
+	writeResult(w, http.StatusOK, nonNilSlice(recs), err)
+}
+
+func (s *Server) handleStartRecording(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		OutPath string `json:"out_path"`
+		FPS     int    `json:"fps"`
+	}
+	if err := decodeOptionalJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	outPath := strings.TrimSpace(body.OutPath)
+	if outPath != "" && !isUnixRequest(r) {
+		recDir := filepath.Clean(s.mgr.Config().RecordingsDir())
+		candidate := outPath
+		if !filepath.IsAbs(candidate) {
+			candidate = filepath.Join(recDir, candidate)
+		}
+		candidate = filepath.Clean(candidate)
+		rel, err := filepath.Rel(recDir, candidate)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			writeError(w, http.StatusBadRequest, "out_path must stay inside the daemon recordings directory for remote requests")
+			return
+		}
+		outPath = candidate
+	}
+	st, err := s.mgr.StartRecording(r.PathValue("name"), outPath, body.FPS)
+	writeResult(w, http.StatusOK, st, err)
+}
+
+func (s *Server) handleStopRecording(w http.ResponseWriter, r *http.Request) {
+	st, err := s.mgr.StopRecording(r.PathValue("name"))
+	writeResult(w, http.StatusOK, st, err)
+}
+
+func (s *Server) handleServeRecording(w http.ResponseWriter, r *http.Request) {
+	filename := r.PathValue("filename")
+	if filename == "" ||
+		filename != filepath.Base(filename) ||
+		strings.ContainsAny(filename, "/\\\x00") ||
+		strings.Contains(filename, "..") ||
+		!strings.HasSuffix(strings.ToLower(filename), ".mp4") {
+		writeError(w, http.StatusBadRequest, "invalid recording filename")
+		return
+	}
+	recDir := filepath.Clean(s.mgr.Config().RecordingsDir())
+	fullPath := filepath.Clean(filepath.Join(recDir, filename))
+	if !strings.HasPrefix(fullPath, recDir+string(filepath.Separator)) {
+		writeError(w, http.StatusBadRequest, "invalid recording path")
+		return
+	}
+	fi, err := os.Lstat(fullPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeError(w, http.StatusNotFound, "recording not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		writeError(w, http.StatusBadRequest, "invalid recording file")
+		return
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(w, r, filename, fi.ModTime(), f)
 }
 
 // --- WebSocket Handlers ---
@@ -1360,6 +1542,12 @@ func vmSSHHostPort(vm *model.VM) (string, int) {
 	}
 	if vm.SSHPort > 0 {
 		return "127.0.0.1", vm.SSHPort
+	}
+	if vm.TailscaleIP != "" {
+		return vm.TailscaleIP, 22
+	}
+	if vm.TailscaleDNS != "" {
+		return vm.TailscaleDNS, 22
 	}
 	return "", 0
 }

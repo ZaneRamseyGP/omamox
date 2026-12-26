@@ -1,14 +1,19 @@
 package qemu
 
 import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +25,15 @@ import (
 	"omamox/internal/sshkeys"
 )
 
-const ioctlFICLONE = 0x40049409
+const (
+	ioctlFICLONE = 0x40049409
+
+	// SeedCDROMDeviceID is the QEMU qdev ID of the removable virtio-scsi CD-ROM
+	// holding seed.iso, used for live QMP ejection after first-boot provisioning.
+	SeedCDROMDeviceID = "omamox-seed-dev"
+
+	maxCustomCloudInitBytes = 256 * 1024
+)
 
 // ErrQMPTimeout is returned by LaunchWithBoot when QEMU started and is still
 // alive, but its QMP monitor socket did not become ready within the startup window.
@@ -31,11 +44,12 @@ var ovmfCacheMu sync.Mutex
 // BootOptions configures optional direct-kernel fast-boot and installer overrides
 // when building QEMU args or launching a VM.
 type BootOptions struct {
-	ISOPath    string
-	KernelPath string
-	InitrdPath string
-	KernelArgs string
-	CacheDir   string
+	ISOPath          string
+	VirtIOWinISOPath string
+	KernelPath       string
+	InitrdPath       string
+	KernelArgs       string
+	CacheDir         string
 }
 
 // VMPaths groups all filesystem and socket paths for a single VM instance.
@@ -47,6 +61,9 @@ type VMPaths struct {
 	BootstrapFile string
 	OVMFVars      string
 	OVMFVarsQCOW2 string
+	TPMDir        string
+	TPMSock       string
+	TPMPIDFile    string
 	QMPSock       string
 	VNCSock       string
 	SerialSock    string
@@ -61,10 +78,13 @@ func ResolveVMPaths(dataDir, runDir string) VMPaths {
 		DataDir:       dataDir,
 		RunDir:        runDir,
 		Disk:          filepath.Join(dataDir, "disk.qcow2"),
-		SeedISO:       filepath.Join(dataDir, "seed.iso"),
-		BootstrapFile: filepath.Join(dataDir, "bootstrap.json"),
+		SeedISO:       filepath.Join(runDir, "seed.iso"),
+		BootstrapFile: filepath.Join(runDir, "bootstrap.json"),
 		OVMFVars:      filepath.Join(dataDir, "OVMF_VARS.fd"),
 		OVMFVarsQCOW2: filepath.Join(dataDir, "OVMF_VARS.qcow2"),
+		TPMDir:        filepath.Join(dataDir, "tpm"),
+		TPMSock:       filepath.Join(runDir, "swtpm.sock"),
+		TPMPIDFile:    filepath.Join(runDir, "swtpm.pid"),
 		QMPSock:       filepath.Join(runDir, "qmp.sock"),
 		VNCSock:       filepath.Join(runDir, "vnc.sock"),
 		SerialSock:    filepath.Join(runDir, "serial.sock"),
@@ -89,23 +109,63 @@ func ValidateTailscaleTags(raw string) (string, error) {
 	return trimmed, nil
 }
 
+// ValidateCustomCloudInit validates an optional user-supplied cloud-init payload.
+// It returns kind ("cloud-config", "script", or ""), normalized LF text, or an error
+// if the payload exceeds 256 KiB, contains NUL bytes, or has an unsupported header.
+func ValidateCustomCloudInit(raw string) (kind string, normalized string, err error) {
+	if len(raw) > maxCustomCloudInitBytes {
+		return "", "", fmt.Errorf("custom cloud-init payload exceeds %d KiB limit", maxCustomCloudInitBytes/1024)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", "", errors.New("custom cloud-init payload must be valid text (contains NUL byte)")
+	}
+	normalized = strings.TrimPrefix(raw, "\xef\xbb\xbf")
+	normalized = strings.ReplaceAll(normalized, "\r\n", "\n")
+	if strings.TrimSpace(normalized) == "" {
+		return "", "", nil
+	}
+	firstLine, _, _ := strings.Cut(normalized, "\n")
+	switch {
+	case strings.TrimRight(firstLine, " \t") == "#cloud-config":
+		kind = "cloud-config"
+	case strings.HasPrefix(firstLine, "#!") && strings.TrimSpace(firstLine[2:]) != "":
+		kind = "script"
+	default:
+		return "", "", errors.New("custom cloud-init must start with #cloud-config or a #! shebang")
+	}
+	if !strings.HasSuffix(normalized, "\n") {
+		normalized += "\n"
+	}
+	return kind, normalized, nil
+}
+
 // ProvisionOptions controls the NoCloud CIDATA seed image built for a VM.
 type ProvisionOptions struct {
-	InstanceID        string
-	Hostname          string
-	Username          string
-	Password          string
-	SSHPublicKey      string
-	SSHPublicKeys     []string
-	Mode              string // "tiny" or "full"
-	TinyMode          bool
-	PasswordlessLogin bool
-	Shares            []model.ShareMount
-	Tailscale         bool
-	TailscaleAuthKey  string
-	TailscaleHostname string
-	TailscaleSSH      bool
-	TailscaleTags     string
+	InstanceID            string
+	Hostname              string
+	Username              string
+	Password              string
+	SSHPublicKey          string
+	SSHPublicKeys         []string
+	Mode                  string // "tiny" or "full"
+	TinyMode              bool
+	PasswordlessLogin     bool
+	Shares                []model.ShareMount
+	Tailscale             bool
+	TailscaleAuthKey      string
+	TailscaleHostname     string
+	TailscaleSSH          bool
+	TailscaleTags         string
+	PureTailscaleSSH      bool
+	TailscaleAcceptRoutes *bool
+	CustomCloudInit       string
+}
+
+func effectiveTailscaleAcceptRoutes(opts ProvisionOptions) bool {
+	if opts.TailscaleAcceptRoutes == nil {
+		return true
+	}
+	return *opts.TailscaleAcceptRoutes
 }
 
 func effectiveTinyMode(opts ProvisionOptions) bool {
@@ -144,19 +204,30 @@ func WriteSeedISO(destPath string, opts ProvisionOptions) error {
 	}
 	opts.TailscaleTags = tags
 
+	ciKind, ciNorm, err := ValidateCustomCloudInit(opts.CustomCloudInit)
+	if err != nil {
+		return err
+	}
+	opts.CustomCloudInit = ciNorm
+
 	instanceID := strings.TrimSpace(opts.InstanceID)
 	if instanceID == "" {
 		instanceID = "omamox-" + opts.Hostname
 	}
 	metaData := fmt.Sprintf("instance-id: %s\nlocal-hostname: %s\n", instanceID, opts.Hostname)
 	userData := buildCloudInitUserData(opts)
-	script := buildProvisionScript(opts)
+	script := buildProvisionScriptWithEmbed(opts, false)
 
-	return iso9660.WriteFile(destPath, "CIDATA", []iso9660.File{
+	files := []iso9660.File{
 		{Name: "meta-data", Data: []byte(metaData)},
 		{Name: "user-data", Data: []byte(userData)},
 		{Name: "omamox-provision.sh", Data: []byte(script)},
-	})
+	}
+	if ciKind == "script" {
+		files = append(files, iso9660.File{Name: "omamox-user-init.sh", Data: []byte(ciNorm)})
+	}
+
+	return iso9660.WriteFile(destPath, "CIDATA", files)
 }
 
 func buildCloudInitUserData(opts ProvisionOptions) string {
@@ -164,7 +235,7 @@ func buildCloudInitUserData(opts ProvisionOptions) string {
 	b.WriteString("#cloud-config\n")
 	b.WriteString(fmt.Sprintf("hostname: %q\n", opts.Hostname))
 	b.WriteString("manage_etc_hosts: true\n")
-	if opts.Password != "" {
+	if opts.Password != "" && !opts.PureTailscaleSSH {
 		b.WriteString("ssh_pwauth: true\n")
 	} else {
 		b.WriteString("ssh_pwauth: false\n")
@@ -179,10 +250,12 @@ func buildCloudInitUserData(opts ProvisionOptions) string {
 	} else {
 		b.WriteString("    lock_passwd: true\n")
 	}
-	if keys := collectSSHKeys(opts); len(keys) > 0 {
-		b.WriteString("    ssh_authorized_keys:\n")
-		for _, key := range keys {
-			b.WriteString(fmt.Sprintf("      - %q\n", key))
+	if !opts.PureTailscaleSSH {
+		if keys := collectSSHKeys(opts); len(keys) > 0 {
+			b.WriteString("    ssh_authorized_keys:\n")
+			for _, key := range keys {
+				b.WriteString(fmt.Sprintf("      - %q\n", key))
+			}
 		}
 	}
 	if opts.Password != "" {
@@ -195,7 +268,56 @@ func buildCloudInitUserData(opts ProvisionOptions) string {
 	}
 	b.WriteString("runcmd:\n")
 	b.WriteString("  - [bash, -c, \"mkdir -p /mnt/cidata && mount -o ro LABEL=CIDATA /mnt/cidata 2>/dev/null || true; if [ -f /mnt/cidata/omamox-provision.sh ]; then bash /mnt/cidata/omamox-provision.sh; fi; umount /mnt/cidata 2>/dev/null || true\"]\n")
+	base := b.String()
+
+	if kind, custom, err := ValidateCustomCloudInit(opts.CustomCloudInit); err == nil && kind == "cloud-config" {
+		return mergeCloudInitMultipart(base, custom)
+	}
+	return base
+}
+
+func mergeCloudInitMultipart(baseConfig, userConfig string) string {
+	boundary := generateUniqueBoundary(baseConfig, userConfig)
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("Content-Type: multipart/mixed; boundary=%q\n", boundary))
+	b.WriteString("MIME-Version: 1.0\n\n")
+	writeMultipartCloudConfig(&b, boundary, "omamox-base.yaml", baseConfig)
+	writeMultipartCloudConfig(&b, boundary, "omamox-user.yaml", userConfig)
+	b.WriteString("--" + boundary + "--\n")
 	return b.String()
+}
+
+func writeMultipartCloudConfig(b *strings.Builder, boundary, filename, body string) {
+	b.WriteString("--" + boundary + "\n")
+	b.WriteString("Content-Type: text/cloud-config; charset=\"utf-8\"\n")
+	b.WriteString("MIME-Version: 1.0\n")
+	b.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=%q\n\n", filename))
+	b.WriteString(body)
+	if !strings.HasSuffix(body, "\n") {
+		b.WriteByte('\n')
+	}
+}
+
+func generateUniqueBoundary(parts ...string) string {
+	for i := 0; ; i++ {
+		var rnd [12]byte
+		var cand string
+		if _, err := rand.Read(rnd[:]); err == nil {
+			cand = "==OMAMOX-" + hex.EncodeToString(rnd[:]) + "=="
+		} else {
+			cand = fmt.Sprintf("==OMAMOX-BOUNDARY-%d-%d==", time.Now().UnixNano(), i)
+		}
+		collides := false
+		for _, p := range parts {
+			if strings.Contains(p, cand) {
+				collides = true
+				break
+			}
+		}
+		if !collides {
+			return cand
+		}
+	}
 }
 
 // BuildProvisionScript renders the Omamox provisioning bash script for opts.
@@ -210,12 +332,18 @@ func BuildProvisionScript(opts ProvisionOptions) string {
 	} else {
 		opts.TailscaleTags = ""
 	}
-	return buildProvisionScript(opts)
+	return buildProvisionScriptWithEmbed(opts, true)
 }
 
 func buildProvisionScript(opts ProvisionOptions) string {
+	return buildProvisionScriptWithEmbed(opts, false)
+}
+
+func buildProvisionScriptWithEmbed(opts ProvisionOptions, embedUserScript bool) string {
 	tiny := effectiveTinyMode(opts)
 	keys := collectSSHKeys(opts)
+	tsAcceptRoutes := effectiveTailscaleAcceptRoutes(opts)
+	ciKind, ciNorm, _ := ValidateCustomCloudInit(opts.CustomCloudInit)
 
 	var b strings.Builder
 	b.WriteString("#!/bin/bash\n")
@@ -228,10 +356,12 @@ func buildProvisionScript(opts ProvisionOptions) string {
 	tsEnable := opts.Tailscale && strings.TrimSpace(opts.TailscaleAuthKey) != ""
 	tsKey := ""
 	tsTags := ""
-	tsSSH := false
+	tsSSH := opts.PureTailscaleSSH
 	if tsEnable {
 		tsKey = strings.TrimSpace(opts.TailscaleAuthKey)
-		tsSSH = opts.TailscaleSSH
+		if opts.TailscaleSSH || opts.PureTailscaleSSH {
+			tsSSH = true
+		}
 		if validated, err := ValidateTailscaleTags(opts.TailscaleTags); err == nil {
 			tsTags = validated
 		}
@@ -248,10 +378,12 @@ func buildProvisionScript(opts ProvisionOptions) string {
 	b.WriteString(fmt.Sprintf("VM_PASS=%s\n", shellSingleQuote(opts.Password)))
 	b.WriteString(fmt.Sprintf("VM_TINY=%t\n", tiny))
 	b.WriteString(fmt.Sprintf("VM_AUTOLOGIN=%t\n", opts.PasswordlessLogin))
+	b.WriteString(fmt.Sprintf("VM_PURE_TS_SSH=%t\n", opts.PureTailscaleSSH))
 	b.WriteString(fmt.Sprintf("VM_TS_ENABLE=%t\n", tsEnable))
 	b.WriteString(fmt.Sprintf("VM_TS_AUTHKEY=%s\n", shellSingleQuote(tsKey)))
 	b.WriteString(fmt.Sprintf("VM_TS_HOST=%s\n", shellSingleQuote(tsHost)))
 	b.WriteString(fmt.Sprintf("VM_TS_SSH=%t\n", tsSSH))
+	b.WriteString(fmt.Sprintf("VM_TS_ACCEPT_ROUTES=%t\n", tsAcceptRoutes))
 	b.WriteString(fmt.Sprintf("VM_TS_TAGS=%s\n\n", shellSingleQuote(tsTags)))
 
 	b.WriteString(`# Skip re-provisioning on subsequent reboots unless forced (warm pool claim), instance identity changed (clone/new VM), or seed ISO changed
@@ -301,7 +433,7 @@ if [ "$IDENTITY_CHANGED" = "true" ]; then
   fi
   if [ -n "$CURRENT_INSTANCE_ID" ] || [ -f /var/lib/tailscale/tailscaled.state ]; then
     systemctl stop tailscaled.service 2>/dev/null || true
-    rm -f /var/lib/tailscale/tailscaled.state /var/lib/omamox-tailscale-joined /etc/omamox/tailscale.env
+    rm -f /var/lib/tailscale/tailscaled.state /var/lib/omamox-tailscale-joined /etc/omamox/tailscale.env /etc/omamox/ts.key
   fi
 fi
 
@@ -331,23 +463,31 @@ chmod 0440 "/etc/sudoers.d/90-omamox-$VM_USER"
 # 3. SSH keys & sshd (never use synchronous --now inside omamox-firstboot.service to avoid Before=sshd.service deadlock)
 USER_HOME=$(getent passwd "$VM_USER" | cut -d: -f6)
 `)
-	if len(keys) > 0 {
-		b.WriteString(`if [ -n "$USER_HOME" ]; then
+	if opts.PureTailscaleSSH {
+		b.WriteString(`systemctl disable sshd.service sshd.socket 2>/dev/null || true
+systemctl mask sshd.service sshd.socket 2>/dev/null || true
+systemctl stop --no-block sshd.service sshd.socket 2>/dev/null || true
+`)
+	} else {
+		if len(keys) > 0 {
+			b.WriteString(`if [ -n "$USER_HOME" ]; then
   mkdir -p "$USER_HOME/.ssh"
 `)
-		for _, key := range keys {
-			qk := shellSingleQuote(key)
-			b.WriteString(fmt.Sprintf("  grep -qxF %s \"$USER_HOME/.ssh/authorized_keys\" 2>/dev/null || printf '%%s\\n' %s >> \"$USER_HOME/.ssh/authorized_keys\"\n", qk, qk))
-		}
-		b.WriteString(`  chown -R "$VM_USER:$VM_USER" "$USER_HOME/.ssh"
+			for _, key := range keys {
+				qk := shellSingleQuote(key)
+				b.WriteString(fmt.Sprintf("  grep -qxF %s \"$USER_HOME/.ssh/authorized_keys\" 2>/dev/null || printf '%%s\\n' %s >> \"$USER_HOME/.ssh/authorized_keys\"\n", qk, qk))
+			}
+			b.WriteString(`  chown -R "$VM_USER:$VM_USER" "$USER_HOME/.ssh"
   chmod 700 "$USER_HOME/.ssh"
   chmod 600 "$USER_HOME/.ssh/authorized_keys"
 fi
 `)
-	}
-	b.WriteString(`systemctl enable sshd.service 2>/dev/null || true
+		}
+		b.WriteString(`systemctl enable sshd.service 2>/dev/null || true
 systemctl is-active -q sshd.service 2>/dev/null || systemctl start --no-block sshd.service 2>/dev/null || true
-systemctl enable qemu-guest-agent.service 2>/dev/null || true
+`)
+	}
+	b.WriteString(`systemctl enable qemu-guest-agent.service 2>/dev/null || true
 systemctl is-active -q qemu-guest-agent.service 2>/dev/null || systemctl start --no-block qemu-guest-agent.service 2>/dev/null || true
 
 # Include Omarchy bin directories in PATH when invoked from systemd
@@ -435,10 +575,11 @@ if [ "$VM_TS_ENABLE" = "true" ] && [ -n "$VM_TS_AUTHKEY" ] && [ ! -f /var/lib/om
     printf 'VM_TS_AUTHKEY=%q\n' "$VM_TS_AUTHKEY"
     printf 'VM_TS_HOST=%q\n' "$VM_TS_HOST"
     printf 'VM_TS_SSH=%q\n' "$VM_TS_SSH"
+    printf 'VM_TS_ACCEPT_ROUTES=%q\n' "$VM_TS_ACCEPT_ROUTES"
     printf 'VM_TS_TAGS=%q\n' "$VM_TS_TAGS"
   } > /etc/omamox/tailscale.env
   chmod 0600 /etc/omamox/tailscale.env
-  if [ ! -x /usr/local/bin/omamox-tailscale-enroll ]; then
+  if [ ! -x /usr/local/bin/omamox-tailscale-enroll ] || ! grep -q 'file:/etc/omamox/ts.key' /usr/local/bin/omamox-tailscale-enroll 2>/dev/null; then
     cat <<'OMAMOX_TS_EOF' > /usr/local/bin/omamox-tailscale-enroll
 ` + tailscaleEnrollHelperScript() + `OMAMOX_TS_EOF
     chmod 0755 /usr/local/bin/omamox-tailscale-enroll
@@ -449,7 +590,42 @@ if [ "$VM_TS_ENABLE" = "true" ] && [ -n "$VM_TS_AUTHKEY" ] && [ ! -f /var/lib/om
     /usr/local/bin/omamox-tailscale-enroll >/var/log/omamox-tailscale.log 2>&1 </dev/null &
   fi
 fi
-
+`)
+	if ciKind == "script" {
+		b.WriteString(`
+# 8. Custom user-init script (runs on first boot or forced re-provision; errors are logged without blocking readiness)
+if [ "$FIRST_BOOT" = "true" ] || [ "$FORCE_PROVISION" = "1" ]; then
+  USER_INIT_SRC=""
+  if [ -f "$0" ] && [ -f "$(dirname "$0")/omamox-user-init.sh" ]; then
+    USER_INIT_SRC="$(dirname "$0")/omamox-user-init.sh"
+  elif [ -f /mnt/cidata/omamox-user-init.sh ]; then
+    USER_INIT_SRC="/mnt/cidata/omamox-user-init.sh"
+  fi
+  if [ -n "$USER_INIT_SRC" ]; then
+    install -m 0700 "$USER_INIT_SRC" /run/omamox-user-init.sh
+  fi
+`)
+		if embedUserScript {
+			b.WriteString(`  if [ ! -x /run/omamox-user-init.sh ]; then
+    base64 -d <<'OMAMOX_USER_INIT_B64' > /run/omamox-user-init.sh
+` + base64.StdEncoding.EncodeToString([]byte(ciNorm)) + `
+OMAMOX_USER_INIT_B64
+    chmod 0700 /run/omamox-user-init.sh
+  fi
+`)
+		}
+		b.WriteString(`  if [ -x /run/omamox-user-init.sh ]; then
+    USER_INIT_RC=0
+    /run/omamox-user-init.sh >>/var/log/omamox-user-init.log 2>&1 || USER_INIT_RC=$?
+    rm -f /run/omamox-user-init.sh
+    if [ "$USER_INIT_RC" -ne 0 ]; then
+      printf 'omamox-user-init.sh exited with status %d\n' "$USER_INIT_RC" >>/var/log/omamox-user-init.log
+    fi
+  fi
+fi
+`)
+	}
+	b.WriteString(`
 # Record provisioning marker, instance ID & seed hash, restart greetd if needed, and mark guest ready
 `)
 	b.WriteString("mkdir -p /var/lib\n")
@@ -492,7 +668,15 @@ for _ in $(seq 1 20); do
 done
 
 VM_TS_HOST="${VM_TS_HOST:-$VM_HOST}"
-TS_ARGS=(--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_TS_HOST" --operator="$VM_USER" --accept-routes)
+umask 077
+printf '%s\n' "$VM_TS_AUTHKEY" > /etc/omamox/ts.key
+chmod 0600 /etc/omamox/ts.key
+trap 'rm -f /etc/omamox/ts.key' EXIT
+
+TS_ARGS=(--timeout=30s --auth-key=file:/etc/omamox/ts.key --hostname="$VM_TS_HOST" --operator="$VM_USER")
+if [ "${VM_TS_ACCEPT_ROUTES:-true}" = "true" ]; then
+  TS_ARGS+=(--accept-routes)
+fi
 if [ "${VM_TS_SSH:-false}" = "true" ]; then
   TS_ARGS+=(--ssh)
 fi
@@ -504,7 +688,7 @@ for delay in 5 10 15 20 30; do
   if tailscale up "${TS_ARGS[@]}"; then
     mkdir -p /var/lib
     touch /var/lib/omamox-tailscale-joined
-    rm -f /etc/omamox/tailscale.env
+    rm -f /etc/omamox/ts.key /etc/omamox/tailscale.env
     exit 0
   fi
   sleep "$delay"
@@ -546,26 +730,47 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 			machine = "q35"
 		}
 	}
+	if vm.SecureBoot && !isARM64 && !strings.Contains(machine, "smm=") {
+		machine += ",smm=on"
+	}
+	rtcOpt := "base=utc,clock=host"
+	if vm.Windows {
+		rtcOpt = "base=localtime,clock=host"
+	}
 	args := []string{
 		"-name", "omamox-" + vm.EffectiveRuntimeName(),
 		"-no-user-config",
 		"-machine", machine,
 		"-smp", fmt.Sprintf("%d", max(vm.VCPUs, 1)),
 		"-m", fmt.Sprintf("%dM", max(vm.MemoryMB, 512)),
-		"-rtc", "base=utc,clock=host",
+		"-rtc", rtcOpt,
 		"-device", "virtio-rng-pci",
 		"-device", "virtio-balloon-pci",
 	}
 
+	cpuModel := "max"
 	if caps.KVM {
-		args = append(args, "-enable-kvm", "-cpu", "host")
+		cpuModel = "host"
+	}
+	if vm.Windows && !isARM64 {
+		cpuModel += ",hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_vpindex,hv_runtime,hv_synic,hv_stimer,hv_time,hv_vendor_id=omamox,kvm=off"
+	}
+	if caps.KVM {
+		args = append(args, "-enable-kvm", "-cpu", cpuModel)
 	} else {
-		args = append(args, "-accel", "tcg", "-cpu", "max")
+		args = append(args, "-accel", "tcg", "-cpu", cpuModel)
 	}
 
 	// UEFI firmware (OVMF / AAVMF) if requested and available.
 	// Prefer qcow2 OVMF_VARS so QEMU live snapshots (savevm) succeed on UEFI VMs.
-	if vm.UEFI && caps.OVMFCodePath != "" {
+	ovmfCode := caps.OVMFCodePath
+	if vm.SecureBoot && !isARM64 && caps.OVMFSecbootCodePath != "" {
+		ovmfCode = caps.OVMFSecbootCodePath
+	}
+	if vm.UEFI && ovmfCode != "" {
+		if vm.SecureBoot && !isARM64 {
+			args = append(args, "-global", "driver=cfi.pflash01,property=secure,value=on")
+		}
 		varsFormat, varsPath := "", ""
 		switch {
 		case paths.OVMFVarsQCOW2 != "" && fileExists(paths.OVMFVarsQCOW2):
@@ -575,14 +780,27 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		}
 		if varsPath != "" {
 			args = append(args,
-				"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", escapeQEMUOpt(caps.OVMFCodePath)),
+				"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", escapeQEMUOpt(ovmfCode)),
 				"-drive", fmt.Sprintf("if=pflash,format=%s,file=%s", varsFormat, escapeQEMUOpt(varsPath)),
 			)
 		} else if isARM64 {
 			args = append(args,
-				"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", escapeQEMUOpt(caps.OVMFCodePath)),
+				"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", escapeQEMUOpt(ovmfCode)),
 			)
 		}
+	}
+
+	// Optional TPM 2.0 emulator via swtpm
+	if vm.TPM && paths.TPMSock != "" {
+		tpmDev := "tpm-tis,tpmdev=tpm0"
+		if isARM64 {
+			tpmDev = "tpm-tis-device,tpmdev=tpm0"
+		}
+		args = append(args,
+			"-chardev", fmt.Sprintf("socket,id=chrtpm,path=%s", escapeQEMUOpt(paths.TPMSock)),
+			"-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+			"-device", tpmDev,
+		)
 	}
 
 	// Primary virtio disk (qcow2 with writeback cache for fast boot & first-boot I/O)
@@ -624,11 +842,41 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		}
 	}
 
-	// NoCloud seed ISO (read-only raw virtio block device; LABEL=CIDATA & cloud-init NoCloud detect it cleanly)
+	// NoCloud seed ISO (or Windows Autounattend ISO).
+	// On Linux VMs, attach as a removable virtio-scsi CD-ROM so QMP can eject it live
+	// after first-boot provisioning completes. On Windows x86_64 VMs, attach as SATA ide-cd
+	// so Windows Setup (WinPE) can read Autounattend.xml before VirtIO drivers load.
 	if fileExists(paths.SeedISO) {
-		args = append(args,
-			"-drive", fmt.Sprintf("if=virtio,format=raw,readonly=on,file=%s", escapeQEMUOpt(paths.SeedISO)),
-		)
+		if vm.Windows && !isARM64 {
+			args = append(args,
+				"-drive", fmt.Sprintf("if=none,id=omamox-seed,media=cdrom,format=raw,readonly=on,file=%s", escapeQEMUOpt(paths.SeedISO)),
+				"-device", fmt.Sprintf("ide-cd,id=%s,drive=omamox-seed", SeedCDROMDeviceID),
+			)
+		} else {
+			args = append(args,
+				"-device", "virtio-scsi-pci,id=omamox-seed-scsi",
+				"-drive", fmt.Sprintf("if=none,id=omamox-seed,media=cdrom,format=raw,readonly=on,file=%s", escapeQEMUOpt(paths.SeedISO)),
+				"-device", fmt.Sprintf("scsi-cd,id=%s,bus=omamox-seed-scsi.0,drive=omamox-seed", SeedCDROMDeviceID),
+			)
+		}
+	}
+
+	// Optional VirtIO Windows drivers ISO attached as a second read-only CD-ROM
+	if boot.VirtIOWinISOPath != "" {
+		if isARM64 {
+			if boot.ISOPath == "" {
+				args = append(args, "-device", "virtio-scsi-pci,id=scsi0")
+			}
+			args = append(args,
+				"-drive", fmt.Sprintf("if=none,id=virtio-win,media=cdrom,readonly=on,file=%s", escapeQEMUOpt(boot.VirtIOWinISOPath)),
+				"-device", "scsi-cd,bus=scsi0.0,drive=virtio-win",
+			)
+		} else {
+			args = append(args,
+				"-drive", fmt.Sprintf("if=none,id=virtio-win,media=cdrom,readonly=on,file=%s", escapeQEMUOpt(boot.VirtIOWinISOPath)),
+				"-device", "ide-cd,drive=virtio-win",
+			)
+		}
 	}
 
 	// Wayland/Hyprland friendly display + headless VNC on Unix socket (served to Web UI)
@@ -669,20 +917,22 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		)
 	} else {
 		netdev := "user,id=net0"
-		if vm.SSHPort > 0 {
+		if vm.SSHPort > 0 && !vm.PureTailscaleSSH && !vm.NoSSHForward && !vm.IsolateNetwork {
 			netdev += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:22", vm.SSHPort)
 		}
-		for _, pf := range vm.PortForwards {
-			proto := pf.Protocol
-			if proto == "" {
-				proto = "tcp"
-			}
-			hostIP := pf.HostIP
-			if hostIP == "" {
-				hostIP = "127.0.0.1"
-			}
-			if pf.HostPort > 0 && pf.GuestPort > 0 {
-				netdev += fmt.Sprintf(",hostfwd=%s:%s:%d-:%d", proto, hostIP, pf.HostPort, pf.GuestPort)
+		if !vm.IsolateNetwork {
+			for _, pf := range vm.PortForwards {
+				proto := pf.Protocol
+				if proto == "" {
+					proto = "tcp"
+				}
+				hostIP := pf.HostIP
+				if hostIP == "" {
+					hostIP = "127.0.0.1"
+				}
+				if pf.HostPort > 0 && pf.GuestPort > 0 {
+					netdev += fmt.Sprintf(",hostfwd=%s:%s:%d-:%d", proto, hostIP, pf.HostPort, pf.GuestPort)
+				}
 			}
 		}
 		args = append(args,
@@ -701,6 +951,20 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 			opt += ",readonly=on"
 		}
 		args = append(args, "-virtfs", opt)
+	}
+
+	// Optional VFIO PCI device passthrough (e.g. dedicated GPU + HDMI audio)
+	for _, bdf := range vm.PCIDevices {
+		args = append(args, "-device", "vfio-pci,host="+bdf)
+	}
+
+	// Optional Looking Glass IVSHMEM shared framebuffer
+	if vm.LookingGlassMB > 0 {
+		shmPath := LookingGlassSHMPath(vm.EffectiveRuntimeName())
+		args = append(args,
+			"-object", fmt.Sprintf("memory-backend-file,id=ivshmem,share=on,mem-path=%s,size=%dM", escapeQEMUOpt(shmPath), vm.LookingGlassMB),
+			"-device", "ivshmem-plain,memdev=ivshmem,bus=pcie.0",
+		)
 	}
 
 	// Control, serial console, and guest agent sockets
@@ -745,11 +1009,16 @@ func EnsureOVMFVars(paths VMPaths, caps Capabilities, cacheDir string) error {
 
 	if caps.QEMUImgBinary != "" && paths.OVMFVarsQCOW2 != "" {
 		if cacheDir != "" {
-			cached := filepath.Join(cacheDir, "OVMF_VARS.qcow2")
+			cacheName := "OVMF_VARS.qcow2"
+			lowerBase := strings.ToLower(filepath.Base(caps.OVMFVarsPath))
+			if strings.Contains(lowerBase, "ms") || strings.Contains(lowerBase, "secboot") {
+				cacheName = "OVMF_VARS.secboot.qcow2"
+			}
+			cached := filepath.Join(cacheDir, cacheName)
 			ovmfCacheMu.Lock()
 			if !fileExists(cached) {
 				if err := os.MkdirAll(cacheDir, 0o755); err == nil {
-					tmp := filepath.Join(cacheDir, fmt.Sprintf(".OVMF_VARS.%d.qcow2.tmp", time.Now().UnixNano()))
+					tmp := filepath.Join(cacheDir, fmt.Sprintf(".%s.%d.tmp", cacheName, time.Now().UnixNano()))
 					if err := ConvertRawToQCOW2(caps.OVMFVarsPath, tmp); err == nil {
 						if err := os.Rename(tmp, cached); err != nil {
 							_ = os.Remove(tmp)
@@ -800,11 +1069,22 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	}
 
 	if vm.UEFI {
-		if caps.OVMFCodePath == "" || (arch != "arm64" && caps.OVMFVarsPath == "") {
+		codePath := caps.OVMFCodePath
+		varsPath := caps.OVMFVarsPath
+		if vm.SecureBoot && arch != "arm64" {
+			if caps.OVMFSecbootCodePath == "" || caps.OVMFSecbootVarsPath == "" {
+				return 0, fmt.Errorf("Secure Boot requested for VM %q but OVMF secboot firmware was not found (install with: sudo pacman -S edk2-ovmf)", vm.Name)
+			}
+			codePath = caps.OVMFSecbootCodePath
+			varsPath = caps.OVMFSecbootVarsPath
+		}
+		if codePath == "" || (arch != "arm64" && varsPath == "") {
 			return 0, fmt.Errorf("UEFI requested for VM %q but OVMF firmware was not found (install edk2-ovmf or disable UEFI)", vm.Name)
 		}
-		if caps.OVMFVarsPath != "" {
-			if err := EnsureOVMFVars(paths, caps, boot.CacheDir); err != nil {
+		if varsPath != "" {
+			ovmfCaps := caps
+			ovmfCaps.OVMFVarsPath = varsPath
+			if err := EnsureOVMFVars(paths, ovmfCaps, boot.CacheDir); err != nil {
 				return 0, err
 			}
 			if !fileExists(paths.OVMFVarsQCOW2) && !fileExists(paths.OVMFVars) {
@@ -813,27 +1093,78 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 		}
 	}
 
+	// Verify all passthrough PCI devices are bound to vfio-pci before starting helpers or QEMU.
+	for _, bdf := range vm.PCIDevices {
+		if err := CheckVFIOBound(bdf); err != nil {
+			return 0, fmt.Errorf("vfio check for VM %q: %w", vm.Name, err)
+		}
+	}
+
 	// Clean stale runtime sockets
 	for _, s := range []string{paths.QMPSock, paths.VNCSock, paths.SerialSock, paths.QGASock, paths.PIDFile} {
 		_ = os.Remove(s)
 	}
 
+	startedTPM := false
+	createdSHM := false
+	cleanupHelpers := func() {
+		if startedTPM {
+			StopTPM(paths)
+		}
+		if createdSHM {
+			CleanupLookingGlassSHM(vm.EffectiveRuntimeName())
+		}
+	}
+
+	if vm.TPM {
+		if err := StartTPM(paths); err != nil {
+			return 0, fmt.Errorf("TPM requested for VM %q: %w", vm.Name, err)
+		}
+		startedTPM = true
+	}
+
+	if vm.LookingGlassMB > 0 {
+		if _, err := EnsureLookingGlassSHM(vm.EffectiveRuntimeName(), vm.LookingGlassMB); err != nil {
+			cleanupHelpers()
+			return 0, err
+		}
+		createdSHM = true
+	}
+
 	logFile, err := os.OpenFile(paths.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		cleanupHelpers()
 		return 0, err
 	}
 	defer logFile.Close()
 
 	args := BuildArgsWithBoot(vm, paths, boot, caps)
-	fmt.Fprintf(logFile, "\n=== omamox launch %s ===\n%s %s\n", time.Now().Format(time.RFC3339), caps.QEMUBinary, strings.Join(args, " "))
+	launchBin := caps.QEMUBinary
+	launchArgs := args
+	if vm.IsolateNetwork {
+		systemdRunBin, err := exec.LookPath("systemd-run")
+		if err != nil {
+			cleanupHelpers()
+			return 0, fmt.Errorf("isolate_network requested for VM %q but systemd-run was not found in PATH", vm.Name)
+		}
+		_, isoArgs, isoErr := BuildIsolatedLaunchCommand(vm, caps.QEMUBinary, args, CollectHostNonLoopbackIPs(), os.Geteuid() == 0)
+		if isoErr != nil {
+			cleanupHelpers()
+			return 0, fmt.Errorf("isolate_network requested for VM %q: %w", vm.Name, isoErr)
+		}
+		launchBin = systemdRunBin
+		launchArgs = isoArgs
+	}
+	fmt.Fprintf(logFile, "\n=== omamox launch %s ===\n%s %s\n", time.Now().Format(time.RFC3339), launchBin, strings.Join(launchArgs, " "))
 
-	cmd := exec.Command(caps.QEMUBinary, args...)
+	cmd := exec.Command(launchBin, launchArgs...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setsid: true, // Detach so VM survives omamox daemon restarts
 	}
 	if err := cmd.Start(); err != nil {
+		cleanupHelpers()
 		return 0, fmt.Errorf("start qemu: %w", err)
 	}
 
@@ -845,11 +1176,15 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	backoff := 10 * time.Millisecond
 	for time.Now().Before(deadline) {
 		if !ProcessAlive(cmd.Process.Pid) {
+			cleanupHelpers()
 			tail := TailFile(paths.LogFile, 12)
 			return 0, fmt.Errorf("qemu exited immediately:\n%s", tail)
 		}
 		if c, err := DialQMP(paths.QMPSock, 200*time.Millisecond); err == nil {
 			c.Close()
+			if pid := ReadPIDFile(paths.PIDFile); pid > 0 {
+				return pid, nil
+			}
 			return cmd.Process.Pid, nil
 		}
 		time.Sleep(backoff)
@@ -857,10 +1192,146 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	}
 
 	if !ProcessAlive(cmd.Process.Pid) {
+		cleanupHelpers()
 		tail := TailFile(paths.LogFile, 12)
 		return 0, fmt.Errorf("qemu exited during startup:\n%s", tail)
 	}
-	return cmd.Process.Pid, fmt.Errorf("%w (pid=%d); check %s", ErrQMPTimeout, cmd.Process.Pid, paths.LogFile)
+	pid := ReadPIDFile(paths.PIDFile)
+	if pid <= 0 {
+		pid = cmd.Process.Pid
+	}
+	return pid, fmt.Errorf("%w (pid=%d); check %s", ErrQMPTimeout, pid, paths.LogFile)
+}
+
+var isolatedBaseDenyCIDRs = []string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"224.0.0.0/4",
+	"fc00::/7",
+	"fe80::/10",
+	"::1/128",
+}
+
+func hostIPToCIDR(ip net.IP) string {
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String() + "/32"
+	}
+	return ip.String() + "/128"
+}
+
+func hostIPNetToCIDR(ip net.IP, mask net.IPMask) string {
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+		return ""
+	}
+	if len(mask) == 0 {
+		return hostIPToCIDR(ip)
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if len(mask) == net.IPv6len {
+			mask = mask[12:16]
+		}
+		ones, bits := mask.Size()
+		if bits != 32 || ones == 0 {
+			return hostIPToCIDR(ip4)
+		}
+		return (&net.IPNet{IP: ip4.Mask(mask), Mask: mask}).String()
+	}
+	ones, bits := mask.Size()
+	if bits != 128 || ones == 0 {
+		return hostIPToCIDR(ip)
+	}
+	return (&net.IPNet{IP: ip.Mask(mask), Mask: mask}).String()
+}
+
+// CollectHostNonLoopbackIPs returns sorted on-link host interface subnet CIDRs,
+// skipping loopback, unspecified, and multicast addresses.
+func CollectHostNonLoopbackIPs() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, a := range addrs {
+		var cidr string
+		switch v := a.(type) {
+		case *net.IPNet:
+			cidr = hostIPNetToCIDR(v.IP, v.Mask)
+		case *net.IPAddr:
+			cidr = hostIPToCIDR(v.IP)
+		}
+		if cidr == "" {
+			continue
+		}
+		if _, ok := seen[cidr]; !ok {
+			seen[cidr] = struct{}{}
+			out = append(out, cidr)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// BuildIsolatedLaunchCommand wraps a QEMU launch inside a transient system systemd scope
+// whose cgroup BPF IP filter blocks guest access to loopback, RFC1918/ULA/CGNAT/link-local/
+// multicast/unspecified networks, and all detected host interface subnets while allowing
+// the host systemd-resolved DNS stub (127.0.0.53/32).
+// Fails closed when isRoot is false because systemd user managers do not enforce IPAddressDeny.
+func BuildIsolatedLaunchCommand(vm *model.VM, qemuBin string, qemuArgs []string, hostIPs []string, isRoot bool) (bin string, args []string, err error) {
+	if !isRoot {
+		return "", nil, errors.New("systemd BPF IPAddressDeny requires running omamoxd as root (system systemd manager); user managers ignore IP firewalling")
+	}
+
+	seen := make(map[string]struct{}, len(isolatedBaseDenyCIDRs)+len(hostIPs))
+	deny := make([]string, 0, len(isolatedBaseDenyCIDRs)+len(hostIPs))
+	addEntry := func(entry string) {
+		if entry == "" {
+			return
+		}
+		if _, ok := seen[entry]; !ok {
+			seen[entry] = struct{}{}
+			deny = append(deny, entry)
+		}
+	}
+	for _, cidr := range isolatedBaseDenyCIDRs {
+		addEntry(cidr)
+	}
+	for _, raw := range hostIPs {
+		raw = strings.TrimSpace(raw)
+		if strings.Contains(raw, "/") {
+			if ip, ipNet, parseErr := net.ParseCIDR(raw); parseErr == nil {
+				addEntry(hostIPNetToCIDR(ip, ipNet.Mask))
+			}
+			continue
+		}
+		addEntry(hostIPToCIDR(net.ParseIP(raw)))
+	}
+
+	args = make([]string, 0, 10+len(qemuArgs))
+	desc := "Omamox isolated VM"
+	if name := vm.EffectiveRuntimeName(); name != "" {
+		desc += " " + name
+	}
+	args = append(args,
+		"--scope",
+		"--quiet",
+		"--collect",
+		"--description="+desc,
+		"-p", "IPAddressDeny="+strings.Join(deny, " "),
+		"-p", "IPAddressAllow=127.0.0.53/32",
+		"--",
+		qemuBin,
+	)
+	args = append(args, qemuArgs...)
+	return "systemd-run", args, nil
 }
 
 // ProcessAlive checks whether a PID is currently running.

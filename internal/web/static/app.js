@@ -35,6 +35,13 @@
     tailscale: null,
     authQR: null,
     pool: null,
+    recipes: [],
+    defaults: {
+      isolate_network: false,
+      pure_tailscale_ssh: false,
+      tailscale_accept_routes: true,
+      default_cloud_init: ''
+    },
 
     editingTailnetCreds: false,
     pendingOpenNew: false,
@@ -44,6 +51,7 @@
     gliffCache: Object.create(null),
     snapshotsCache: Object.create(null),
     logsCache: Object.create(null),
+    recordingCache: Object.create(null),
 
     filterQuery: '',
     filterMode: 'all', // all | running | stopped | tiny | full
@@ -469,18 +477,29 @@
   }
 
   function openVMMoreDropdown(anchorEl, vmName) {
+    const vm = getVM(vmName);
+    const canForceStop = vm && (vm.state === 'running' || vm.state === 'paused' || vm.state === 'starting' || vm.state === 'stopping');
     openDropdownMenu(
       anchorEl,
       `
-        <button type="button" class="dropdown-item dropdown-item-danger" data-act="force-stop">
+        <button type="button" class="dropdown-item" data-act="seal">
           <div>
-            <strong>Force stop</strong>
-            <span class="sub">Immediately power off QEMU</span>
+            <strong>Save as Template</strong>
+            <span class="sub">Seal disk into a reusable base image</span>
           </div>
         </button>
+        ${canForceStop ? `
+          <button type="button" class="dropdown-item dropdown-item-danger" data-act="force-stop">
+            <div>
+              <strong>Force stop</strong>
+              <span class="sub">Immediately power off QEMU</span>
+            </div>
+          </button>
+        ` : ''}
       `,
       (act) => {
-        if (act === 'force-stop') confirmForceStop(vmName);
+        if (act === 'seal') openSealModal(vmName);
+        else if (act === 'force-stop') confirmForceStop(vmName);
       },
       'dropdown-compact'
     );
@@ -568,7 +587,9 @@
       api('GET', '/api/v1/doctor'),
       api('GET', '/api/v1/tailscale'),
       api('GET', '/api/v1/pool'),
-      api('GET', '/api/v1/images/pulls')
+      api('GET', '/api/v1/images/pulls'),
+      api('GET', '/api/v1/recipes'),
+      api('GET', '/api/v1/defaults')
     ]);
     if (state.auth.locked) return;
     if (results[0].status === 'fulfilled' && results[0].value) state.host = results[0].value;
@@ -582,6 +603,8 @@
     if (results[6].status === 'fulfilled' && results[6].value) state.tailscale = results[6].value;
     if (results[7].status === 'fulfilled' && results[7].value) state.pool = results[7].value;
     if (results[8].status === 'fulfilled' && Array.isArray(results[8].value)) state.pullJobs = results[8].value;
+    if (results[9].status === 'fulfilled' && Array.isArray(results[9].value)) state.recipes = results[9].value;
+    if (results[10].status === 'fulfilled' && results[10].value) state.defaults = results[10].value;
 
     renderSidebar();
     renderTopbar();
@@ -687,6 +710,37 @@
       }
     } catch (_) {}
     return state.pool;
+  }
+
+  async function refreshRecipes() {
+    try {
+      const list = await api('GET', '/api/v1/recipes');
+      if (Array.isArray(list)) state.recipes = list;
+    } catch (_) {}
+  }
+
+  async function refreshDefaults() {
+    try {
+      const defs = await api('GET', '/api/v1/defaults');
+      if (defs) {
+        state.defaults = defs;
+        if (state.view === 'settings') {
+          const form = document.getElementById('defaults-config-form');
+          const busy = form && (form.contains(document.activeElement) || form.dataset.dirty === 'true');
+          if (!busy) renderWorkspace();
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function fetchRecordingStatus(vmName) {
+    try {
+      const st = await api('GET', `/api/v1/vms/${encodeURIComponent(vmName)}/record`);
+      if (st) {
+        state.recordingCache[vmName] = st;
+        if (state.view === 'vm' && state.selectedVM === vmName) renderTopbar();
+      }
+    } catch (_) {}
   }
 
   async function fetchGliffInfo(vmName) {
@@ -990,6 +1044,30 @@
         state.pool = msg.payload;
         renderSidebarHostMeter();
         patchStandbyUI();
+        return;
+      }
+
+      if (msg.type === 'defaults.updated' && msg.payload) {
+        state.defaults = msg.payload;
+        if (state.view === 'settings') {
+          const form = document.getElementById('defaults-config-form');
+          const busy = form && (form.contains(document.activeElement) || form.dataset.dirty === 'true');
+          if (!busy) renderWorkspace();
+        }
+        return;
+      }
+
+      if (msg.type === 'recipe.updated' || msg.type === 'recipe.deleted') {
+        refreshRecipes();
+        return;
+      }
+
+      if (msg.type === 'recording.updated' && msg.payload) {
+        const vmName = msg.vm || msg.payload.vm;
+        if (vmName) {
+          state.recordingCache[vmName] = msg.payload;
+          if (state.view === 'vm' && state.selectedVM === vmName) renderTopbar();
+        }
       }
     };
 
@@ -1097,6 +1175,7 @@
   function loadViewData() {
     if (state.view === 'vm' && state.selectedVM) {
       const targetVM = state.selectedVM;
+      fetchRecordingStatus(targetVM);
       if (state.vmTab === 'settings') {
         fetchSnapshots(targetVM).then(() => renderIfActiveTab(targetVM, 'settings'));
         fetchGliffInfo(targetVM);
@@ -1108,6 +1187,7 @@
       refreshTailscale();
       refreshSSHKeys();
       refreshPool();
+      refreshDefaults();
       refreshDoctor();
     }
   }
@@ -1356,22 +1436,30 @@
         <span class="topbar-live-metric mono hide-mobile" id="vm-topbar-metric" title="Host QEMU RSS memory &amp; CPU (${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)} allocated)">${esc(formatVMCompute(vm))}</span>
       `;
 
+      const rec = state.recordingCache[vm.name];
+      const isRecording = Boolean(rec && rec.active);
+
       right.innerHTML = `
         ${isRunning ? `
           <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Stream native desktop via Gliff">Control ▾</button>
+          <button type="button" class="btn ${isRecording ? 'btn-danger btn-recording-active' : ''} btn-sm" data-vm-record-toggle="${esc(vm.name)}" title="${isRecording ? 'Stop video recording' : 'Record VM display to MP4'}">
+            <span class="rec-dot ${isRecording ? 'pulsing' : ''}"></span>${isRecording ? 'Stop Rec' : 'Record'}
+          </button>
+          <button type="button" class="btn btn-sm" data-vm-screenshot="${esc(vm.name)}" title="Download live PNG screenshot">Screenshot</button>
           <button type="button" class="btn btn-sm" data-vm-act="restart" data-vm="${esc(vm.name)}" title="Reboot guest">Restart</button>
           <button type="button" class="btn btn-warn btn-sm" data-vm-act="stop" data-vm="${esc(vm.name)}" title="Graceful shutdown">Stop</button>
-          <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More power actions" title="More power actions">⋯</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More VM actions" title="More VM actions">⋯</button>
         ` : ''}
         ${isStarting || isStopping ? `
           <button type="button" class="btn btn-danger btn-sm" data-vm-act="force-stop" data-vm="${esc(vm.name)}" title="Immediately power off QEMU">Force stop</button>
         ` : ''}
         ${isPaused ? `
           <button type="button" class="btn btn-success btn-sm" data-vm-act="resume" data-vm="${esc(vm.name)}">Resume</button>
-          <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More power actions" title="More power actions">⋯</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More VM actions" title="More VM actions">⋯</button>
         ` : ''}
         ${isStopped ? `
           <button type="button" class="btn btn-success btn-sm" data-vm-act="start" data-vm="${esc(vm.name)}">▶ Start</button>
+          <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More VM actions" title="More VM actions">⋯</button>
         ` : ''}
       `;
       return;
@@ -3036,6 +3124,50 @@
           </details>
         </section>
 
+        <!-- Card 4: Hypervisor Defaults -->
+        <section class="panel" id="settings-card-defaults">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">Hypervisor Defaults</h3>
+              <p class="panel-sub">Host-wide network isolation, Tailscale SSH, and cloud-init defaults applied to new VMs.</p>
+            </div>
+          </div>
+
+          <form id="defaults-config-form" class="form-stack">
+            ${toggleRow({
+              id: 'def-isolate-net',
+              name: 'isolate_network',
+              title: 'Isolate guest networks',
+              desc: 'Block guest access to host LAN (RFC1918 and link-local ranges) by default',
+              checked: Boolean(state.defaults && state.defaults.isolate_network)
+            })}
+            ${toggleRow({
+              id: 'def-pure-ts-ssh',
+              name: 'pure_tailscale_ssh',
+              title: 'Pure Tailscale SSH',
+              desc: 'Disable host loopback SSH port forwarding and connect via Tailscale SSH only',
+              checked: Boolean(state.defaults && state.defaults.pure_tailscale_ssh)
+            })}
+            ${toggleRow({
+              id: 'def-no-accept-routes',
+              name: 'no_accept_routes',
+              title: "Don't accept Tailscale routes",
+              desc: 'Pass --accept-routes=false so guests cannot reach advertised subnet routes',
+              checked: Boolean(state.defaults && state.defaults.tailscale_accept_routes === false)
+            })}
+
+            <div class="field">
+              <label for="def-cloud-init">Default Cloud-Init / Setup Script (optional)</label>
+              <textarea class="textarea mono" id="def-cloud-init" name="default_cloud_init" rows="4"
+                placeholder="#cloud-config or #!/bin/bash...">${esc((state.defaults && state.defaults.default_cloud_init) || '')}</textarea>
+            </div>
+
+            <div class="panel-actions" style="justify-content:flex-end">
+              <button type="submit" class="btn btn-primary btn-sm" id="def-save-btn">Save Defaults</button>
+            </div>
+          </form>
+        </section>
+
         <!-- Compact 1-Line Host Health Strip -->
         <details class="health-strip" id="settings-card-health" ${openHealth ? 'open' : ''}>
           <summary>
@@ -3219,6 +3351,29 @@
     });
 
     // 3. SSH Keys handlers
+    const defForm = ws.querySelector('#defaults-config-form');
+    if (defForm) {
+      defForm.addEventListener('input', () => { defForm.dataset.dirty = 'true'; });
+      defForm.addEventListener('change', () => { defForm.dataset.dirty = 'true'; });
+      defForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const saveBtn = ws.querySelector('#def-save-btn');
+        withBusyButton(saveBtn, 'Saving...', async () => {
+          const payload = {
+            isolate_network: ws.querySelector('#def-isolate-net').checked,
+            pure_tailscale_ssh: ws.querySelector('#def-pure-ts-ssh').checked,
+            tailscale_accept_routes: !ws.querySelector('#def-no-accept-routes').checked,
+            default_cloud_init: ws.querySelector('#def-cloud-init').value
+          };
+          const updated = await api('PUT', '/api/v1/defaults', payload);
+          state.defaults = updated;
+          defForm.dataset.dirty = 'false';
+          toast('Hypervisor defaults saved', 'success');
+          renderWorkspace();
+        }, 'Save failed');
+      });
+    }
+
     const addForm = ws.querySelector('#ssh-key-add-form');
     if (addForm) {
       addForm.addEventListener('input', () => { addForm.dataset.dirty = 'true'; });
@@ -3458,8 +3613,11 @@
 
     let selectedMode = 'tiny';
     let selectedPreset = 'small';
+    let selectedRecipe = '';
     let nameTouched = false;
     const suggestedName = nextSuggestedVMName('tiny');
+    const defs = state.defaults || { isolate_network: false, pure_tailscale_ssh: false, tailscale_accept_routes: true, default_cloud_init: '' };
+    const recipes = Array.isArray(state.recipes) ? state.recipes : [];
 
     // Determine initial unified source value: base:<name> | iso:<name> | blank
     let initialSource = 'blank';
@@ -3484,6 +3642,17 @@
       busyText: 'Launching...',
       errPrefix: 'Launch failed',
       bodyHTML: `
+        ${recipes.length > 0 ? `
+          <div class="field" id="nv-recipes-wrap">
+            <label>Prebuilt Recipes</label>
+            <div class="recipe-pills" id="nv-recipe-pills">
+              ${recipes.map((r) => `
+                <button type="button" class="recipe-pill" data-recipe-name="${esc(r.name)}" title="${esc(r.description || r.title || r.name)}">${esc(r.title || r.name)}</button>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
+
         <div class="field">
           <label for="nv-name">Name</label>
           <input class="input mono" id="nv-name" name="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9._\\-]*" value="${esc(suggestedName)}" autocomplete="off">
@@ -3584,6 +3753,40 @@
             ${toggleRow({ name: 'auto_start', title: 'Auto-Start with Daemon', desc: 'Boot automatically when Omamox starts', checked: false })}
           </div>
         </details>
+
+        <details class="disclosure" id="nv-devbox-details">
+          <summary>
+            <span><span class="disclosure-caret">▸</span> Advanced / DevBox &amp; Setup Script</span>
+            <span class="hint-text">Cloud-init, Isolation, Tailscale SSH</span>
+          </summary>
+          <div class="disclosure-body">
+            <div class="field">
+              <label for="nv-cloud-init">Cloud-init / Setup Script (optional)</label>
+              <textarea class="textarea mono" id="nv-cloud-init" name="cloud_init" rows="4" placeholder="#cloud-config or #!/bin/bash...">${esc(defs.default_cloud_init || '')}</textarea>
+            </div>
+            ${toggleRow({
+              id: 'nv-isolate-net',
+              name: 'isolate_network',
+              title: 'Isolate guest network',
+              desc: 'Block guest access to host LAN (RFC1918 & link-local)',
+              checked: Boolean(defs.isolate_network)
+            })}
+            ${toggleRow({
+              id: 'nv-pure-ts-ssh',
+              name: 'pure_tailscale_ssh',
+              title: 'Pure Tailscale SSH',
+              desc: 'Disable host SSH port forwarding and use Tailscale SSH only',
+              checked: Boolean(defs.pure_tailscale_ssh)
+            })}
+            ${toggleRow({
+              id: 'nv-no-accept-routes',
+              name: 'no_accept_routes',
+              title: "Don't accept Tailscale routes",
+              desc: 'Pass --accept-routes=false inside the guest',
+              checked: defs.tailscale_accept_routes === false
+            })}
+          </div>
+        </details>
       `,
       onSubmit: async (form, fd) => {
         const name = String(fd.get('name') || '').trim();
@@ -3617,9 +3820,14 @@
 
         const tsEl = card.querySelector('#nv-tailscale');
         const tsChecked = Boolean(tsEl && tsEl.checked);
+        const cloudInitText = String(fd.get('cloud_init') || '').trim();
+        const isolateNet = Boolean(card.querySelector('#nv-isolate-net')?.checked);
+        const pureTSSSH = Boolean(card.querySelector('#nv-pure-ts-ssh')?.checked);
+        const noAcceptRoutes = Boolean(card.querySelector('#nv-no-accept-routes')?.checked);
 
         const payload = {
           name,
+          recipe: selectedRecipe || undefined,
           mode: selectedMode,
           tiny_mode: selectedMode === 'tiny',
           preset: selectedPreset,
@@ -3630,6 +3838,10 @@
           passwordless_login: card.querySelector('#nv-pwless').checked,
           tailscale: tsChecked,
           tailscale_ssh: tsChecked ? tsCfg.tailscale_ssh !== false : false,
+          isolate_network: isolateNet,
+          pure_tailscale_ssh: pureTSSSH,
+          tailscale_accept_routes: !noAcceptRoutes,
+          cloud_init: cloudInitText,
           auto_start: form.elements.auto_start.checked,
           start_now: true,
           ssh_public_key: String(fd.get('ssh_public_key') || '').trim(),
@@ -3696,16 +3908,64 @@
     }
 
     pfList = card.querySelector('#nv-pf-list');
-    card.querySelector('#nv-add-pf').addEventListener('click', () => {
+    const appendPortForwardRow = (pf = {}) => {
       const row = document.createElement('div');
       row.className = 'inline-row-item';
       row.innerHTML =
-        '<input class="input mono" type="number" placeholder="Host (8080)" data-pf-host>' +
-        '<input class="input mono" type="number" placeholder="Guest (80)" data-pf-guest>' +
-        '<select class="select mono" data-pf-proto><option value="tcp">tcp</option><option value="udp">udp</option></select>' +
+        `<input class="input mono" type="number" placeholder="Host (8080)" data-pf-host value="${pf.host_port ? esc(pf.host_port) : ''}">` +
+        `<input class="input mono" type="number" placeholder="Guest (80)" data-pf-guest value="${pf.guest_port ? esc(pf.guest_port) : ''}">` +
+        `<select class="select mono" data-pf-proto><option value="tcp"${pf.protocol !== 'udp' ? ' selected' : ''}>tcp</option><option value="udp"${pf.protocol === 'udp' ? ' selected' : ''}>udp</option></select>` +
         '<button type="button" class="btn btn-ghost btn-xs">✕</button>';
       row.querySelector('button').addEventListener('click', () => row.remove());
       pfList.appendChild(row);
+    };
+    card.querySelector('#nv-add-pf').addEventListener('click', () => appendPortForwardRow());
+
+    const cloudInitInput = card.querySelector('#nv-cloud-init');
+    const devboxDetails = card.querySelector('#nv-devbox-details');
+    card.querySelectorAll('#nv-recipe-pills [data-recipe-name]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const recName = btn.dataset.recipeName;
+        if (selectedRecipe === recName) {
+          selectedRecipe = '';
+          card.querySelectorAll('#nv-recipe-pills [data-recipe-name]').forEach((b) => b.classList.remove('selected'));
+          if (cloudInitInput) cloudInitInput.value = defs.default_cloud_init || '';
+          if (!nameTouched) nameInput.value = nextSuggestedVMName(selectedMode === 'full' ? 'omarchy' : 'tiny');
+          return;
+        }
+        const rec = recipes.find((r) => r.name === recName);
+        if (!rec) return;
+        selectedRecipe = rec.name;
+        card.querySelectorAll('#nv-recipe-pills [data-recipe-name]').forEach((b) => b.classList.toggle('selected', b === btn));
+        if (!nameTouched) {
+          nameInput.value = nextSuggestedVMName(rec.name);
+        }
+        if (rec.mode === 'tiny' || rec.mode === 'full') {
+          selectedMode = rec.mode;
+          card.querySelectorAll('#nv-mode-picker [data-mode]').forEach((b) => b.classList.toggle('selected', b.dataset.mode === selectedMode));
+        }
+        if (rec.preset) {
+          selectedPreset = rec.preset;
+          card.querySelectorAll('#nv-size-pills [data-preset]').forEach((b) => b.classList.toggle('selected', b.dataset.preset === selectedPreset));
+        }
+        if (rec.image) {
+          const srcSel = card.querySelector('#nv-source');
+          const optVal = `base:${rec.image}`;
+          if (srcSel && Array.from(srcSel.options).some((o) => o.value === optVal)) {
+            srcSel.value = optVal;
+          }
+        }
+        if (Array.isArray(rec.ports) && rec.ports.length > 0 && pfList) {
+          pfList.innerHTML = '';
+          rec.ports.forEach((pf) => appendPortForwardRow(pf));
+        }
+        if (cloudInitInput) {
+          cloudInitInput.value = rec.cloud_init || '';
+        }
+        if (devboxDetails && rec.cloud_init) {
+          devboxDetails.open = true;
+        }
+      });
     });
   }
 
@@ -3917,6 +4177,61 @@
   }
 
   // ---- Global Event Delegation & Keyboard Shortcuts ----
+  async function toggleVMRecording(vmName, btn) {
+    const cur = state.recordingCache[vmName];
+    const isActive = Boolean(cur && cur.active);
+    if (btn) btn.disabled = true;
+    try {
+      if (isActive) {
+        const st = await api('POST', `/api/v1/vms/${encodeURIComponent(vmName)}/record/stop`);
+        state.recordingCache[vmName] = st;
+        renderTopbar();
+        toast(`Saved recording: ${st.path || vmName + '.mp4'}`, 'success', 5500);
+      } else {
+        const st = await api('POST', `/api/v1/vms/${encodeURIComponent(vmName)}/record/start`, {});
+        state.recordingCache[vmName] = st;
+        renderTopbar();
+        toast(`Recording ${vmName}...`, 'info');
+      }
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      toast(`Recording failed: ${err.message}`, 'error');
+    }
+  }
+
+  async function captureVMScreenshot(vmName, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch(`/api/v1/vms/${encodeURIComponent(vmName)}/screenshot`, {
+        method: 'GET',
+        credentials: 'same-origin'
+      });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const data = await res.json();
+          if (data && data.error) msg = data.error;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const dlURL = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      a.href = dlURL;
+      a.download = `${vmName}-${stamp}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(dlURL), 1000);
+      toast(`Screenshot saved for ${vmName}`, 'success');
+    } catch (err) {
+      toast(`Screenshot failed: ${err.message}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   const ACTION_HANDLERS = {
     'new-vm': () => openNewVMModal(),
     'scratch-tiny': (el) => launchScratchTiny(el),
@@ -3975,6 +4290,18 @@
     if (moreMenu) {
       e.stopPropagation();
       return openVMMoreDropdown(moreMenu, moreMenu.dataset.vmMoreMenu);
+    }
+
+    const recBtn = e.target.closest('[data-vm-record-toggle]');
+    if (recBtn) {
+      e.stopPropagation();
+      return toggleVMRecording(recBtn.dataset.vmRecordToggle, recBtn);
+    }
+
+    const shotBtn = e.target.closest('[data-vm-screenshot]');
+    if (shotBtn) {
+      e.stopPropagation();
+      return captureVMScreenshot(shotBtn.dataset.vmScreenshot, shotBtn);
     }
 
     const openVM = e.target.closest('[data-open-vm]');

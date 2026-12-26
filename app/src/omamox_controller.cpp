@@ -1,0 +1,1050 @@
+#include "omamox_controller.h"
+
+#include <QClipboard>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QUrl>
+#include <algorithm>
+
+namespace omamox {
+
+namespace {
+
+QVariantList defaultPresetsList() {
+    auto mk = [](const QString& name, const QString& desc, int vcpus, int memMb, int diskGb) {
+        QVariantMap m;
+        m.insert(QStringLiteral("name"), name);
+        m.insert(QStringLiteral("description"), desc);
+        m.insert(QStringLiteral("vcpus"), vcpus);
+        m.insert(QStringLiteral("memory_mb"), memMb);
+        m.insert(QStringLiteral("disk_gb"), diskGb);
+        return m;
+    };
+    return {
+        mk(QStringLiteral("nano"), QStringLiteral("1 vCPU · 1 GB RAM · 20 GB"), 1, 1024, 20),
+        mk(QStringLiteral("small"), QStringLiteral("2 vCPU · 2 GB RAM · 30 GB"), 2, 2048, 30),
+        mk(QStringLiteral("medium"), QStringLiteral("4 vCPU · 4 GB RAM · 50 GB"), 4, 4096, 50),
+        mk(QStringLiteral("large"), QStringLiteral("8 vCPU · 8 GB RAM · 100 GB"), 8, 8192, 100),
+    };
+}
+
+QVariantMap defaultHostDefaults() {
+    QVariantMap m;
+    m.insert(QStringLiteral("isolate_network"), false);
+    m.insert(QStringLiteral("pure_tailscale_ssh"), false);
+    m.insert(QStringLiteral("tailscale_accept_routes"), true);
+    m.insert(QStringLiteral("default_cloud_init"), QString());
+    return m;
+}
+
+int vmStateSortRank(const QString& state) {
+    if (state == QLatin1String("running")) return 0;
+    if (state == QLatin1String("starting")) return 1;
+    if (state == QLatin1String("paused")) return 2;
+    if (state == QLatin1String("stopping")) return 3;
+    if (state == QLatin1String("error")) return 4;
+    return 5;
+}
+
+QString urlEncodeSegment(const QString& segment) {
+    return QString::fromUtf8(QUrl::toPercentEncoding(segment));
+}
+
+} // namespace
+
+OmamoxController::OmamoxController(const QString& hostsConfigPath, bool autoStartPolling, QObject* parent)
+    : QObject(parent)
+    , m_hostStore(hostsConfigPath)
+    , m_presets(defaultPresetsList())
+    , m_defaults(defaultHostDefaults()) {
+    applyTargetHost();
+
+    m_pollTimer.setInterval(3000);
+    connect(&m_pollTimer, &QTimer::timeout, this, &OmamoxController::pollTick);
+
+    m_toastTimer.setSingleShot(true);
+    m_toastTimer.setInterval(4200);
+    connect(&m_toastTimer, &QTimer::timeout, this, &OmamoxController::clearToast);
+
+    if (m_hostStore.isCorrupt()) {
+        showToast(m_hostStore.lastError(), true);
+    }
+
+    if (autoStartPolling) {
+        refreshAll();
+        m_pollTimer.start();
+    }
+}
+
+void OmamoxController::applyTargetHost() {
+    m_api.setTarget(m_hostStore.activeHost());
+}
+
+void OmamoxController::selectHost(const QString& id) {
+    if (id == m_hostStore.activeHostId()) {
+        return;
+    }
+    if (!m_hostStore.selectHost(id)) {
+        return;
+    }
+    if (!m_hostStore.save()) {
+        showToast(m_hostStore.lastError(), true);
+    }
+    applyTargetHost();
+
+    ++m_generation;
+    m_hostPollInFlight = false;
+    clearBusy();
+    m_connected = false;
+    m_connectionError.clear();
+    m_hostInfo.clear();
+    m_vms.clear();
+    m_selectedVmName.clear();
+    m_snapshots.clear();
+    m_images.clear();
+    m_recipes.clear();
+    m_pool.clear();
+    m_defaults = defaultHostDefaults();
+    m_defaultsSupported = true;
+    m_recording = false;
+    m_recordingPath.clear();
+
+    emit hostsChanged();
+    emit connectionChanged();
+    emit hostInfoChanged();
+    emit vmsChanged();
+    emit selectedVmChanged();
+    emit snapshotsChanged();
+    emit imagesChanged();
+    emit recipesChanged();
+    emit poolChanged();
+    emit defaultsChanged();
+    emit recordingChanged();
+
+    refreshAll();
+}
+
+void OmamoxController::addHost(const QString& name, const QString& url, const QString& token, bool useTailscaleSsh) {
+    const QString cleanUrl = url.trimmed();
+    if (cleanUrl.isEmpty()) {
+        showToast(QStringLiteral("Host URL is required"), true);
+        return;
+    }
+    const HostConfig added = m_hostStore.addRemoteHost(name, cleanUrl, token, useTailscaleSsh);
+    emit hostsChanged();
+    if (!m_hostStore.lastError().isEmpty()) {
+        showToast(m_hostStore.lastError(), true);
+    } else {
+        showToast(QStringLiteral("Added host %1").arg(added.name));
+    }
+    selectHost(added.id);
+}
+
+void OmamoxController::updateHost(const QString& id, const QString& name, const QString& url, const QString& token, bool useTailscaleSsh) {
+    if (!m_hostStore.updateHost(id, name, url, token, useTailscaleSsh)) {
+        showToast(QStringLiteral("Host not found"), true);
+        return;
+    }
+    emit hostsChanged();
+    if (id == m_hostStore.activeHostId()) {
+        applyTargetHost();
+        refreshAll();
+    }
+    if (!m_hostStore.lastError().isEmpty()) {
+        showToast(m_hostStore.lastError(), true);
+    } else {
+        showToast(QStringLiteral("Saved host %1").arg(name.trimmed()));
+    }
+}
+
+void OmamoxController::removeHost(const QString& id) {
+    const bool wasActive = (id == m_hostStore.activeHostId());
+    if (!m_hostStore.removeHost(id)) {
+        showToast(QStringLiteral("Cannot remove local host"), true);
+        return;
+    }
+    emit hostsChanged();
+    if (!m_hostStore.lastError().isEmpty()) {
+        showToast(m_hostStore.lastError(), true);
+    } else {
+        showToast(QStringLiteral("Removed host"));
+    }
+    if (wasActive) {
+        applyTargetHost();
+        ++m_generation;
+        m_hostPollInFlight = false;
+        clearBusy();
+        m_selectedVmName.clear();
+        emit selectedVmChanged();
+        refreshAll();
+    }
+}
+
+void OmamoxController::refreshAll() {
+    if (!m_connected) {
+        applyTargetHost();
+    }
+    const quint64 gen = m_generation;
+    setLoading(true);
+
+    fetchHostInfo(gen);
+    fetchVms(gen);
+    fetchImages(gen);
+    fetchPresets(gen);
+    fetchRecipes(gen);
+    fetchPool(gen);
+    fetchDefaults(gen);
+    if (!m_selectedVmName.isEmpty()) {
+        refreshSnapshots(m_selectedVmName);
+        refreshRecordStatus(m_selectedVmName);
+    }
+}
+
+void OmamoxController::pollTick() {
+    if (m_hostPollInFlight) {
+        return;
+    }
+    const quint64 gen = m_generation;
+    fetchHostInfo(gen);
+    fetchVms(gen);
+    fetchPool(gen);
+    if (!m_selectedVmName.isEmpty()) {
+        refreshRecordStatus(m_selectedVmName);
+    }
+}
+
+void OmamoxController::fetchHostInfo(quint64 gen) {
+    m_hostPollInFlight = true;
+    m_api.get(QStringLiteral("/api/v1/host"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        m_hostPollInFlight = false;
+        setLoading(false);
+
+        if (!resp.ok() || !resp.json.isObject()) {
+            const QString err = resp.error.isEmpty() ? QStringLiteral("Unable to reach daemon") : resp.error;
+            const bool changed = m_connected || m_connectionError != err;
+            m_connected = false;
+            m_connectionError = err;
+            if (changed) emit connectionChanged();
+            return;
+        }
+        const bool connChanged = !m_connected || !m_connectionError.isEmpty();
+        m_connected = true;
+        m_connectionError.clear();
+        if (connChanged) emit connectionChanged();
+
+        const QVariantMap info = resp.json.object().toVariantMap();
+        if (info != m_hostInfo) {
+            m_hostInfo = info;
+            emit hostInfoChanged();
+        }
+    });
+}
+
+void OmamoxController::fetchVms(quint64 gen) {
+    m_api.get(QStringLiteral("/api/v1/vms"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok() || !resp.json.isArray()) return;
+
+        QVariantList list;
+        const QJsonArray arr = resp.json.array();
+        for (const QJsonValue& v : arr) {
+            if (!v.isObject()) continue;
+            const QVariantMap vm = v.toObject().toVariantMap();
+            if (vm.value(QStringLiteral("pool_standby")).toBool()) {
+                continue;
+            }
+            list.append(vm);
+        }
+
+        std::sort(list.begin(), list.end(), [](const QVariant& a, const QVariant& b) {
+            const QVariantMap ma = a.toMap();
+            const QVariantMap mb = b.toMap();
+            const int ra = vmStateSortRank(ma.value(QStringLiteral("state")).toString());
+            const int rb = vmStateSortRank(mb.value(QStringLiteral("state")).toString());
+            if (ra != rb) return ra < rb;
+            return ma.value(QStringLiteral("name")).toString() < mb.value(QStringLiteral("name")).toString();
+        });
+
+        if (list == m_vms) {
+            return;
+        }
+        const QVariantMap prevSelected = selectedVm();
+        m_vms = list;
+        emit vmsChanged();
+
+        bool selChanged = false;
+        if (!m_selectedVmName.isEmpty() && findVmByName(m_selectedVmName).isEmpty()) {
+            m_selectedVmName.clear();
+            if (!m_snapshots.isEmpty()) {
+                m_snapshots.clear();
+                emit snapshotsChanged();
+            }
+            selChanged = true;
+        } else if (selectedVm() != prevSelected) {
+            selChanged = true;
+        }
+        if (selChanged) {
+            emit selectedVmChanged();
+        }
+    });
+}
+
+void OmamoxController::fetchImages(quint64 gen) {
+    m_api.get(QStringLiteral("/api/v1/images"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok() || !resp.json.isArray()) return;
+
+        QVariantList list;
+        for (const QJsonValue& v : resp.json.array()) {
+            if (v.isObject()) {
+                list.append(v.toObject().toVariantMap());
+            }
+        }
+        if (list != m_images) {
+            m_images = list;
+            emit imagesChanged();
+        }
+    });
+}
+
+void OmamoxController::fetchPresets(quint64 gen) {
+    m_api.get(QStringLiteral("/api/v1/presets"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok() || !resp.json.isArray()) return;
+
+        QVariantList list;
+        for (const QJsonValue& v : resp.json.array()) {
+            if (v.isObject()) {
+                list.append(v.toObject().toVariantMap());
+            }
+        }
+        if (!list.isEmpty() && list != m_presets) {
+            m_presets = list;
+            emit presetsChanged();
+        }
+    });
+}
+
+void OmamoxController::fetchRecipes(quint64 gen) {
+    m_api.get(QStringLiteral("/api/v1/recipes"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok() || !resp.json.isArray()) {
+            if (resp.status == 404 && !m_recipes.isEmpty()) {
+                m_recipes.clear();
+                emit recipesChanged();
+            }
+            return;
+        }
+        QVariantList list;
+        for (const QJsonValue& v : resp.json.array()) {
+            if (v.isObject()) {
+                list.append(v.toObject().toVariantMap());
+            }
+        }
+        if (list != m_recipes) {
+            m_recipes = list;
+            emit recipesChanged();
+        }
+    });
+}
+
+void OmamoxController::fetchPool(quint64 gen) {
+    m_api.get(QStringLiteral("/api/v1/pool"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok() || !resp.json.isObject()) return;
+        const QVariantMap pool = resp.json.object().toVariantMap();
+        if (pool != m_pool) {
+            m_pool = pool;
+            emit poolChanged();
+        }
+    });
+}
+
+void OmamoxController::fetchDefaults(quint64 gen) {
+    m_api.get(QStringLiteral("/api/v1/defaults"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (resp.status == 404) {
+            const QVariantMap fallback = defaultHostDefaults();
+            if (m_defaultsSupported || m_defaults != fallback) {
+                m_defaultsSupported = false;
+                m_defaults = fallback;
+                emit defaultsChanged();
+            }
+            return;
+        }
+        if (!resp.ok() || !resp.json.isObject()) return;
+        const QVariantMap next = resp.json.object().toVariantMap();
+        if (!m_defaultsSupported || m_defaults != next) {
+            m_defaultsSupported = true;
+            m_defaults = next;
+            emit defaultsChanged();
+        }
+    });
+}
+
+QVariantMap OmamoxController::findVmByName(const QString& name) const {
+    for (const QVariant& item : m_vms) {
+        const QVariantMap vm = item.toMap();
+        if (vm.value(QStringLiteral("name")).toString() == name) {
+            return vm;
+        }
+    }
+    return {};
+}
+
+QVariantMap OmamoxController::selectedVm() const {
+    return m_selectedVmName.isEmpty() ? QVariantMap{} : findVmByName(m_selectedVmName);
+}
+
+QVariantList OmamoxController::baseTemplates() const {
+    QVariantList out;
+    for (const QVariant& item : m_images) {
+        const QVariantMap img = item.toMap();
+        if (img.value(QStringLiteral("kind")).toString() != QLatin1String("iso")) {
+            out.append(img);
+        }
+    }
+    return out;
+}
+
+QVariantList OmamoxController::installerIsos() const {
+    QVariantList out;
+    for (const QVariant& item : m_images) {
+        const QVariantMap img = item.toMap();
+        if (img.value(QStringLiteral("kind")).toString() == QLatin1String("iso")) {
+            out.append(img);
+        }
+    }
+    return out;
+}
+
+void OmamoxController::selectVm(const QString& name) {
+    if (m_selectedVmName == name) {
+        return;
+    }
+    m_selectedVmName = name;
+    m_snapshots.clear();
+    m_recording = false;
+    m_recordingPath.clear();
+    emit selectedVmChanged();
+    emit snapshotsChanged();
+    emit recordingChanged();
+
+    if (!name.isEmpty()) {
+        refreshSnapshots(name);
+        refreshRecordStatus(name);
+    }
+}
+
+void OmamoxController::createVm(const QVariantMap& params) {
+    QJsonObject payload;
+    const QString name = params.value(QStringLiteral("name")).toString().trimmed();
+    if (!name.isEmpty()) {
+        payload.insert(QStringLiteral("name"), name);
+    }
+
+    const QString sourceKind = params.value(QStringLiteral("sourceKind")).toString();
+    const QString image = params.value(QStringLiteral("image")).toString().trimmed();
+    const QString iso = params.value(QStringLiteral("iso")).toString().trimmed();
+    if (sourceKind == QLatin1String("iso") || (!iso.isEmpty() && image.isEmpty())) {
+        if (!iso.isEmpty()) {
+            payload.insert(QStringLiteral("iso"), iso);
+        }
+    } else if (!image.isEmpty()) {
+        payload.insert(QStringLiteral("image"), image);
+    }
+
+    const QString mode = params.value(QStringLiteral("mode"), QStringLiteral("tiny")).toString();
+    payload.insert(QStringLiteral("mode"), mode);
+    payload.insert(QStringLiteral("tiny_mode"), mode == QLatin1String("tiny"));
+    payload.insert(QStringLiteral("preset"), params.value(QStringLiteral("preset"), QStringLiteral("small")).toString());
+
+    if (params.contains(QStringLiteral("uefi"))) {
+        payload.insert(QStringLiteral("uefi"), params.value(QStringLiteral("uefi")).toBool());
+    }
+    const QString username = params.value(QStringLiteral("username")).toString().trimmed();
+    if (!username.isEmpty()) {
+        payload.insert(QStringLiteral("username"), username);
+    }
+    const QString password = params.value(QStringLiteral("password")).toString();
+    if (!password.isEmpty()) {
+        payload.insert(QStringLiteral("password"), password);
+    }
+    payload.insert(QStringLiteral("ephemeral"), params.value(QStringLiteral("ephemeral"), false).toBool());
+    payload.insert(QStringLiteral("start_now"), params.value(QStringLiteral("startNow"), true).toBool());
+
+    if (params.contains(QStringLiteral("isolateNetwork"))) {
+        payload.insert(QStringLiteral("isolate_network"), params.value(QStringLiteral("isolateNetwork")).toBool());
+    }
+    if (params.contains(QStringLiteral("pureTailscaleSsh"))) {
+        payload.insert(QStringLiteral("pure_tailscale_ssh"), params.value(QStringLiteral("pureTailscaleSsh")).toBool());
+    }
+    if (params.contains(QStringLiteral("tailscaleAcceptRoutes"))) {
+        payload.insert(QStringLiteral("tailscale_accept_routes"), params.value(QStringLiteral("tailscaleAcceptRoutes")).toBool());
+    }
+    const QString tsKey = params.value(QStringLiteral("tailscaleAuthKey")).toString().trimmed();
+    if (!tsKey.isEmpty()) {
+        payload.insert(QStringLiteral("tailscale"), true);
+        payload.insert(QStringLiteral("tailscale_auth_key"), tsKey);
+    }
+    const QString cloudInit = params.value(QStringLiteral("cloudInit")).toString();
+    if (!cloudInit.trimmed().isEmpty()) {
+        payload.insert(QStringLiteral("cloud_init"), cloudInit);
+    }
+    const QVariantList ports = params.value(QStringLiteral("portForwards")).toList();
+    if (!ports.isEmpty()) {
+        QJsonArray arr;
+        for (const QVariant& item : ports) {
+            arr.append(QJsonObject::fromVariantMap(item.toMap()));
+        }
+        payload.insert(QStringLiteral("port_forwards"), arr);
+    }
+
+    const QString busyLabel = QStringLiteral("Creating VM…");
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    m_api.postJson(QStringLiteral("/api/v1/vms"), payload, [this, gen, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Create VM failed: %1").arg(resp.error), true);
+            return;
+        }
+        const QString createdName = resp.json.object().value(QStringLiteral("name")).toString();
+        showToast(QStringLiteral("Created %1").arg(createdName));
+        fetchVms(gen);
+        if (!createdName.isEmpty()) {
+            selectVm(createdName);
+            emit vmCreated(createdName);
+        }
+    }, 60000);
+}
+
+void OmamoxController::postVmAction(const QString& name,
+                                    const QString& action,
+                                    const QString& busyLabel,
+                                    const QString& doneVerb,
+                                    const QJsonObject& body,
+                                    int timeoutMs) {
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    const QString path = QStringLiteral("/api/v1/vms/%1/%2").arg(urlEncodeSegment(name), action);
+    m_api.postJson(path, body, [this, gen, name, busyLabel, doneVerb](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("%1 failed: %2").arg(doneVerb, resp.error), true);
+            return;
+        }
+        showToast(QStringLiteral("%1 %2").arg(doneVerb, name));
+        fetchVms(gen);
+    }, timeoutMs);
+}
+
+void OmamoxController::startVm(const QString& name) {
+    postVmAction(name, QStringLiteral("start"), QStringLiteral("Starting %1…").arg(name), QStringLiteral("Started"));
+}
+
+void OmamoxController::stopVm(const QString& name, bool force) {
+    QJsonObject body;
+    if (force) body.insert(QStringLiteral("force"), true);
+    postVmAction(name,
+                 QStringLiteral("stop"),
+                 force ? QStringLiteral("Force stopping %1…").arg(name) : QStringLiteral("Stopping %1…").arg(name),
+                 QStringLiteral("Stopped"),
+                 body);
+}
+
+void OmamoxController::restartVm(const QString& name) {
+    postVmAction(name, QStringLiteral("restart"), QStringLiteral("Restarting %1…").arg(name), QStringLiteral("Restarted"));
+}
+
+void OmamoxController::pauseVm(const QString& name) {
+    postVmAction(name, QStringLiteral("pause"), QStringLiteral("Pausing %1…").arg(name), QStringLiteral("Paused"), {}, 15000);
+}
+
+void OmamoxController::resumeVm(const QString& name) {
+    postVmAction(name, QStringLiteral("resume"), QStringLiteral("Resuming %1…").arg(name), QStringLiteral("Resumed"), {}, 15000);
+}
+
+void OmamoxController::deleteVm(const QString& name, bool force) {
+    const QString busyLabel = QStringLiteral("Deleting %1…").arg(name);
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    const QString path = QStringLiteral("/api/v1/vms/%1%2")
+        .arg(urlEncodeSegment(name), force ? QStringLiteral("?force=true") : QString());
+    m_api.del(path, [this, gen, name, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Delete failed: %1").arg(resp.error), true);
+            return;
+        }
+        if (m_selectedVmName == name) {
+            selectVm(QString());
+        }
+        emit vmDeleted(name);
+        showToast(QStringLiteral("Deleted %1").arg(name));
+        fetchVms(gen);
+    }, 30000);
+}
+
+void OmamoxController::sealVm(const QString& name, const QString& imageName, const QString& description) {
+    if (imageName.trimmed().isEmpty()) {
+        showToast(QStringLiteral("Template name is required"), true);
+        return;
+    }
+    const QString busyLabel = QStringLiteral("Saving %1 as template…").arg(name);
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    QJsonObject body;
+    body.insert(QStringLiteral("image_name"), imageName.trimmed());
+    if (!description.trimmed().isEmpty()) {
+        body.insert(QStringLiteral("description"), description.trimmed());
+    }
+    body.insert(QStringLiteral("tiny_ready"), true);
+
+    m_api.postJson(QStringLiteral("/api/v1/vms/%1/seal").arg(urlEncodeSegment(name)), body, [this, gen, imageName, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Save as template failed: %1").arg(resp.error), true);
+            return;
+        }
+        showToast(QStringLiteral("Saved template %1").arg(imageName.trimmed()));
+        fetchImages(gen);
+        fetchVms(gen);
+    }, 180000);
+}
+
+void OmamoxController::launchControl(const QString& name, bool headless) {
+    const HostConfig host = m_hostStore.activeHost();
+    const QVariantMap vm = findVmByName(name);
+
+    if (!host.isLocal) {
+        const VmSshTarget target = vmSshTarget(vm);
+        if (target.tailscaleHost.isEmpty()) {
+            showToast(QStringLiteral("Remote VM %1 has no Tailscale address yet").arg(name), true);
+            return;
+        }
+        QStringList args;
+        if (headless) {
+            args << QStringLiteral("--headless");
+        }
+        args << QStringLiteral("%1@%2").arg(target.user, target.tailscaleHost);
+        if (QProcess::startDetached(QStringLiteral("gliff"), args)) {
+            showToast(QStringLiteral("Launching Control for %1").arg(name));
+        } else {
+            showToast(QStringLiteral("Could not launch gliff — is gliff installed?"), true);
+        }
+        return;
+    }
+
+    QJsonObject body;
+    body.insert(QStringLiteral("headless"), headless);
+    const quint64 gen = m_generation;
+    m_api.postJson(QStringLiteral("/api/v1/vms/%1/gliff").arg(urlEncodeSegment(name)), body, [this, gen, name](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Control launch failed: %1").arg(resp.error), true);
+            return;
+        }
+        const QJsonObject obj = resp.json.object();
+        if (!obj.value(QStringLiteral("gliff_available")).toBool(true)) {
+            const QString cmd = obj.value(QStringLiteral("command")).toString();
+            showToast(cmd.isEmpty() ? QStringLiteral("gliff is not installed on this host")
+                                    : QStringLiteral("gliff not found. Run: %1").arg(cmd), true);
+            return;
+        }
+        showToast(QStringLiteral("Control opened for %1").arg(name));
+    });
+}
+
+void OmamoxController::refreshRecordStatus(const QString& name) {
+    const quint64 gen = m_generation;
+    m_api.get(QStringLiteral("/api/v1/vms/%1/record").arg(urlEncodeSegment(name)), [this, gen, name](const ApiResponse& resp) {
+        if (gen != m_generation || m_selectedVmName != name) return;
+        if (!resp.ok() || !resp.json.isObject()) {
+            if (m_recording) {
+                m_recording = false;
+                m_recordingPath.clear();
+                emit recordingChanged();
+            }
+            return;
+        }
+        const QJsonObject obj = resp.json.object();
+        const bool rec = obj.value(QStringLiteral("recording")).toBool(obj.value(QStringLiteral("active")).toBool(false));
+        const QString path = obj.value(QStringLiteral("path")).toString(obj.value(QStringLiteral("output")).toString());
+        if (rec != m_recording || path != m_recordingPath) {
+            m_recording = rec;
+            m_recordingPath = path;
+            emit recordingChanged();
+        }
+    });
+}
+
+void OmamoxController::toggleRecording(const QString& name) {
+    const quint64 gen = m_generation;
+    const bool stopping = m_recording;
+    const QString endpoint = stopping
+        ? QStringLiteral("/api/v1/vms/%1/record/stop").arg(urlEncodeSegment(name))
+        : QStringLiteral("/api/v1/vms/%1/record/start").arg(urlEncodeSegment(name));
+
+    const QString busyLabel = stopping ? QStringLiteral("Stopping recording…") : QStringLiteral("Starting recording…");
+    beginBusy(busyLabel);
+    m_api.postJson(endpoint, {}, [this, gen, name, stopping, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Recording failed: %1").arg(resp.error), true);
+            return;
+        }
+        const QJsonObject obj = resp.json.object();
+        m_recording = !stopping;
+        m_recordingPath = obj.value(QStringLiteral("path")).toString(obj.value(QStringLiteral("output")).toString());
+        emit recordingChanged();
+        if (stopping) {
+            showToast(m_recordingPath.isEmpty()
+                ? QStringLiteral("Recording saved")
+                : QStringLiteral("Saved recording: %1").arg(m_recordingPath));
+        } else {
+            showToast(QStringLiteral("Recording %1…").arg(name));
+        }
+    }, 30000);
+}
+
+void OmamoxController::takeScreenshot(const QString& name) {
+    const QString busyLabel = QStringLiteral("Capturing screenshot…");
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    m_api.get(QStringLiteral("/api/v1/vms/%1/screenshot").arg(urlEncodeSegment(name)), [this, gen, name, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok() || resp.raw.isEmpty()) {
+            showToast(QStringLiteral("Screenshot failed: %1").arg(resp.error.isEmpty() ? QStringLiteral("empty image") : resp.error), true);
+            return;
+        }
+        QString ext = QStringLiteral("png");
+        if (resp.contentType.contains(QStringLiteral("ppm"), Qt::CaseInsensitive) || resp.raw.startsWith("P6")) {
+            ext = QStringLiteral("ppm");
+        } else if (resp.contentType.contains(QStringLiteral("jpeg"), Qt::CaseInsensitive)) {
+            ext = QStringLiteral("jpg");
+        }
+        QString dir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+        if (dir.isEmpty() || !QDir(dir).exists()) {
+            dir = QDir::tempPath();
+        }
+        const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+        const QString filePath = QDir(dir).filePath(QStringLiteral("omamox-%1-%2.%3").arg(name, ts, ext));
+        QFile f(filePath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            showToast(QStringLiteral("Failed to write %1").arg(filePath), true);
+            return;
+        }
+        f.write(resp.raw);
+        f.close();
+        showToast(QStringLiteral("Screenshot saved to %1").arg(filePath));
+    }, 20000);
+}
+
+void OmamoxController::refreshSnapshots(const QString& vmName) {
+    const quint64 gen = m_generation;
+    m_api.get(QStringLiteral("/api/v1/vms/%1/snapshots").arg(urlEncodeSegment(vmName)), [this, gen, vmName](const ApiResponse& resp) {
+        if (gen != m_generation || m_selectedVmName != vmName) return;
+        if (!resp.ok() || !resp.json.isArray()) return;
+        QVariantList list;
+        for (const QJsonValue& v : resp.json.array()) {
+            if (v.isObject()) list.append(v.toObject().toVariantMap());
+        }
+        if (list != m_snapshots) {
+            m_snapshots = list;
+            emit snapshotsChanged();
+        }
+    });
+}
+
+void OmamoxController::createSnapshot(const QString& vmName, const QString& snapName) {
+    const QString busyLabel = QStringLiteral("Creating snapshot…");
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    QJsonObject body;
+    if (!snapName.trimmed().isEmpty()) {
+        body.insert(QStringLiteral("name"), snapName.trimmed());
+    }
+    m_api.postJson(QStringLiteral("/api/v1/vms/%1/snapshots").arg(urlEncodeSegment(vmName)), body, [this, gen, vmName, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Snapshot failed: %1").arg(resp.error), true);
+            return;
+        }
+        const QString created = resp.json.object().value(QStringLiteral("name")).toString();
+        showToast(QStringLiteral("Created snapshot %1").arg(created));
+        refreshSnapshots(vmName);
+    }, 60000);
+}
+
+void OmamoxController::restoreSnapshot(const QString& vmName, const QString& snapName) {
+    const QString busyLabel = QStringLiteral("Restoring %1…").arg(snapName);
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    m_api.postJson(QStringLiteral("/api/v1/vms/%1/snapshots/%2/restore").arg(urlEncodeSegment(vmName), urlEncodeSegment(snapName)),
+                   {}, [this, gen, vmName, snapName, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Restore failed: %1").arg(resp.error), true);
+            return;
+        }
+        showToast(QStringLiteral("Restored %1").arg(snapName));
+        fetchVms(gen);
+        refreshSnapshots(vmName);
+    }, 60000);
+}
+
+void OmamoxController::deleteSnapshot(const QString& vmName, const QString& snapName) {
+    const QString busyLabel = QStringLiteral("Deleting snapshot…");
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    m_api.del(QStringLiteral("/api/v1/vms/%1/snapshots/%2").arg(urlEncodeSegment(vmName), urlEncodeSegment(snapName)),
+              [this, gen, vmName, snapName, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Delete snapshot failed: %1").arg(resp.error), true);
+            return;
+        }
+        showToast(QStringLiteral("Deleted snapshot %1").arg(snapName));
+        refreshSnapshots(vmName);
+    });
+}
+
+void OmamoxController::deleteImage(const QString& name) {
+    const QString busyLabel = QStringLiteral("Deleting template %1…").arg(name);
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    m_api.del(QStringLiteral("/api/v1/images/%1").arg(urlEncodeSegment(name)), [this, gen, name, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Delete template failed: %1").arg(resp.error), true);
+            return;
+        }
+        showToast(QStringLiteral("Deleted template %1").arg(name));
+        fetchImages(gen);
+    });
+}
+
+void OmamoxController::saveDefaults(const QVariantMap& newDefaults) {
+    QJsonObject body;
+    body.insert(QStringLiteral("isolate_network"), newDefaults.value(QStringLiteral("isolate_network")).toBool());
+    body.insert(QStringLiteral("pure_tailscale_ssh"), newDefaults.value(QStringLiteral("pure_tailscale_ssh")).toBool());
+    body.insert(QStringLiteral("tailscale_accept_routes"), newDefaults.value(QStringLiteral("tailscale_accept_routes"), true).toBool());
+    body.insert(QStringLiteral("default_cloud_init"), newDefaults.value(QStringLiteral("default_cloud_init")).toString());
+
+    const QString busyLabel = QStringLiteral("Saving hypervisor defaults…");
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    m_api.putJson(QStringLiteral("/api/v1/defaults"), body, [this, gen, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Save defaults failed: %1").arg(resp.error), true);
+            return;
+        }
+        m_defaults = resp.json.object().toVariantMap();
+        m_defaultsSupported = true;
+        emit defaultsChanged();
+        showToast(QStringLiteral("Saved hypervisor defaults"));
+    });
+}
+
+void OmamoxController::setPoolTarget(int target, const QString& image) {
+    QJsonObject body;
+    body.insert(QStringLiteral("target"), target);
+    if (!image.trimmed().isEmpty()) {
+        body.insert(QStringLiteral("image"), image.trimmed());
+    }
+    const quint64 gen = m_generation;
+    m_api.putJson(QStringLiteral("/api/v1/pool"), body, [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Standby pool update failed: %1").arg(resp.error), true);
+            return;
+        }
+        m_pool = resp.json.object().toVariantMap();
+        emit poolChanged();
+        showToast(QStringLiteral("Updated warm standby pool"));
+    });
+}
+
+void OmamoxController::copyToClipboard(const QString& text) {
+    if (auto* cb = QGuiApplication::clipboard()) {
+        cb->setText(text);
+        showToast(QStringLiteral("Copied to clipboard"));
+    }
+}
+
+void OmamoxController::clearToast() {
+    if (!m_toastMessage.isEmpty()) {
+        m_toastMessage.clear();
+        m_toastIsError = false;
+        emit toastChanged();
+    }
+}
+
+void OmamoxController::showToast(const QString& msg, bool isError) {
+    m_toastMessage = msg;
+    m_toastIsError = isError;
+    emit toastChanged();
+    m_toastTimer.start();
+}
+
+void OmamoxController::setLoading(bool loading) {
+    if (m_loading != loading) {
+        m_loading = loading;
+        emit loadingChanged();
+    }
+}
+
+void OmamoxController::beginBusy(const QString& action) {
+    m_busyActions.append(action);
+    if (m_busyAction != action) {
+        m_busyAction = action;
+        emit busyActionChanged();
+    }
+}
+
+void OmamoxController::endBusy(const QString& action) {
+    const qsizetype idx = m_busyActions.lastIndexOf(action);
+    if (idx >= 0) {
+        m_busyActions.removeAt(idx);
+    } else if (!m_busyActions.isEmpty()) {
+        m_busyActions.removeLast();
+    }
+    const QString next = m_busyActions.isEmpty() ? QString() : m_busyActions.last();
+    if (m_busyAction != next) {
+        m_busyAction = next;
+        emit busyActionChanged();
+    }
+}
+
+void OmamoxController::clearBusy() {
+    m_busyActions.clear();
+    if (!m_busyAction.isEmpty()) {
+        m_busyAction.clear();
+        emit busyActionChanged();
+    }
+}
+
+QString OmamoxController::localSshConfigPath() const {
+    const QString dataDir = qEnvironmentVariable("OMAMOX_DATA_DIR").trimmed();
+    const QString base = dataDir.isEmpty()
+        ? QDir::home().filePath(QStringLiteral(".local/share/omamox"))
+        : dataDir;
+    return QDir(base).filePath(QStringLiteral("ssh_config"));
+}
+
+OmamoxController::VmSshTarget OmamoxController::vmSshTarget(const QVariantMap& vm) const {
+    const HostConfig host = m_hostStore.activeHost();
+    VmSshTarget t;
+    t.user = vm.value(QStringLiteral("username"), QStringLiteral("omarchy")).toString();
+    const QString tsDns = vm.value(QStringLiteral("tailscale_dns")).toString().trimmed();
+    const QString tsIp = vm.value(QStringLiteral("tailscale_ip")).toString().trimmed();
+    t.tailscaleHost = !tsDns.isEmpty() ? tsDns : tsIp;
+    const bool pureTs = vm.value(QStringLiteral("pure_tailscale_ssh")).toBool();
+    t.useTailscale = !host.isLocal || pureTs;
+    t.useTailscaleSsh = host.useTailscaleSsh || pureTs;
+    return t;
+}
+
+QString OmamoxController::sshCommandForVm(const QVariantMap& vm) const {
+    const VmSshTarget t = vmSshTarget(vm);
+    if (t.useTailscale && !t.tailscaleHost.isEmpty()) {
+        return t.useTailscaleSsh
+            ? QStringLiteral("tailscale ssh %1@%2").arg(t.user, t.tailscaleHost)
+            : QStringLiteral("ssh %1@%2").arg(t.user, t.tailscaleHost);
+    }
+    const QString name = vm.value(QStringLiteral("name")).toString();
+    return QStringLiteral("ssh -F %1 omamox-%2").arg(localSshConfigPath(), name);
+}
+
+QString OmamoxController::gliffCommandForVm(const QVariantMap& vm) const {
+    const VmSshTarget t = vmSshTarget(vm);
+    if (t.useTailscale && !t.tailscaleHost.isEmpty()) {
+        return QStringLiteral("gliff %1@%2").arg(t.user, t.tailscaleHost);
+    }
+    const QString name = vm.value(QStringLiteral("name")).toString();
+    return QStringLiteral("omamox control %1").arg(name);
+}
+
+QVariantMap OmamoxController::terminalCommand(const QString& vmName, const QString& mode) const {
+    QVariantMap out;
+    if (mode == QLatin1String("serial")) {
+        out.insert(QStringLiteral("program"), QStringLiteral("omamox"));
+        out.insert(QStringLiteral("args"), QStringList{QStringLiteral("ssh"), QStringLiteral("--serial"), vmName});
+        return out;
+    }
+
+    const VmSshTarget t = vmSshTarget(findVmByName(vmName));
+    if (t.useTailscale) {
+        if (t.tailscaleHost.isEmpty()) {
+            out.insert(QStringLiteral("error"), QStringLiteral("Waiting for Tailscale DNS/IP on %1").arg(vmName));
+            return out;
+        }
+        if (t.useTailscaleSsh) {
+            out.insert(QStringLiteral("program"), QStringLiteral("tailscale"));
+            out.insert(QStringLiteral("args"), QStringList{QStringLiteral("ssh"), QStringLiteral("%1@%2").arg(t.user, t.tailscaleHost)});
+            return out;
+        }
+        out.insert(QStringLiteral("program"), QStringLiteral("ssh"));
+        out.insert(QStringLiteral("args"), QStringList{
+            QStringLiteral("-tt"),
+            QStringLiteral("-o"), QStringLiteral("ConnectTimeout=8"),
+            QStringLiteral("-o"), QStringLiteral("ServerAliveInterval=15"),
+            QStringLiteral("-o"), QStringLiteral("StrictHostKeyChecking=accept-new"),
+            QStringLiteral("%1@%2").arg(t.user, t.tailscaleHost),
+        });
+        return out;
+    }
+
+    QStringList args{QStringLiteral("-tt")};
+    const QString sshCfg = localSshConfigPath();
+    if (QFileInfo::exists(sshCfg)) {
+        args << QStringLiteral("-F") << sshCfg;
+    }
+    args << QStringLiteral("-o") << QStringLiteral("ConnectTimeout=5")
+         << QStringLiteral("-o") << QStringLiteral("ServerAliveInterval=15")
+         << QStringLiteral("-o") << QStringLiteral("ServerAliveCountMax=3")
+         << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
+         << QStringLiteral("-o") << QStringLiteral("UserKnownHostsFile=/dev/null")
+         << QStringLiteral("omamox-%1").arg(vmName);
+
+    out.insert(QStringLiteral("program"), QStringLiteral("ssh"));
+    out.insert(QStringLiteral("args"), args);
+    return out;
+}
+
+QString OmamoxController::formatBytes(double bytes) const {
+    if (bytes <= 0.0) return QStringLiteral("0 B");
+    static const char* kUnits[] = {"B", "KB", "MB", "GB", "TB"};
+    int unit = 0;
+    double val = bytes;
+    while (val >= 1024.0 && unit < 4) {
+        val /= 1024.0;
+        ++unit;
+    }
+    return QStringLiteral("%1 %2").arg(val >= 10.0 || unit == 0 ? QString::number(val, 'f', 0)
+                                                               : QString::number(val, 'f', 1),
+                                       QLatin1String(kUnits[unit]));
+}
+
+} // namespace omamox

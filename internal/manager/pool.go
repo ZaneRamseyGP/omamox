@@ -16,6 +16,7 @@ import (
 	"omamox/internal/config"
 	"omamox/internal/model"
 	"omamox/internal/qemu"
+	"omamox/internal/recipes"
 )
 
 const (
@@ -821,34 +822,46 @@ func (m *Manager) guestSetTime(sockPath string, timeout time.Duration) error {
 }
 
 type validatedCreateSpec struct {
-	name         string
-	image        string
-	iso          string
-	mode         string
-	tinyMode     bool
-	preset       string
-	vcpus        int
-	memMB        int
-	diskGB       int
-	uefi         bool
-	netMode      string
-	bridgeName   string
-	username     string
-	password     string
-	passwordless bool
-	tsEnabled    bool
-	tsSSH        bool
-	tsTags       string
-	tsAuthKey    string
-	storedPubKey string
-	portForwards []model.PortForward
-	shares       []model.ShareMount
-	autoStart    bool
-	startNow     bool
-	ephemeral    bool
-	gpuAccel     bool
-	notes        string
-	explicitDisk int
+	name             string
+	image            string
+	iso              string
+	mode             string
+	tinyMode         bool
+	preset           string
+	vcpus            int
+	memMB            int
+	diskGB           int
+	uefi             bool
+	netMode          string
+	bridgeName       string
+	username         string
+	password         string
+	passwordless     bool
+	tsEnabled        bool
+	tsSSH            bool
+	tsTags           string
+	tsAuthKey        string
+	isolateNetwork   bool
+	pureTailscaleSSH bool
+	noSSHForward     bool
+	tsAcceptRoutes   *bool
+	cloudInit        string
+	cloudInitKind    string
+	storedPubKey     string
+	portForwards     []model.PortForward
+	shares           []model.ShareMount
+	autoStart        bool
+	startNow         bool
+	ephemeral        bool
+	gpuAccel         bool
+	windows          bool
+	tpm              bool
+	secureBoot       bool
+	virtIOWinISO     string
+	pciDevices       []string
+	lookingGlassMB   int
+	notes            string
+	explicitDisk     int
 }
 
 func (m *Manager) generateUniqueScratchName() string {
@@ -866,7 +879,88 @@ func (m *Manager) generateUniqueScratchName() string {
 	return fmt.Sprintf("scratch-%04x", time.Now().UnixNano()&0xffff)
 }
 
+func looksLikeRawRecipe(s string) bool {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(s), "\xef\xbb\xbf")
+	return strings.HasPrefix(trimmed, "---\n") || strings.HasPrefix(trimmed, "---\r\n") || strings.Contains(trimmed, "\n---")
+}
+
 func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCreateSpec, error) {
+	if rawRecipe := strings.TrimSpace(req.Recipe); rawRecipe != "" {
+		var rec *model.Recipe
+		var err error
+		if looksLikeRawRecipe(req.Recipe) {
+			rec, err = recipes.Parse(req.Recipe)
+			if err != nil {
+				return validatedCreateSpec{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+			}
+		} else {
+			rec, err = m.GetRecipe(rawRecipe)
+			if err != nil {
+				return validatedCreateSpec{}, err
+			}
+		}
+		if strings.TrimSpace(req.Preset) == "" && rec.Preset != "" {
+			req.Preset = rec.Preset
+		}
+		if strings.TrimSpace(req.Mode) == "" && req.TinyMode == nil && rec.Mode != "" {
+			req.Mode = rec.Mode
+		}
+		if strings.TrimSpace(req.Image) == "" && rec.Image != "" {
+			req.Image = rec.Image
+		}
+		if len(req.PortForwards) == 0 && len(rec.Ports) > 0 {
+			req.PortForwards = append([]model.PortForward(nil), rec.Ports...)
+		}
+		if strings.TrimSpace(req.CloudInit) == "" && rec.CloudInit != "" {
+			req.CloudInit = rec.CloudInit
+		}
+	}
+
+	defaults := m.GetDefaults()
+	isolateNetwork := defaults.IsolateNetwork
+	if req.IsolateNetwork != nil {
+		isolateNetwork = *req.IsolateNetwork
+	}
+	pureTailscaleSSH := defaults.PureTailscaleSSH
+	if req.PureTailscaleSSH != nil {
+		pureTailscaleSSH = *req.PureTailscaleSSH
+	}
+	tsAcceptRoutesVal := defaults.TailscaleAcceptRoutes
+	if isolateNetwork {
+		tsAcceptRoutesVal = false
+	}
+	if req.TailscaleAcceptRoutes != nil {
+		tsAcceptRoutesVal = *req.TailscaleAcceptRoutes
+	}
+	noSSHForward := false
+	if req.NoSSHForward != nil {
+		noSSHForward = *req.NoSSHForward
+	}
+	if isolateNetwork {
+		noSSHForward = true
+	}
+	cloudInitRaw := req.CloudInit
+	if strings.TrimSpace(cloudInitRaw) == "" && defaults.DefaultCloudInit != "" {
+		cloudInitRaw = defaults.DefaultCloudInit
+	}
+	cloudInitKind, cloudInitNorm, err := qemu.ValidateCustomCloudInit(cloudInitRaw)
+	if err != nil {
+		return validatedCreateSpec{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+
+	if pureTailscaleSSH {
+		noSSHForward = true
+		if req.Tailscale != nil && !*req.Tailscale {
+			return validatedCreateSpec{}, fmt.Errorf("%w: pure_tailscale_ssh requires tailscale to be enabled", ErrInvalid)
+		}
+		if req.TailscaleSSH != nil && !*req.TailscaleSSH {
+			return validatedCreateSpec{}, fmt.Errorf("%w: pure_tailscale_ssh requires tailscale_ssh to be enabled", ErrInvalid)
+		}
+		t := true
+		req.Tailscale = &t
+		req.TailscaleSSH = &t
+	}
+
 	name := strings.TrimSpace(req.Name)
 	if name == "" && req.Ephemeral {
 		name = m.generateUniqueScratchName()
@@ -906,6 +1000,29 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 	}
 
 	uefi := req.UEFI == nil || *req.UEFI
+	windows := req.Windows
+	tpm := req.TPM
+	secureBoot := req.SecureBoot
+	if windows {
+		tpm = true
+		secureBoot = true
+		uefi = true
+		if req.Tailscale == nil {
+			f := false
+			req.Tailscale = &f
+		}
+	}
+	if secureBoot && !uefi {
+		return validatedCreateSpec{}, fmt.Errorf("%w: secure_boot requires UEFI", ErrInvalid)
+	}
+	pciDevices, err := qemu.ValidatePCIDevices(req.PCIDevices)
+	if err != nil {
+		return validatedCreateSpec{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if req.LookingGlassMB != 0 && (req.LookingGlassMB < 16 || req.LookingGlassMB > 512) {
+		return validatedCreateSpec{}, fmt.Errorf("%w: looking_glass_mb must be 0 or between 16 and 512 (got %d)", ErrInvalid, req.LookingGlassMB)
+	}
+
 	netMode := strings.TrimSpace(req.NetworkMode)
 	if netMode == "" {
 		netMode = "user"
@@ -933,6 +1050,17 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 	if err := validatePortForwards(req.PortForwards); err != nil {
 		return validatedCreateSpec{}, err
 	}
+	if isolateNetwork {
+		if netMode == "bridge" {
+			return validatedCreateSpec{}, fmt.Errorf("%w: isolate_network cannot be combined with bridge networking", ErrInvalid)
+		}
+		if len(pciDevices) > 0 {
+			return validatedCreateSpec{}, fmt.Errorf("%w: isolate_network cannot be combined with PCI device passthrough", ErrInvalid)
+		}
+		if len(req.PortForwards) > 0 {
+			return validatedCreateSpec{}, fmt.Errorf("%w: isolate_network cannot be combined with host port forwards", ErrInvalid)
+		}
+	}
 
 	passwordless := req.PasswordlessLogin == nil || *req.PasswordlessLogin
 
@@ -947,45 +1075,68 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 	}
 
 	gpuAccel := req.GPUAccel
-	if !gpuAccel && mode == model.ModeFull && m.ops.detect != nil && m.ops.detect().GPUAccelAvailable {
+	if !gpuAccel && !windows && mode == model.ModeFull && m.ops.detect != nil && m.ops.detect().GPUAccelAvailable {
 		gpuAccel = true
 	}
 
+	tsAcceptRoutes := tsAcceptRoutesVal
 	return validatedCreateSpec{
-		name:         name,
-		image:        strings.TrimSpace(req.Image),
-		iso:          strings.TrimSpace(req.ISO),
-		mode:         mode,
-		tinyMode:     tinyMode,
-		preset:       presetName,
-		vcpus:        vcpus,
-		memMB:        memMB,
-		diskGB:       diskGB,
-		uefi:         uefi,
-		netMode:      netMode,
-		bridgeName:   bridgeName,
-		username:     username,
-		password:     req.Password,
-		passwordless: passwordless,
-		tsEnabled:    tsEnabled,
-		tsSSH:        tsSSH,
-		tsTags:       tsTags,
-		tsAuthKey:    tsAuthKey,
-		storedPubKey: storedPubKey,
-		portForwards: append([]model.PortForward(nil), req.PortForwards...),
-		shares:       append([]model.ShareMount(nil), req.Shares...),
-		autoStart:    req.AutoStart,
-		startNow:     req.StartNow,
-		ephemeral:    req.Ephemeral,
-		gpuAccel:     gpuAccel,
-		notes:        req.Notes,
-		explicitDisk: req.DiskGB,
+		name:             name,
+		image:            strings.TrimSpace(req.Image),
+		iso:              strings.TrimSpace(req.ISO),
+		mode:             mode,
+		tinyMode:         tinyMode,
+		preset:           presetName,
+		vcpus:            vcpus,
+		memMB:            memMB,
+		diskGB:           diskGB,
+		uefi:             uefi,
+		netMode:          netMode,
+		bridgeName:       bridgeName,
+		username:         username,
+		password:         req.Password,
+		passwordless:     passwordless,
+		tsEnabled:        tsEnabled,
+		tsSSH:            tsSSH,
+		tsTags:           tsTags,
+		tsAuthKey:        tsAuthKey,
+		isolateNetwork:   isolateNetwork,
+		pureTailscaleSSH: pureTailscaleSSH,
+		noSSHForward:     noSSHForward,
+		tsAcceptRoutes:   &tsAcceptRoutes,
+		cloudInit:        cloudInitNorm,
+		cloudInitKind:    cloudInitKind,
+		storedPubKey:     storedPubKey,
+		portForwards:     append([]model.PortForward(nil), req.PortForwards...),
+		shares:           append([]model.ShareMount(nil), req.Shares...),
+		autoStart:        req.AutoStart,
+		startNow:         req.StartNow,
+		ephemeral:        req.Ephemeral,
+		gpuAccel:         gpuAccel,
+		windows:          windows,
+		tpm:              tpm,
+		secureBoot:       secureBoot,
+		virtIOWinISO:     strings.TrimSpace(req.VirtIOWinISO),
+		pciDevices:       pciDevices,
+		lookingGlassMB:   req.LookingGlassMB,
+		notes:            req.Notes,
+		explicitDisk:     req.DiskGB,
 	}, nil
 }
 
 func (s validatedCreateSpec) canClaimFromPool() bool {
 	return s.startNow &&
+		!s.windows &&
+		!s.tpm &&
+		!s.secureBoot &&
+		len(s.pciDevices) == 0 &&
+		s.lookingGlassMB == 0 &&
+		s.virtIOWinISO == "" &&
 		!s.gpuAccel &&
+		!s.isolateNetwork &&
+		!s.pureTailscaleSSH &&
+		!s.noSSHForward &&
+		s.cloudInitKind != "cloud-config" &&
 		s.image != "" &&
 		s.iso == "" &&
 		len(s.shares) == 0 &&
@@ -1104,6 +1255,8 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 		v.Tailscale = spec.tsEnabled
 		v.TailscaleSSH = spec.tsSSH
 		v.TailscaleTags = spec.tsTags
+		v.TailscaleAcceptRoutes = cloneBoolPtr(spec.tsAcceptRoutes)
+		v.CloudInit = spec.cloudInit
 		v.AutoStart = spec.autoStart
 		v.Ephemeral = spec.ephemeral
 		v.GPUAccel = false
@@ -1138,27 +1291,34 @@ func (m *Manager) tryClaimStandby(spec validatedCreateSpec) (*model.VM, bool, er
 
 	// Run forced guest-exec provisioning live inside the resumed warm VM.
 	script := qemu.BuildProvisionScript(qemu.ProvisionOptions{
-		InstanceID:        claimed.InstanceID,
-		Hostname:          claimed.Name,
-		TailscaleHostname: m.tailscaleHostname(claimed.Name),
-		Username:          claimed.Username,
-		Password:          spec.password,
-		SSHPublicKeys:     m.authorizedKeysForVM(claimed.SSHPublicKey),
-		Mode:              claimed.Mode,
-		TinyMode:          claimed.TinyMode,
-		PasswordlessLogin: claimed.PasswordlessLogin,
-		Shares:            claimed.Shares,
-		Tailscale:         claimed.Tailscale,
-		TailscaleAuthKey:  spec.tsAuthKey,
-		TailscaleSSH:      claimed.TailscaleSSH,
-		TailscaleTags:     claimed.TailscaleTags,
+		InstanceID:            claimed.InstanceID,
+		Hostname:              claimed.Name,
+		TailscaleHostname:     m.tailscaleHostname(claimed.Name),
+		Username:              claimed.Username,
+		Password:              spec.password,
+		SSHPublicKeys:         m.authorizedKeysForVM(claimed.SSHPublicKey),
+		Mode:                  claimed.Mode,
+		TinyMode:              claimed.TinyMode,
+		PasswordlessLogin:     claimed.PasswordlessLogin,
+		Shares:                claimed.Shares,
+		Tailscale:             claimed.Tailscale,
+		TailscaleAuthKey:      spec.tsAuthKey,
+		TailscaleSSH:          claimed.TailscaleSSH,
+		TailscaleTags:         claimed.TailscaleTags,
+		PureTailscaleSSH:      claimed.PureTailscaleSSH,
+		TailscaleAcceptRoutes: claimed.TailscaleAcceptRoutes,
+		CustomCloudInit:       claimed.CloudInit,
 	})
+	execTimeout := 15 * time.Second
+	if claimed.CloudInit != "" {
+		execTimeout = 120 * time.Second
+	}
 	exitCode, _, stderr, execErr := m.guestExec(
 		candPaths.QGASock,
 		"/bin/bash",
 		[]string{"-c", "OMAMOX_FORCE_PROVISION=1 bash -s"},
 		[]byte(script),
-		15*time.Second,
+		execTimeout,
 	)
 	if execErr != nil || exitCode != 0 {
 		msg := ""

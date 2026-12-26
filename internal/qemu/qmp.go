@@ -65,6 +65,11 @@ func (c *QMPClient) Close() error {
 	return c.conn.Close()
 }
 
+// SetDeadline updates the read/write deadline on the underlying QMP socket connection.
+func (c *QMPClient) SetDeadline(t time.Time) error {
+	return c.conn.SetDeadline(t)
+}
+
 func (c *QMPClient) readMessage() (*qmpResponse, error) {
 	line, err := c.rd.ReadBytes('\n')
 	if err != nil {
@@ -145,6 +150,58 @@ func (c *QMPClient) Pause() error {
 // Resume resumes a paused VM.
 func (c *QMPClient) Resume() error {
 	_, err := c.Execute("cont", nil)
+	return err
+}
+
+// EjectCDROM opens the tray and removes the backing medium from a removable CD-ROM device live.
+func (c *QMPClient) EjectCDROM(deviceID string) error {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return errors.New("cdrom device ID is required")
+	}
+	if _, err := c.Execute("blockdev-open-tray", map[string]any{
+		"id":    deviceID,
+		"force": true,
+	}); err != nil {
+		return err
+	}
+	_, err := c.Execute("blockdev-remove-medium", map[string]any{
+		"id": deviceID,
+	})
+	return err
+}
+
+// Screendump captures the VM's primary display framebuffer to path.
+func (c *QMPClient) Screendump(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("screendump path is required")
+	}
+	_, err := c.Execute("screendump", map[string]any{
+		"filename": path,
+	})
+	return err
+}
+
+// SendKey injects a simultaneous key combination into the guest using QKeyCode names.
+func (c *QMPClient) SendKey(keys []string) error {
+	if len(keys) == 0 {
+		return errors.New("at least one key is required")
+	}
+	entries := make([]map[string]string, 0, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return errors.New("key name must not be empty")
+		}
+		entries = append(entries, map[string]string{
+			"type": "qcode",
+			"data": k,
+		})
+	}
+	_, err := c.Execute("send-key", map[string]any{
+		"keys": entries,
+	})
 	return err
 }
 

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"omamox/internal/model"
 )
 
 func TestAcquireDaemonLockAndPaths(t *testing.T) {
@@ -25,6 +27,12 @@ func TestAcquireDaemonLockAndPaths(t *testing.T) {
 	if got, want := cfg.ExportsDir(), filepath.Join(cfg.DataDir, "exports"); got != want {
 		t.Fatalf("ExportsDir() = %q, want %q", got, want)
 	}
+	if got, want := cfg.RecipesDir(), filepath.Join(cfg.DataDir, "recipes"); got != want {
+		t.Fatalf("RecipesDir() = %q, want %q", got, want)
+	}
+	if got, want := cfg.RecordingsDir(), filepath.Join(cfg.DataDir, "recordings"); got != want {
+		t.Fatalf("RecordingsDir() = %q, want %q", got, want)
+	}
 
 	if err := cfg.EnsureDirs(); err != nil {
 		t.Fatalf("EnsureDirs: %v", err)
@@ -34,6 +42,12 @@ func TestAcquireDaemonLockAndPaths(t *testing.T) {
 	}
 	if st, err := os.Stat(cfg.ExportsDir()); err != nil || st.Mode().Perm() != 0o700 {
 		t.Fatalf("expected ExportsDir mode 0700, got %v err=%v", st, err)
+	}
+	if st, err := os.Stat(cfg.RecipesDir()); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("expected RecipesDir mode 0700, got %v err=%v", st, err)
+	}
+	if st, err := os.Stat(cfg.RecordingsDir()); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("expected RecordingsDir mode 0700, got %v err=%v", st, err)
 	}
 
 	lock1, err := AcquireDaemonLock(cfg.DataDir)
@@ -99,5 +113,48 @@ func TestWriteFileAtomicCleansTempOnRenameFailure(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".target.tmp-") {
 			t.Fatalf("leftover temp file not cleaned up after rename failure: %s", e.Name())
 		}
+	}
+}
+
+func TestHostsLoadSaveAtomic(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("OMAMOX_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+
+	wantPath := filepath.Join(cfgHome, "omamox", "hosts.json")
+	if got := HostsPath(); got != wantPath {
+		t.Fatalf("HostsPath() = %q, want %q", got, wantPath)
+	}
+
+	// Missing hosts.json returns empty slice without error
+	empty, err := LoadHosts()
+	if err != nil {
+		t.Fatalf("LoadHosts missing: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("expected empty hosts slice, got %+v", empty)
+	}
+
+	hosts := []model.RemoteHost{
+		{Name: "homelab", URL: "https://homelab.tailnet.ts.net", Token: "secret-1", Default: true},
+		{Name: "office", URL: "https://office.tailnet.ts.net", Token: "secret-2"},
+	}
+	if err := SaveHosts(hosts); err != nil {
+		t.Fatalf("SaveHosts: %v", err)
+	}
+	fi, err := os.Stat(wantPath)
+	if err != nil {
+		t.Fatalf("stat hosts.json: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("hosts.json mode = %o, want 0600", fi.Mode().Perm())
+	}
+
+	loaded, err := LoadHosts()
+	if err != nil {
+		t.Fatalf("LoadHosts: %v", err)
+	}
+	if len(loaded) != 2 || loaded[0] != hosts[0] || loaded[1] != hosts[1] {
+		t.Fatalf("loaded hosts mismatch:\nwant=%+v\ngot=%+v", hosts, loaded)
 	}
 }

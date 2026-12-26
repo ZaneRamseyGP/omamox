@@ -79,40 +79,51 @@ type Snapshot struct {
 
 // VM represents an Omarchy Tiny or Full Omarchy virtual machine instance.
 type VM struct {
-	Name              string        `json:"name"`
-	InstanceID        string        `json:"instance_id,omitempty"`
-	RuntimeName       string        `json:"runtime_name,omitempty"` // actual disk/runtime dir & QEMU -name stem when claimed from pool
-	PoolStandby       bool          `json:"pool_standby,omitempty"`
-	PoolReady         bool          `json:"pool_ready,omitempty"`
-	ClaimedFromPool   bool          `json:"claimed_from_pool,omitempty"`
-	Image             string        `json:"image"`                  // base image name (empty if blank/ISO install)
-	ISO               string        `json:"iso,omitempty"`          // optional attached installer ISO
-	Mode              string        `json:"mode"`                   // "tiny" (default) or "full"
-	Preset            string        `json:"preset"`                 // nano, small, medium, large, custom
-	VCPUs             int           `json:"vcpus"`
-	MemoryMB          int           `json:"memory_mb"`
-	DiskGB            int           `json:"disk_gb"`
-	TinyMode          bool          `json:"tiny_mode"`              // synced with Mode == "tiny"
-	UEFI              bool          `json:"uefi"`                   // boot with OVMF UEFI firmware
-	MachineType       string        `json:"machine_type,omitempty"` // pinned QEMU machine type (e.g. pc-q35-11.2)
-	NetworkMode       string        `json:"network_mode"`           // user (default) or bridge
-	BridgeName        string        `json:"bridge_name,omitempty"`  // e.g. omamox0
-	MACAddress        string        `json:"mac_address,omitempty"`  // unique locally administered 52:54:00:xx:xx:xx MAC
-	SSHPort           int           `json:"ssh_port"`               // auto-allocated host SSH port in user mode
-	PortForwards      []PortForward `json:"port_forwards,omitempty"`
-	Shares            []ShareMount  `json:"shares,omitempty"`
-	SSHPublicKey      string        `json:"ssh_public_key,omitempty"`
-	Username          string        `json:"username"`
-	PasswordSet       bool          `json:"password_set"`
-	PasswordlessLogin bool          `json:"passwordless_login"`
-	AutoStart         bool          `json:"auto_start"`
-	Tailscale         bool          `json:"tailscale,omitempty"`
-	TailscaleSSH      bool          `json:"tailscale_ssh,omitempty"`
-	TailscaleTags     string        `json:"tailscale_tags,omitempty"`
-	Notes             string        `json:"notes,omitempty"`
-	Ephemeral         bool          `json:"ephemeral,omitempty"`
-	GPUAccel          bool          `json:"gpu_accel,omitempty"`
-	Arch              string        `json:"arch,omitempty"`
+	Name                  string        `json:"name"`
+	InstanceID            string        `json:"instance_id,omitempty"`
+	RuntimeName           string        `json:"runtime_name,omitempty"` // actual disk/runtime dir & QEMU -name stem when claimed from pool
+	PoolStandby           bool          `json:"pool_standby,omitempty"`
+	PoolReady             bool          `json:"pool_ready,omitempty"`
+	ClaimedFromPool       bool          `json:"claimed_from_pool,omitempty"`
+	Image                 string        `json:"image"`         // base image name (empty if blank/ISO install)
+	ISO                   string        `json:"iso,omitempty"` // optional attached installer ISO
+	Mode                  string        `json:"mode"`          // "tiny" (default) or "full"
+	Preset                string        `json:"preset"`        // nano, small, medium, large, custom
+	VCPUs                 int           `json:"vcpus"`
+	MemoryMB              int           `json:"memory_mb"`
+	DiskGB                int           `json:"disk_gb"`
+	TinyMode              bool          `json:"tiny_mode"`              // synced with Mode == "tiny"
+	UEFI                  bool          `json:"uefi"`                   // boot with OVMF UEFI firmware
+	MachineType           string        `json:"machine_type,omitempty"` // pinned QEMU machine type (e.g. pc-q35-11.2)
+	NetworkMode           string        `json:"network_mode"`           // user (default) or bridge
+	BridgeName            string        `json:"bridge_name,omitempty"`  // e.g. omamox0
+	MACAddress            string        `json:"mac_address,omitempty"`  // unique locally administered 52:54:00:xx:xx:xx MAC
+	SSHPort               int           `json:"ssh_port"`               // auto-allocated host SSH port in user mode
+	PortForwards          []PortForward `json:"port_forwards,omitempty"`
+	Shares                []ShareMount  `json:"shares,omitempty"`
+	SSHPublicKey          string        `json:"ssh_public_key,omitempty"`
+	Username              string        `json:"username"`
+	PasswordSet           bool          `json:"password_set"`
+	PasswordlessLogin     bool          `json:"passwordless_login"`
+	AutoStart             bool          `json:"auto_start"`
+	Tailscale             bool          `json:"tailscale,omitempty"`
+	TailscaleSSH          bool          `json:"tailscale_ssh,omitempty"`
+	TailscaleTags         string        `json:"tailscale_tags,omitempty"`
+	IsolateNetwork        bool          `json:"isolate_network,omitempty"`
+	PureTailscaleSSH      bool          `json:"pure_tailscale_ssh,omitempty"`
+	NoSSHForward          bool          `json:"no_ssh_forward,omitempty"`
+	TailscaleAcceptRoutes *bool         `json:"tailscale_accept_routes,omitempty"`
+	CloudInit             string        `json:"cloud_init,omitempty"`
+	Notes                 string        `json:"notes,omitempty"`
+	Ephemeral             bool          `json:"ephemeral,omitempty"`
+	GPUAccel              bool          `json:"gpu_accel,omitempty"`
+	Windows               bool          `json:"windows,omitempty"`
+	TPM                   bool          `json:"tpm,omitempty"`
+	SecureBoot            bool          `json:"secure_boot,omitempty"`
+	VirtIOWinISO          string        `json:"virtio_win_iso,omitempty"`
+	PCIDevices            []string      `json:"pci_devices,omitempty"`
+	LookingGlassMB        int           `json:"looking_glass_mb,omitempty"`
+	Arch                  string        `json:"arch,omitempty"`
 
 	// Runtime fields (reconciled live against QEMU/QMP)
 	State        VMState    `json:"state"`
@@ -179,6 +190,22 @@ type UpdatePoolRequest struct {
 	Preset *string `json:"preset,omitempty"`
 }
 
+// HostDefaults persists host-wide default VM isolation, Tailscale, and cloud-init settings in defaults.json.
+type HostDefaults struct {
+	IsolateNetwork        bool   `json:"isolate_network"`
+	PureTailscaleSSH      bool   `json:"pure_tailscale_ssh"`
+	TailscaleAcceptRoutes bool   `json:"tailscale_accept_routes"`
+	DefaultCloudInit      string `json:"default_cloud_init,omitempty"`
+}
+
+// UpdateHostDefaultsRequest updates host-wide default VM settings.
+type UpdateHostDefaultsRequest struct {
+	IsolateNetwork        *bool   `json:"isolate_network,omitempty"`
+	PureTailscaleSSH      *bool   `json:"pure_tailscale_ssh,omitempty"`
+	TailscaleAcceptRoutes *bool   `json:"tailscale_accept_routes,omitempty"`
+	DefaultCloudInit      *string `json:"default_cloud_init,omitempty"`
+}
+
 // HostInfo reports hypervisor host capabilities and live resource metrics.
 type HostInfo struct {
 	Hostname          string  `json:"hostname"`
@@ -189,21 +216,34 @@ type HostInfo struct {
 	KVMError          string  `json:"kvm_error,omitempty"`
 	GPUAccelAvailable bool    `json:"gpu_accel_available"`
 	QEMUBinary        string  `json:"qemu_binary,omitempty"`
-	QEMUVersion     string  `json:"qemu_version,omitempty"`
-	QEMUImgBinary   string  `json:"qemu_img_binary,omitempty"`
-	OVMFCodePath    string  `json:"ovmf_code_path,omitempty"`
-	OVMFVarsPath    string  `json:"ovmf_vars_path,omitempty"`
-	CPUCores        int     `json:"cpu_cores"`
-	LoadAvg1        float64 `json:"load_avg_1"`
-	MemTotalBytes   uint64  `json:"mem_total_bytes"`
-	MemUsedBytes    uint64  `json:"mem_used_bytes"`
-	MemAvailBytes   uint64  `json:"mem_avail_bytes"`
-	DiskTotalBytes  uint64  `json:"disk_total_bytes"`
-	DiskFreeBytes   uint64  `json:"disk_free_bytes"`
-	DataDir         string  `json:"data_dir"`
-	TotalVMs        int     `json:"total_vms"`
-	RunningVMs      int     `json:"running_vms"`
-	TotalImages     int     `json:"total_images"`
+	QEMUVersion       string  `json:"qemu_version,omitempty"`
+	QEMUImgBinary     string  `json:"qemu_img_binary,omitempty"`
+	OVMFCodePath      string  `json:"ovmf_code_path,omitempty"`
+	OVMFVarsPath      string  `json:"ovmf_vars_path,omitempty"`
+	CPUCores          int     `json:"cpu_cores"`
+	LoadAvg1          float64 `json:"load_avg_1"`
+	MemTotalBytes     uint64  `json:"mem_total_bytes"`
+	MemUsedBytes      uint64  `json:"mem_used_bytes"`
+	MemAvailBytes     uint64  `json:"mem_avail_bytes"`
+	DiskTotalBytes    uint64  `json:"disk_total_bytes"`
+	DiskFreeBytes     uint64  `json:"disk_free_bytes"`
+	DataDir           string  `json:"data_dir"`
+	TotalVMs          int     `json:"total_vms"`
+	RunningVMs        int     `json:"running_vms"`
+	TotalImages       int     `json:"total_images"`
+}
+
+// HostGPU describes a PCI VGA/3D graphics controller discovered on the host
+// along with its IOMMU group, driver binding, companion HDMI audio devices, and VFIO readiness.
+type HostGPU struct {
+	BDF        string   `json:"bdf"`
+	VendorID   string   `json:"vendor_id"`
+	DeviceID   string   `json:"device_id"`
+	Vendor     string   `json:"vendor,omitempty"`
+	IOMMUGroup string   `json:"iommu_group,omitempty"`
+	Driver     string   `json:"driver,omitempty"`
+	AudioBDFs  []string `json:"audio_bdfs,omitempty"`
+	VFIOReady  bool     `json:"vfio_ready"`
 }
 
 // DoctorCheck represents a single readiness check for the host.
@@ -216,33 +256,45 @@ type DoctorCheck struct {
 
 // CreateVMRequest is the payload for creating a new Omarchy Tiny or Full instance.
 type CreateVMRequest struct {
-	Name              string        `json:"name"`
-	Image             string        `json:"image,omitempty"`
-	ISO               string        `json:"iso,omitempty"`
-	Mode              string        `json:"mode,omitempty"` // "tiny" (default) or "full"
-	Preset            string        `json:"preset,omitempty"`
-	VCPUs             int           `json:"vcpus,omitempty"`
-	MemoryMB          int           `json:"memory_mb,omitempty"`
-	DiskGB            int           `json:"disk_gb,omitempty"`
-	TinyMode          *bool         `json:"tiny_mode,omitempty"`
-	UEFI              *bool         `json:"uefi,omitempty"`
-	NetworkMode       string        `json:"network_mode,omitempty"`
-	BridgeName        string        `json:"bridge_name,omitempty"`
-	PortForwards      []PortForward `json:"port_forwards,omitempty"`
-	Shares            []ShareMount  `json:"shares,omitempty"`
-	SSHPublicKey      string        `json:"ssh_public_key,omitempty"`
-	Username          string        `json:"username,omitempty"`
-	Password          string        `json:"password,omitempty"`
-	PasswordlessLogin *bool         `json:"passwordless_login,omitempty"`
-	AutoStart         bool          `json:"auto_start,omitempty"`
-	StartNow          bool          `json:"start_now,omitempty"`
-	Tailscale         *bool         `json:"tailscale,omitempty"`
-	TailscaleSSH      *bool         `json:"tailscale_ssh,omitempty"`
-	TailscaleTags     string        `json:"tailscale_tags,omitempty"`
-	TailscaleAuthKey  string        `json:"tailscale_auth_key,omitempty"`
-	Notes             string        `json:"notes,omitempty"`
-	Ephemeral         bool          `json:"ephemeral,omitempty"`
-	GPUAccel          bool          `json:"gpu_accel,omitempty"`
+	Name                  string        `json:"name"`
+	Recipe                string        `json:"recipe,omitempty"`
+	Image                 string        `json:"image,omitempty"`
+	ISO                   string        `json:"iso,omitempty"`
+	Mode                  string        `json:"mode,omitempty"` // "tiny" (default) or "full"
+	Preset                string        `json:"preset,omitempty"`
+	VCPUs                 int           `json:"vcpus,omitempty"`
+	MemoryMB              int           `json:"memory_mb,omitempty"`
+	DiskGB                int           `json:"disk_gb,omitempty"`
+	TinyMode              *bool         `json:"tiny_mode,omitempty"`
+	UEFI                  *bool         `json:"uefi,omitempty"`
+	NetworkMode           string        `json:"network_mode,omitempty"`
+	BridgeName            string        `json:"bridge_name,omitempty"`
+	PortForwards          []PortForward `json:"port_forwards,omitempty"`
+	Shares                []ShareMount  `json:"shares,omitempty"`
+	SSHPublicKey          string        `json:"ssh_public_key,omitempty"`
+	Username              string        `json:"username,omitempty"`
+	Password              string        `json:"password,omitempty"`
+	PasswordlessLogin     *bool         `json:"passwordless_login,omitempty"`
+	AutoStart             bool          `json:"auto_start,omitempty"`
+	StartNow              bool          `json:"start_now,omitempty"`
+	Tailscale             *bool         `json:"tailscale,omitempty"`
+	TailscaleSSH          *bool         `json:"tailscale_ssh,omitempty"`
+	TailscaleTags         string        `json:"tailscale_tags,omitempty"`
+	TailscaleAuthKey      string        `json:"tailscale_auth_key,omitempty"`
+	IsolateNetwork        *bool         `json:"isolate_network,omitempty"`
+	PureTailscaleSSH      *bool         `json:"pure_tailscale_ssh,omitempty"`
+	NoSSHForward          *bool         `json:"no_ssh_forward,omitempty"`
+	TailscaleAcceptRoutes *bool         `json:"tailscale_accept_routes,omitempty"`
+	CloudInit             string        `json:"cloud_init,omitempty"`
+	Notes                 string        `json:"notes,omitempty"`
+	Ephemeral             bool          `json:"ephemeral,omitempty"`
+	GPUAccel              bool          `json:"gpu_accel,omitempty"`
+	Windows               bool          `json:"windows,omitempty"`
+	TPM                   bool          `json:"tpm,omitempty"`
+	SecureBoot            bool          `json:"secure_boot,omitempty"`
+	VirtIOWinISO          string        `json:"virtio_win_iso,omitempty"`
+	PCIDevices            []string      `json:"pci_devices,omitempty"`
+	LookingGlassMB        int           `json:"looking_glass_mb,omitempty"`
 }
 
 // UpdateVMRequest updates stopped VM hardware/config fields.
@@ -256,6 +308,12 @@ type UpdateVMRequest struct {
 	AutoStart         *bool         `json:"auto_start,omitempty"`
 	Ephemeral         *bool         `json:"ephemeral,omitempty"`
 	GPUAccel          *bool         `json:"gpu_accel,omitempty"`
+	Windows           *bool         `json:"windows,omitempty"`
+	TPM               *bool         `json:"tpm,omitempty"`
+	SecureBoot        *bool         `json:"secure_boot,omitempty"`
+	VirtIOWinISO      *string       `json:"virtio_win_iso,omitempty"`
+	PCIDevices        []string      `json:"pci_devices,omitempty"`
+	LookingGlassMB    *int          `json:"looking_glass_mb,omitempty"`
 	ISO               *string       `json:"iso,omitempty"`
 	Notes             *string       `json:"notes,omitempty"`
 	PortForwards      []PortForward `json:"port_forwards,omitempty"`
@@ -399,6 +457,7 @@ type SealVMRequest struct {
 	ImageName   string `json:"image_name"`
 	Description string `json:"description,omitempty"`
 	TinyReady   bool   `json:"tiny_ready"`
+	Sysprep     bool   `json:"sysprep,omitempty"`
 }
 
 // Event is broadcast over /api/v1/ws/events for live UI updates.
@@ -407,4 +466,40 @@ type Event struct {
 	VM        string    `json:"vm,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
 	Payload   any       `json:"payload,omitempty"`
+}
+
+// Recipe describes a shareable single-file Markdown VM blueprint.
+type Recipe struct {
+	Name        string        `json:"name"`
+	Title       string        `json:"title"`
+	Description string        `json:"description"`
+	Category    string        `json:"category,omitempty"`
+	Preset      string        `json:"preset,omitempty"`
+	Mode        string        `json:"mode,omitempty"`
+	Image       string        `json:"image,omitempty"`
+	Ports       []PortForward `json:"ports,omitempty"`
+	CloudInit   string        `json:"cloud_init"`
+	BuiltIn     bool          `json:"built_in"`
+	Raw         string        `json:"raw,omitempty"`
+}
+
+// RecordingStatus reports the state and metadata of a VM video recording.
+type RecordingStatus struct {
+	VM         string     `json:"vm"`
+	Active     bool       `json:"active"`
+	Path       string     `json:"path,omitempty"`
+	FPS        int        `json:"fps,omitempty"`
+	Frames     int        `json:"frames,omitempty"`
+	SizeBytes  int64      `json:"size_bytes,omitempty"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	Error      string     `json:"error,omitempty"`
+}
+
+// RemoteHost describes a saved remote Omamox daemon endpoint for the CLI.
+type RemoteHost struct {
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Token   string `json:"token,omitempty"`
+	Default bool   `json:"default,omitempty"`
 }

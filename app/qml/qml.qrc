@@ -1,0 +1,16 @@
+<RCC>
+    <qresource prefix="/Omamox">
+        <file>Main.qml</file>
+        <file>OmButton.qml</file>
+        <file>OmBadge.qml</file>
+        <file>OmTextField.qml</file>
+        <file>OmCheckBox.qml</file>
+        <file>Sidebar.qml</file>
+        <file>VmDetailView.qml</file>
+        <file>TemplatesView.qml</file>
+        <file>SettingsView.qml</file>
+        <file>NewVmDialog.qml</file>
+        <file>HostDialog.qml</file>
+        <file>SealTemplateDialog.qml</file>
+    </qresource>
+</RCC>

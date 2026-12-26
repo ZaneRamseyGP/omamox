@@ -439,10 +439,26 @@ func TestOmarchyCloudManifestPullImportAndSeal(t *testing.T) {
 		t.Fatalf("decompressed import content mismatch: %q err=%v", string(rawBytes), err)
 	}
 
-	// 6. sealAutoPrepScript delegates to omarchy-cloud-seal when present on Omarchy Cloud guests.
+	// 6. sealAutoPrepScript performs a clean inline Omarchy Cloud reset when 99-omarchy.cfg is present.
 	sealScript := sealAutoPrepScript()
-	if !strings.Contains(sealScript, "/usr/local/bin/omarchy-cloud-seal --keep-users") {
-		t.Fatalf("sealAutoPrepScript missing omarchy-cloud-seal branch:\n%s", sealScript)
+	for _, want := range []string{
+		"/etc/cloud/cloud.cfg.d/99-omarchy.cfg",
+		"cloud-init clean --logs --seed --configs all",
+		"/etc/ssh/ssh_host_*",
+		"/var/lib/tailscale/*",
+		"truncate -s 0 /etc/machine-id",
+		"chmod 0444 /etc/machine-id",
+		"/etc/pacman.d/gnupg",
+		"/var/lib/omarchy/image/pacman-keyring",
+		"/var/lib/omamox-*",
+		"/etc/omamox/tailscale.env",
+	} {
+		if !strings.Contains(sealScript, want) {
+			t.Fatalf("sealAutoPrepScript missing %q:\n%s", want, sealScript)
+		}
+	}
+	if strings.Contains(sealScript, "omarchy-cloud-seal") {
+		t.Fatalf("sealAutoPrepScript should no longer delegate to omarchy-cloud-seal:\n%s", sealScript)
 	}
 }
 

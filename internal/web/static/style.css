@@ -1826,6 +1826,53 @@ a {
   font-weight: 600;
 }
 
+.recipe-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.recipe-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+.recipe-pill:hover {
+  border-color: var(--text-muted);
+  color: var(--text-strong);
+}
+.recipe-pill.selected {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.rec-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--rose);
+  margin-right: 5px;
+  vertical-align: middle;
+}
+.rec-dot.pulsing {
+  background: #ff4d6d;
+  box-shadow: 0 0 0 0 rgba(255, 77, 109, 0.7);
+  animation: recPulse 1.2s ease-in-out infinite;
+}
+@keyframes recPulse {
+  0% { box-shadow: 0 0 0 0 rgba(255, 77, 109, 0.7); opacity: 1; }
+  70% { box-shadow: 0 0 0 6px rgba(255, 77, 109, 0); opacity: 0.55; }
+  100% { box-shadow: 0 0 0 0 rgba(255, 77, 109, 0); opacity: 1; }
+}
+
 .account-pill-hint {
   display: inline-flex;
   align-items: center;

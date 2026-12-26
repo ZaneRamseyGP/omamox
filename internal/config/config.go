@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -119,16 +120,75 @@ func (c Config) VMsDir() string            { return filepath.Join(c.DataDir, "vm
 func (c Config) VMDir(n string) string     { return filepath.Join(c.VMsDir(), n) }
 func (c Config) VMRunDir(n string) string  { return filepath.Join(c.RuntimeDir, "vms", n) }
 func (c Config) KeysDir() string           { return filepath.Join(c.DataDir, "keys") }
-func (c Config) PrivateKeyPath() string      { return filepath.Join(c.KeysDir(), "id_ed25519") }
-func (c Config) PublicKeyPath() string       { return filepath.Join(c.KeysDir(), "id_ed25519.pub") }
-func (c Config) AuthorizedKeysPath() string  { return filepath.Join(c.KeysDir(), "authorized_keys.json") }
-func (c Config) APITokenPath() string        { return filepath.Join(c.KeysDir(), "api.token") }
-func (c Config) SSHConfigPath() string       { return filepath.Join(c.DataDir, "ssh_config") }
-func (c Config) TailscaleKeyPath() string    { return filepath.Join(c.KeysDir(), "tailscale.key") }
-func (c Config) TailscaleOAuthPath() string  { return filepath.Join(c.KeysDir(), "tailscale_oauth.json") }
+func (c Config) PrivateKeyPath() string    { return filepath.Join(c.KeysDir(), "id_ed25519") }
+func (c Config) PublicKeyPath() string     { return filepath.Join(c.KeysDir(), "id_ed25519.pub") }
+func (c Config) AuthorizedKeysPath() string {
+	return filepath.Join(c.KeysDir(), "authorized_keys.json")
+}
+func (c Config) APITokenPath() string     { return filepath.Join(c.KeysDir(), "api.token") }
+func (c Config) SSHConfigPath() string    { return filepath.Join(c.DataDir, "ssh_config") }
+func (c Config) TailscaleKeyPath() string { return filepath.Join(c.KeysDir(), "tailscale.key") }
+func (c Config) TailscaleOAuthPath() string {
+	return filepath.Join(c.KeysDir(), "tailscale_oauth.json")
+}
 func (c Config) TailscaleConfigPath() string { return filepath.Join(c.DataDir, "tailscale.json") }
 func (c Config) ExportsDir() string          { return filepath.Join(c.DataDir, "exports") }
+func (c Config) RecipesDir() string          { return filepath.Join(c.DataDir, "recipes") }
+func (c Config) RecordingsDir() string       { return filepath.Join(c.DataDir, "recordings") }
 func (c Config) PoolConfigPath() string      { return filepath.Join(c.DataDir, "pool.json") }
+func (c Config) DefaultsPath() string        { return filepath.Join(c.DataDir, "defaults.json") }
+
+// HostsPath returns the user config file storing saved remote Omamox hosts (~/.config/omamox/hosts.json).
+func HostsPath() string {
+	if cfgDir := os.Getenv("OMAMOX_CONFIG_DIR"); cfgDir != "" {
+		return filepath.Join(cfgDir, "hosts.json")
+	}
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, "omamox", "hosts.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "omamox", "hosts.json")
+	}
+	return filepath.Join("/etc/omamox", "hosts.json")
+}
+
+// LoadHosts reads saved remote Omamox host entries from HostsPath().
+// A missing file returns an empty slice and nil error.
+func LoadHosts() ([]model.RemoteHost, error) {
+	b, err := os.ReadFile(HostsPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []model.RemoteHost{}, nil
+		}
+		return nil, err
+	}
+	var hosts []model.RemoteHost
+	if err := json.Unmarshal(b, &hosts); err != nil {
+		return nil, fmt.Errorf("parse hosts config %s: %w", HostsPath(), err)
+	}
+	if hosts == nil {
+		return []model.RemoteHost{}, nil
+	}
+	return hosts, nil
+}
+
+// SaveHosts atomically writes saved remote Omamox host entries to HostsPath() with 0600 permissions.
+func SaveHosts(hosts []model.RemoteHost) error {
+	path := HostsPath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	if hosts == nil {
+		hosts = []model.RemoteHost{}
+	}
+	raw, err := json.MarshalIndent(hosts, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return WriteFileAtomic(path, raw, 0o600)
+}
 
 // AcquireDaemonLock obtains a non-blocking exclusive flock on <dataDir>/omamoxd.lock
 // so a second daemon cannot start or mutate state concurrently. Callers must keep the
@@ -162,7 +222,7 @@ func (c Config) EnsureDirs() error {
 	if err := verifyOwnedDir(c.RuntimeDir); err != nil {
 		return err
 	}
-	for _, d := range []string{c.ImagesDir(), c.VMsDir(), c.KeysDir(), c.ExportsDir(), c.RuntimeDir, filepath.Join(c.RuntimeDir, "vms")} {
+	for _, d := range []string{c.ImagesDir(), c.VMsDir(), c.KeysDir(), c.ExportsDir(), c.RecipesDir(), c.RecordingsDir(), c.RuntimeDir, filepath.Join(c.RuntimeDir, "vms")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}

@@ -35,6 +35,11 @@ type mockEnv struct {
 	liveQMP            map[string]net.Listener
 	qmpStates          map[string]string
 	qmpIgnorePowerdown map[string]bool
+	qmpFailEject       bool
+	qmpEjectedDevs     []string
+	qmpSentKeys        [][]string
+	qmpScreendumpPPM   []byte
+	qmpScreendumpErr   string
 	alivePIDs          map[int]bool
 	guestIPs           []string
 	guestPingErr       error
@@ -372,8 +377,8 @@ func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath, qmpSock st
 					return
 				}
 				var req struct {
-					Execute   string            `json:"execute"`
-					Arguments map[string]string `json:"arguments"`
+					Execute   string         `json:"execute"`
+					Arguments map[string]any `json:"arguments"`
 				}
 				if err := json.Unmarshal(line, &req); err != nil {
 					return
@@ -400,6 +405,62 @@ func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath, qmpSock st
 					env.qmpStates[qmpSock] = "running"
 					env.mu.Unlock()
 					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+				case "blockdev-open-tray":
+					env.mu.Lock()
+					fail := env.qmpFailEject
+					env.mu.Unlock()
+					if fail {
+						_, _ = c.Write([]byte(`{"error":{"class":"DeviceNotFound","desc":"device not found"}}` + "\n"))
+					} else {
+						_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+					}
+				case "blockdev-remove-medium":
+					env.mu.Lock()
+					fail := env.qmpFailEject
+					if !fail {
+						if id, ok := req.Arguments["id"].(string); ok {
+							env.qmpEjectedDevs = append(env.qmpEjectedDevs, id)
+						}
+					}
+					env.mu.Unlock()
+					if fail {
+						_, _ = c.Write([]byte(`{"error":{"class":"DeviceNotFound","desc":"device not found"}}` + "\n"))
+					} else {
+						_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+					}
+				case "screendump":
+					filename, _ := req.Arguments["filename"].(string)
+					env.mu.Lock()
+					ppm := env.qmpScreendumpPPM
+					dumpErr := env.qmpScreendumpErr
+					env.mu.Unlock()
+					if dumpErr != "" {
+						_, _ = c.Write([]byte(`{"error":{"class":"GenericError","desc":"` + dumpErr + `"}}` + "\n"))
+					} else {
+						if len(ppm) == 0 {
+							ppm = defaultMockPPM()
+						}
+						if err := os.WriteFile(filename, ppm, 0o600); err != nil {
+							_, _ = c.Write([]byte(`{"error":{"class":"GenericError","desc":"write failed"}}` + "\n"))
+						} else {
+							_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+						}
+					}
+				case "send-key":
+					var chord []string
+					if rawKeys, ok := req.Arguments["keys"].([]any); ok {
+						for _, item := range rawKeys {
+							if m, ok := item.(map[string]any); ok {
+								if data, ok := m["data"].(string); ok {
+									chord = append(chord, data)
+								}
+							}
+						}
+					}
+					env.mu.Lock()
+					env.qmpSentKeys = append(env.qmpSentKeys, chord)
+					env.mu.Unlock()
+					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
 				case "system_powerdown":
 					env.mu.Lock()
 					ignore := env.qmpIgnorePowerdown[qmpSock]
@@ -420,7 +481,7 @@ func serveMockVMQMP(ln net.Listener, env *mockEnv, pid int, diskPath, qmpSock st
 					_ = ln.Close()
 					return
 				case "human-monitor-command":
-					hmp := req.Arguments["command-line"]
+					hmp, _ := req.Arguments["command-line"].(string)
 					parts := strings.Fields(hmp)
 					if len(parts) == 2 {
 						op, snap := parts[0], parts[1]

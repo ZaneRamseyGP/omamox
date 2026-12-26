@@ -48,6 +48,13 @@ type mockBackend struct {
 	lastCloneSnap    string
 	lastServeAddr    string
 	stopAllErrs      []error
+	defaults         model.HostDefaults
+	recipes          map[string]*model.Recipe
+	recordings       map[string]model.RecordingStatus
+	lastKeys         []string
+	lastText         string
+	screenshotBytes  []byte
+	hostGPUs         []model.HostGPU
 }
 
 func newMockBackend(tmpDir string) *mockBackend {
@@ -78,6 +85,24 @@ func newMockBackend(tmpDir string) *mockBackend {
 			Preset:   "small",
 			Standbys: []model.PoolStandbyInfo{},
 		},
+		defaults: model.HostDefaults{
+			TailscaleAcceptRoutes: true,
+		},
+		recipes: map[string]*model.Recipe{
+			"pihole": {
+				Name:        "pihole",
+				Title:       "Pi-hole",
+				Description: "Network-wide ad blocker",
+				Category:    "networking",
+				Preset:      "nano",
+				Mode:        "tiny",
+				CloudInit:   "#!/bin/bash\necho pihole\n",
+				BuiltIn:     true,
+				Raw:         "---\nname: pihole\ntitle: Pi-hole\n---\n```bash\n#!/bin/bash\necho pihole\n```\n",
+			},
+		},
+		recordings:      map[string]model.RecordingStatus{},
+		screenshotBytes: []byte("\x89PNG\r\n\x1a\nmock-png-data"),
 	}
 }
 
@@ -116,6 +141,12 @@ func (m *mockBackend) HostInfo() model.HostInfo {
 		TotalVMs:    len(m.vms),
 		TotalImages: len(m.images),
 	}
+}
+
+func (m *mockBackend) HostGPUs() []model.HostGPU {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]model.HostGPU(nil), m.hostGPUs...)
 }
 
 func (m *mockBackend) Doctor() []model.DoctorCheck {
@@ -699,6 +730,211 @@ func (m *mockBackend) DeleteImage(name string) error {
 }
 
 func (m *mockBackend) PrepScript() string { return "#!/bin/bash\necho prep\n" }
+
+func (m *mockBackend) GetDefaults() model.HostDefaults {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.defaults
+}
+
+func (m *mockBackend) SetDefaults(req model.UpdateHostDefaultsRequest) (model.HostDefaults, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if req.IsolateNetwork != nil {
+		m.defaults.IsolateNetwork = *req.IsolateNetwork
+	}
+	if req.PureTailscaleSSH != nil {
+		m.defaults.PureTailscaleSSH = *req.PureTailscaleSSH
+	}
+	if req.TailscaleAcceptRoutes != nil {
+		m.defaults.TailscaleAcceptRoutes = *req.TailscaleAcceptRoutes
+	}
+	if req.DefaultCloudInit != nil {
+		m.defaults.DefaultCloudInit = *req.DefaultCloudInit
+	}
+	return m.defaults, nil
+}
+
+func (m *mockBackend) ListRecipes() ([]*model.Recipe, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*model.Recipe, 0, len(m.recipes))
+	for _, r := range m.recipes {
+		cp := *r
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+
+func (m *mockBackend) GetRecipe(name string) (*model.Recipe, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.recipes[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: recipe %q not found", manager.ErrNotFound, name)
+	}
+	cp := *r
+	return &cp, nil
+}
+
+func (m *mockBackend) SaveRecipe(raw string) (*model.Recipe, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("%w: empty recipe", manager.ErrInvalid)
+	}
+	r := &model.Recipe{
+		Name:        "custom-recipe",
+		Title:       "Custom Recipe",
+		Description: "Saved from test",
+		CloudInit:   "#!/bin/bash\necho hi\n",
+		BuiltIn:     false,
+		Raw:         raw,
+	}
+	m.mu.Lock()
+	m.recipes[r.Name] = r
+	m.mu.Unlock()
+	cp := *r
+	return &cp, nil
+}
+
+func (m *mockBackend) PullRecipe(rawURL string, force bool) (*model.Recipe, error) {
+	if !strings.HasPrefix(rawURL, "https://") {
+		return nil, fmt.Errorf("%w: recipe URL must use https", manager.ErrInvalid)
+	}
+	r := &model.Recipe{
+		Name:        "pulled-recipe",
+		Title:       "Pulled Recipe",
+		Description: "Pulled from " + rawURL,
+		CloudInit:   "#!/bin/bash\necho pulled\n",
+		BuiltIn:     false,
+		Raw:         "---\nname: pulled-recipe\n---\n",
+	}
+	m.mu.Lock()
+	m.recipes[r.Name] = r
+	m.mu.Unlock()
+	cp := *r
+	return &cp, nil
+}
+
+func (m *mockBackend) DeleteRecipe(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.recipes[name]
+	if !ok {
+		return fmt.Errorf("%w: recipe %q not found", manager.ErrNotFound, name)
+	}
+	if r.BuiltIn {
+		return fmt.Errorf("%w: cannot delete built-in recipe %q", manager.ErrConflict, name)
+	}
+	delete(m.recipes, name)
+	return nil
+}
+
+func (m *mockBackend) ScreenshotVM(name string) ([]byte, error) {
+	vm, err := m.GetVM(name)
+	if err != nil {
+		return nil, err
+	}
+	if vm.State != model.StateRunning {
+		return nil, fmt.Errorf("%w: vm %q is not running", manager.ErrConflict, name)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]byte(nil), m.screenshotBytes...), nil
+}
+
+func (m *mockBackend) SendKeysVM(name string, keys []string) error {
+	vm, err := m.GetVM(name)
+	if err != nil {
+		return err
+	}
+	if vm.State != model.StateRunning {
+		return fmt.Errorf("%w: vm %q is not running", manager.ErrConflict, name)
+	}
+	m.mu.Lock()
+	m.lastKeys = append([]string(nil), keys...)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockBackend) TypeTextVM(name string, text string) error {
+	vm, err := m.GetVM(name)
+	if err != nil {
+		return err
+	}
+	if vm.State != model.StateRunning {
+		return fmt.Errorf("%w: vm %q is not running", manager.ErrConflict, name)
+	}
+	m.mu.Lock()
+	m.lastText = text
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockBackend) StartRecording(name, outPath string, fps int) (model.RecordingStatus, error) {
+	vm, err := m.GetVM(name)
+	if err != nil {
+		return model.RecordingStatus{}, err
+	}
+	if vm.State != model.StateRunning {
+		return model.RecordingStatus{}, fmt.Errorf("%w: vm %q is not running", manager.ErrConflict, name)
+	}
+	if fps <= 0 {
+		fps = 10
+	}
+	if outPath == "" {
+		outPath = filepath.Join(m.cfg.RecordingsDir(), name+"-20261226-120000.mp4")
+	}
+	now := time.Now().UTC()
+	st := model.RecordingStatus{
+		VM:        name,
+		Active:    true,
+		Path:      outPath,
+		FPS:       fps,
+		Frames:    1,
+		StartedAt: &now,
+	}
+	m.mu.Lock()
+	m.recordings[name] = st
+	m.mu.Unlock()
+	return st, nil
+}
+
+func (m *mockBackend) StopRecording(name string) (model.RecordingStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.recordings[name]
+	if !ok || !st.Active {
+		return model.RecordingStatus{}, fmt.Errorf("%w: no active recording for %q", manager.ErrNotFound, name)
+	}
+	now := time.Now().UTC()
+	st.Active = false
+	st.Frames = 42
+	st.SizeBytes = 12345
+	st.FinishedAt = &now
+	m.recordings[name] = st
+	return st, nil
+}
+
+func (m *mockBackend) RecordingStatus(name string) model.RecordingStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st, ok := m.recordings[name]; ok {
+		return st
+	}
+	return model.RecordingStatus{VM: name, Active: false}
+}
+
+func (m *mockBackend) ListRecordings(name string) ([]model.RecordingStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]model.RecordingStatus, 0)
+	for vmName, st := range m.recordings {
+		if name == "" || vmName == name {
+			out = append(out, st)
+		}
+	}
+	return out, nil
+}
 
 func TestRESTLifecycleAndClient(t *testing.T) {
 	mb := newMockBackend(t.TempDir())
@@ -1850,5 +2086,216 @@ func TestNewEndpointsThemeQRPullServeExecExportImportShutdown(t *testing.T) {
 	shutErrRes, err := client.ShutdownAll()
 	if err != nil || shutErrRes.Stopped || len(shutErrRes.Errors) != 1 || shutErrRes.Errors[0] != "vm stuck" {
 		t.Fatalf("ShutdownAll with errors: %+v err=%v", shutErrRes, err)
+	}
+}
+
+func TestDevBoxRecipesAgenticRecordingAndTokenAuth(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	srv := NewServer(mb, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Remote host token auth via NewClientWithToken
+	badClient := NewClientWithToken(mb.cfg, ts.URL, "wrong-token")
+	if _, err := badClient.GetDefaults(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "unauthorized") {
+		t.Fatalf("expected unauthorized error with wrong token, got %v", err)
+	}
+	client := NewClientWithToken(mb.cfg, ts.URL, srv.Token())
+
+	// 1. Host Defaults GET/PUT
+	defs, err := client.GetDefaults()
+	if err != nil || !defs.TailscaleAcceptRoutes || defs.IsolateNetwork {
+		t.Fatalf("GetDefaults: %+v err=%v", defs, err)
+	}
+	tr, fl := true, false
+	ci := "#!/bin/bash\necho default\n"
+	updatedDefs, err := client.SetDefaults(model.UpdateHostDefaultsRequest{
+		IsolateNetwork:        &tr,
+		PureTailscaleSSH:      &tr,
+		TailscaleAcceptRoutes: &fl,
+		DefaultCloudInit:      &ci,
+	})
+	if err != nil || !updatedDefs.IsolateNetwork || !updatedDefs.PureTailscaleSSH || updatedDefs.TailscaleAcceptRoutes || updatedDefs.DefaultCloudInit != ci {
+		t.Fatalf("SetDefaults: %+v err=%v", updatedDefs, err)
+	}
+
+	// 2. Recipes CRUD & pull
+	recs, err := client.ListRecipes()
+	if err != nil || len(recs) != 1 || recs[0].Name != "pihole" {
+		t.Fatalf("ListRecipes: %+v err=%v", recs, err)
+	}
+	pihole, err := client.GetRecipe("pihole")
+	if err != nil || pihole.Title != "Pi-hole" {
+		t.Fatalf("GetRecipe(pihole): %+v err=%v", pihole, err)
+	}
+	saved, err := client.SaveRecipe("---\nname: custom-recipe\n---\n```bash\necho hi\n```\n")
+	if err != nil || saved.Name != "custom-recipe" {
+		t.Fatalf("SaveRecipe: %+v err=%v", saved, err)
+	}
+	pulled, err := client.PullRecipe("https://example.com/recipe.md")
+	if err != nil || pulled.Name != "pulled-recipe" {
+		t.Fatalf("PullRecipe: %+v err=%v", pulled, err)
+	}
+	if _, err := client.PullRecipe("http://insecure.example.com/r.md"); err == nil {
+		t.Fatal("expected error pulling non-HTTPS recipe")
+	}
+	if err := client.DeleteRecipe("pihole"); err == nil {
+		t.Fatal("expected 409 deleting built-in recipe")
+	}
+	if err := client.DeleteRecipe("custom-recipe"); err != nil {
+		t.Fatalf("DeleteRecipe: %v", err)
+	}
+
+	// 3. Screenshot & Keys endpoints
+	if _, err := client.CreateVM(model.CreateVMRequest{Name: "agent-1", StartNow: true}); err != nil {
+		t.Fatal(err)
+	}
+	shotReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/vms/agent-1/screenshot", nil)
+	shotReq.Header.Set("Authorization", "Bearer "+srv.Token())
+	shotResp, err := http.DefaultClient.Do(shotReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shotBody, _ := io.ReadAll(shotResp.Body)
+	shotResp.Body.Close()
+	if shotResp.StatusCode != http.StatusOK || shotResp.Header.Get("Content-Type") != "image/png" || !strings.HasPrefix(string(shotBody), "\x89PNG") {
+		t.Fatalf("GET screenshot: status=%d ct=%q len=%d", shotResp.StatusCode, shotResp.Header.Get("Content-Type"), len(shotBody))
+	}
+	pngBytes, err := client.ScreenshotVM("agent-1")
+	if err != nil || string(pngBytes) != string(mb.screenshotBytes) {
+		t.Fatalf("ScreenshotVM: len=%d err=%v", len(pngBytes), err)
+	}
+
+	if err := client.SendKeysVM("agent-1", []string{"ctrl", "alt", "f2"}, "ls -la\n"); err != nil {
+		t.Fatalf("SendKeysVM: %v", err)
+	}
+	mb.mu.Lock()
+	gotKeys, gotText := append([]string(nil), mb.lastKeys...), mb.lastText
+	mb.mu.Unlock()
+	if strings.Join(gotKeys, ",") != "ctrl,alt,f2" || gotText != "ls -la\n" {
+		t.Fatalf("unexpected keys/text: %v / %q", gotKeys, gotText)
+	}
+	if err := client.SendKeysVM("agent-1", nil, ""); err == nil {
+		t.Fatal("expected 400 when both keys and text are empty")
+	}
+
+	// 4. Recording start/status/stop/list
+	st0, err := client.RecordingStatus("agent-1")
+	if err != nil || st0.Active {
+		t.Fatalf("RecordingStatus idle: %+v err=%v", st0, err)
+	}
+	stStart, err := client.StartRecording("agent-1", "", 15)
+	if err != nil || !stStart.Active || stStart.FPS != 15 {
+		t.Fatalf("StartRecording: %+v err=%v", stStart, err)
+	}
+	// Remote TCP request with out_path escaping RecordingsDir must be rejected
+	if _, err := client.StartRecording("agent-1", "/tmp/outside-recordings.mp4", 15); err == nil || !strings.Contains(err.Error(), "recordings directory") {
+		t.Fatalf("expected remote TCP StartRecording outside RecordingsDir to be rejected, got %v", err)
+	}
+	stActive, err := client.RecordingStatus("agent-1")
+	if err != nil || !stActive.Active || stActive.Path != stStart.Path {
+		t.Fatalf("RecordingStatus active: %+v err=%v", stActive, err)
+	}
+	listRecs, err := client.ListRecordings("agent-1")
+	if err != nil || len(listRecs) != 1 || !listRecs[0].Active {
+		t.Fatalf("ListRecordings: %+v err=%v", listRecs, err)
+	}
+	stStop, err := client.StopRecording("agent-1")
+	if err != nil || stStop.Active || stStop.Frames != 42 || stStop.SizeBytes != 12345 {
+		t.Fatalf("StopRecording: %+v err=%v", stStop, err)
+	}
+
+	// 5. Serving recordings safely from RecordingsDir (and rejecting traversal / non-.mp4 / symlinks)
+	if err := os.MkdirAll(mb.cfg.RecordingsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mp4Path := filepath.Join(mb.cfg.RecordingsDir(), "agent-1-demo.mp4")
+	if err := os.WriteFile(mp4Path, []byte("fake-mp4-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(mb.cfg.DataDir, "secret.mp4")
+	if err := os.WriteFile(secretPath, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(mb.cfg.RecordingsDir(), "link.mp4")
+	_ = os.Symlink(secretPath, symlinkPath)
+
+	fetchRec := func(path string) (int, string, string) {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+srv.Token())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get("Content-Type"), string(b)
+	}
+	code, ct, body := fetchRec("/api/v1/recordings/agent-1-demo.mp4")
+	if code != http.StatusOK || ct != "video/mp4" || body != "fake-mp4-bytes" {
+		t.Fatalf("GET valid recording: code=%d ct=%q body=%q", code, ct, body)
+	}
+	if code, _, _ := fetchRec("/api/v1/recordings/not-mp4.txt"); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-.mp4 recording, got %d", code)
+	}
+	if code, _, _ := fetchRec("/api/v1/recordings/..%2Fsecret.mp4"); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for path traversal recording, got %d", code)
+	}
+	if code, _, _ := fetchRec("/api/v1/recordings/link.mp4"); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for symlink recording, got %d", code)
+	}
+	if code, _, _ := fetchRec("/api/v1/recordings/missing.mp4"); code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing recording, got %d", code)
+	}
+}
+
+func TestAPIHostGPUs(t *testing.T) {
+	mb := newMockBackend(t.TempDir())
+	srv := NewServer(mb, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := NewClientWithToken(mb.cfg, ts.URL, srv.Token())
+
+	// Empty list returns valid non-nil JSON array []
+	gpus, err := client.HostGPUs()
+	if err != nil {
+		t.Fatalf("HostGPUs empty: %v", err)
+	}
+	if len(gpus) != 0 {
+		t.Fatalf("expected 0 GPUs, got %+v", gpus)
+	}
+
+	// Populated dual-GPU response
+	mb.mu.Lock()
+	mb.hostGPUs = []model.HostGPU{
+		{
+			BDF:        "0000:01:00.0",
+			VendorID:   "0x10de",
+			DeviceID:   "0x28e0",
+			Vendor:     "NVIDIA",
+			IOMMUGroup: "15",
+			Driver:     "vfio-pci",
+			AudioBDFs:  []string{"0000:01:00.1"},
+			VFIOReady:  true,
+		},
+		{
+			BDF:        "0000:65:00.0",
+			VendorID:   "0x1002",
+			DeviceID:   "0x15bf",
+			Vendor:     "AMD",
+			IOMMUGroup: "12",
+			Driver:     "amdgpu",
+			VFIOReady:  false,
+		},
+	}
+	mb.mu.Unlock()
+
+	gpus, err = client.HostGPUs()
+	if err != nil {
+		t.Fatalf("HostGPUs populated: %v", err)
+	}
+	if len(gpus) != 2 || gpus[0].BDF != "0000:01:00.0" || !gpus[0].VFIOReady || len(gpus[0].AudioBDFs) != 1 || gpus[1].Vendor != "AMD" {
+		t.Fatalf("unexpected GPUs response: %+v", gpus)
 	}
 }

@@ -21,17 +21,19 @@ import (
 
 // Capabilities describes the QEMU/KVM/OVMF binaries available on this host.
 type Capabilities struct {
-	Arch              string
-	QEMUBinary        string
-	QEMUVersion       string
-	DefaultMachine    string
-	QEMUImgBinary     string
-	OVMFCodePath      string
-	OVMFVarsPath      string
-	GliffBinary       string
-	KVM               bool
-	KVMError          string
-	GPUAccelAvailable bool
+	Arch                string
+	QEMUBinary          string
+	QEMUVersion         string
+	DefaultMachine      string
+	QEMUImgBinary       string
+	OVMFCodePath        string
+	OVMFVarsPath        string
+	OVMFSecbootCodePath string
+	OVMFSecbootVarsPath string
+	GliffBinary         string
+	KVM                 bool
+	KVMError            string
+	GPUAccelAvailable   bool
 }
 
 // HostTailscaleStatus describes the host machine's Tailscale connection status.
@@ -189,6 +191,7 @@ func Detect() Capabilities {
 			c.GliffBinary = p
 		}
 		c.OVMFCodePath, c.OVMFVarsPath = findOVMFForArch(arch)
+		c.OVMFSecbootCodePath, c.OVMFSecbootVarsPath = findOVMFSecbootForArch(arch)
 
 		detectCacheMu.Lock()
 		detectCached = c
@@ -308,6 +311,35 @@ func findOVMFForArch(arch string) (string, string) {
 	return "", ""
 }
 
+func findOVMFSecbootForArch(arch string) (string, string) {
+	if normalizeArch(arch) == "arm64" {
+		return "", ""
+	}
+	pairs := [][2]string{
+		// Arch Linux / Omarchy (edk2-ovmf)
+		{"/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.ms.4m.fd"},
+		{"/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"},
+		{"/usr/share/edk2/x64/OVMF_CODE.secboot.fd", "/usr/share/edk2/x64/OVMF_VARS.ms.fd"},
+		{"/usr/share/edk2/x64/OVMF_CODE.secboot.fd", "/usr/share/edk2/x64/OVMF_VARS.fd"},
+		{"/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.4m.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.ms.4m.fd"},
+		{"/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.4m.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"},
+		{"/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.ms.fd"},
+		{"/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"},
+		// Debian / Ubuntu / Fedora fallbacks
+		{"/usr/share/OVMF/OVMF_CODE_4M.ms.fd", "/usr/share/OVMF/OVMF_VARS_4M.ms.fd"},
+		{"/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.ms.fd"},
+		{"/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"},
+		{"/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd", "/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd"},
+		{"/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"},
+	}
+	for _, p := range pairs {
+		if fileExists(p[0]) && fileExists(p[1]) {
+			return p[0], p[1]
+		}
+	}
+	return "", ""
+}
+
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && !st.IsDir()
@@ -414,7 +446,43 @@ func Doctor(dataDir string) []model.DoctorCheck {
 		})
 	}
 
+	checks = append(checks, systemdBPFIsolationCheck())
+
 	return checks
+}
+
+func systemdBPFIsolationCheck() model.DoctorCheck {
+	const name = "Network isolation (systemd BPF)"
+	systemdRun, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return model.DoctorCheck{
+			Name:    name,
+			OK:      false,
+			Detail:  "systemd-run not found in PATH",
+			FixHint: "Install systemd to enforce --isolate-network via cgroup BPF IPAddressDeny",
+		}
+	}
+	if os.Geteuid() != 0 {
+		return model.DoctorCheck{
+			Name:    name,
+			OK:      false,
+			Detail:  fmt.Sprintf("running as non-root (euid=%d); systemd BPF IPAddressDeny requires running omamoxd as root (system systemd manager)", os.Geteuid()),
+			FixHint: "Run omamoxd as a root system service to enable --isolate-network",
+		}
+	}
+	if !fileExists("/sys/fs/cgroup/cgroup.controllers") {
+		return model.DoctorCheck{
+			Name:    name,
+			OK:      false,
+			Detail:  "cgroup v2 unified hierarchy not detected at /sys/fs/cgroup/cgroup.controllers",
+			FixHint: "Boot with cgroup v2 enabled for systemd BPF IPAddressDeny",
+		}
+	}
+	return model.DoctorCheck{
+		Name:   name,
+		OK:     true,
+		Detail: fmt.Sprintf("%s ready under root system systemd manager (cgroup v2)", systemdRun),
+	}
 }
 
 func kvmDetail(c Capabilities) string {

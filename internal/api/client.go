@@ -94,6 +94,16 @@ func isLoopbackURL(rawURL string) bool {
 	return false
 }
 
+// NewClientWithToken creates an API client with an explicit bearer token override
+// (e.g., for named remote hosts loaded from config.LoadHosts()).
+func NewClientWithToken(cfg config.Config, addrOverride, tokenOverride string) *Client {
+	c := NewClient(cfg, addrOverride)
+	if tok := strings.TrimSpace(tokenOverride); tok != "" {
+		c.SetToken(tok)
+	}
+	return c
+}
+
 // SetToken overrides the bearer token sent on HTTP API requests.
 func (c *Client) SetToken(token string) { c.token = strings.TrimSpace(token) }
 
@@ -182,6 +192,10 @@ func (c *Client) HostInfo() (model.HostInfo, error) {
 	return doVal[model.HostInfo](c, false, http.MethodGet, "/api/v1/host", nil)
 }
 
+func (c *Client) HostGPUs() ([]model.HostGPU, error) {
+	return doVal[[]model.HostGPU](c, false, http.MethodGet, "/api/v1/host/gpus", nil)
+}
+
 func (c *Client) Doctor() ([]model.DoctorCheck, error) {
 	return doVal[[]model.DoctorCheck](c, false, http.MethodGet, "/api/v1/doctor", nil)
 }
@@ -266,6 +280,38 @@ func (c *Client) DrainPool() (model.PoolStatus, error) {
 	return doVal[model.PoolStatus](c, false, http.MethodPost, "/api/v1/pool/drain", nil)
 }
 
+func (c *Client) GetDefaults() (*model.HostDefaults, error) {
+	return doPtr[model.HostDefaults](c, false, http.MethodGet, "/api/v1/defaults", nil)
+}
+
+func (c *Client) SetDefaults(req model.UpdateHostDefaultsRequest) (*model.HostDefaults, error) {
+	return doPtr[model.HostDefaults](c, false, http.MethodPut, "/api/v1/defaults", req)
+}
+
+func (c *Client) ListRecipes() ([]*model.Recipe, error) {
+	return doVal[[]*model.Recipe](c, false, http.MethodGet, "/api/v1/recipes", nil)
+}
+
+func (c *Client) GetRecipe(name string) (*model.Recipe, error) {
+	return doPtr[model.Recipe](c, false, http.MethodGet, "/api/v1/recipes/"+url.PathEscape(name), nil)
+}
+
+func (c *Client) SaveRecipe(raw string) (*model.Recipe, error) {
+	return doPtr[model.Recipe](c, false, http.MethodPost, "/api/v1/recipes", map[string]string{"raw": raw})
+}
+
+func (c *Client) PullRecipe(rawURL string, force ...bool) (*model.Recipe, error) {
+	body := map[string]any{"url": rawURL}
+	if len(force) > 0 && force[0] {
+		body["force"] = true
+	}
+	return doPtr[model.Recipe](c, false, http.MethodPost, "/api/v1/recipes/pull", body)
+}
+
+func (c *Client) DeleteRecipe(name string) error {
+	return c.doWithClient(c.httpClient, http.MethodDelete, "/api/v1/recipes/"+url.PathEscape(name), nil, nil)
+}
+
 func (c *Client) ListVMs() ([]*model.VM, error) {
 	return doVal[[]*model.VM](c, false, http.MethodGet, "/api/v1/vms", nil)
 }
@@ -322,6 +368,70 @@ func (c *Client) ExecVM(name string, req model.ExecRequest) (*model.ExecResult, 
 	return doPtr[model.ExecResult](c, true, http.MethodPost, vmPath(name, "/exec"), req)
 }
 
+func (c *Client) ScreenshotVM(name string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, c.baseURL+vmPath(name, "/screenshot"), nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cannot reach omamox daemon (%s): %w\nHint: start it with 'omamox daemon' or 'omamox systemd install'", c.endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		var apiErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
+			return nil, fmt.Errorf("%s", apiErr.Error)
+		}
+		return nil, fmt.Errorf("daemon returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return raw, nil
+}
+
+func (c *Client) SendKeysVM(name string, keys []string, text string) error {
+	body := struct {
+		Keys []string `json:"keys,omitempty"`
+		Text string   `json:"text,omitempty"`
+	}{
+		Keys: keys,
+		Text: text,
+	}
+	return c.doWithClient(c.httpClient, http.MethodPost, vmPath(name, "/keys"), body, nil)
+}
+
+func (c *Client) StartRecording(name, outPath string, fps int) (*model.RecordingStatus, error) {
+	body := struct {
+		OutPath string `json:"out_path,omitempty"`
+		FPS     int    `json:"fps,omitempty"`
+	}{
+		OutPath: outPath,
+		FPS:     fps,
+	}
+	return doPtr[model.RecordingStatus](c, false, http.MethodPost, vmPath(name, "/record/start"), body)
+}
+
+func (c *Client) StopRecording(name string) (*model.RecordingStatus, error) {
+	return doPtr[model.RecordingStatus](c, true, http.MethodPost, vmPath(name, "/record/stop"), nil)
+}
+
+func (c *Client) RecordingStatus(name string) (*model.RecordingStatus, error) {
+	return doPtr[model.RecordingStatus](c, false, http.MethodGet, vmPath(name, "/record"), nil)
+}
+
+func (c *Client) ListRecordings(name string) ([]model.RecordingStatus, error) {
+	return doVal[[]model.RecordingStatus](c, false, http.MethodGet, vmPath(name, "/recordings"), nil)
+}
+
 func (c *Client) ExportVMToWriter(name string, w io.Writer) error {
 	req, err := http.NewRequest(http.MethodGet, c.baseURL+vmPath(name, "/export"), nil)
 	if err != nil {
@@ -375,8 +485,8 @@ func (c *Client) ListSnapshots(name string) ([]model.Snapshot, error) {
 	return doVal[[]model.Snapshot](c, false, http.MethodGet, vmPath(name, "/snapshots"), nil)
 }
 
-func (c *Client) CreateSnapshot(name, snapName string) (model.Snapshot, error) {
-	return doVal[model.Snapshot](c, true, http.MethodPost, vmPath(name, "/snapshots"), map[string]string{"name": snapName})
+func (c *Client) CreateSnapshot(vmName, snapName string) (*model.Snapshot, error) {
+	return doPtr[model.Snapshot](c, true, http.MethodPost, vmPath(vmName, "/snapshots"), map[string]string{"name": snapName})
 }
 
 func (c *Client) RestoreSnapshot(name, snapName string) error {

@@ -2,51 +2,22 @@
 
 **A lean, single-binary Proxmox alternative built on QEMU — just for Omarchy Tiny and Full Omarchy.**
 
-Run Omamox on a bare-metal **Omarchy Tiny** box to turn a spare NUC or workstation into a dedicated VM appliance, or directly on your daily-driver **Omarchy** desktop. Control everything from a crisp CLI or the embedded, zero-dependency Web UI.
+Run Omamox on your daily-driver **Omarchy** desktop as a personal workstation hypervisor, or deploy it on a dedicated **Omarchy Tiny** server as a shared DevBox hypervisor for your team or homelab. Control everything from the CLI, the embedded Web UI, the native Qt6 desktop app, or the built-in MCP server for AI agents.
 
 ![Omamox Dashboard](docs/screenshots/dashboard.png)
 
 ## Highlights
 
-- **Single binary, zero Go dependencies**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, pure-Go QR code generator, live Omarchy theme sync, and offline Web UI compiled into one `omamox` binary (`x86_64` & `aarch64`).
+- **Single binary, zero Go dependencies**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, pure-Go QR code & PPM→PNG encoder, stdio MCP server, live Omarchy theme sync, and offline Web UI compiled into one `omamox` binary (`x86_64` & `aarch64`).
 - **Omarchy Tiny & Full Omarchy**: Defaults to lean Tiny instances (~350 MB idle), or pass `--full` (auto-enabling 3D `virtio-gpu-gl` when supported) for a complete Hyprland desktop.
-- **Zero-friction desktop & SSH access**: `omamox open` auto-starts the daemon and unlocks the Web UI in your browser with no token copy-paste; your host `~/.ssh/id_ed25519.pub` is auto-authorized on first boot alongside Omamox's managed Ed25519 key.
-- **1-click Scratch Tiny & native Omarchy Bar Panel**: Launch disposable Tiny instances straight into remote desktop Control (`omamox run --rm --control`, auto-destroyed when the Gliff window closes) or Terminal (`omamox run --rm`), directly from `omarchy vm` / `omamox`, the Web UI, or the native Quickshell Omarchy bar panel (`packaging/omarchy-panel/`).
-- **One-click Control (via Gliff) + embedded VNC**: Control a VM's native Hyprland desktop on your screen with `omamox control <name>` (or `omarchy vm control <name>` / `--headless`), or use the built-in browser Screen view for ISO installs and recovery.
-- **Built-in Web Terminal (Desktop & Mobile) & Phone Access QR**: Multi-tab SSH/Serial terminal, live Omarchy theme sync, mobile touch keybar, and 1-scan Phone Access QR with inline Tailnet HTTPS Serve setup.
-- **Sub-second warm standby & automatic golden image sealing**: Keep a pre-booted, paused Tiny standby ready for <1s launches, and run `omamox image seal <vm> base` directly on a running VM to auto-prep, shut down, and seal it in one step.
-- **Automatic Tailnet enrollment (OAuth + Serve)**: Configure Tailscale OAuth (`set-oauth`) to mint single-use ephemeral keys with hostname prefixes (`set-prefix`), toggle `tailscale serve` in 1 click, and cleanly log out deleted VMs.
-- **Live & offline snapshots, branching & portable backups**: Take RAM+disk snapshots via QMP (`savevm`), branch VMs directly from any snapshot (`omamox clone dev1@snap1 dev2`), and export/import portable `.tar.gz` VM archives.
+- **Instant Scratch VMs & Warm Standby**: Keep a pre-booted, paused Tiny standby ready for <1s launches (`omamox run --rm`, `omamox run --rm --control`).
+- **Shared DevBox Isolation**: Network isolation (`--isolate-network`), zero-secret Tailscale OAuth minting, Pure Tailscale SSH (`--pure-tailscale-ssh` / `--no-ssh-forward`), `--no-accept-routes`, host-wide defaults, and named remote hosts (`--host`).
+- **Templates & Shareable Markdown Recipes**: Seal VMs into Layer-2 base templates (`omamox template save`) or spin up repeatable appliances (Pi-hole, Agent Sandbox, etc.) from single-file Markdown recipes (`omamox recipe`).
+- **Fleet Operations**: Inspect, run bounded-parallel commands, or update every running VM across all your hosts with optional pre-update snapshots (`omamox fleet update --snapshot-before`).
+- **Agentic MCP & Video Recording**: Built-in stdio MCP server (`omamox mcp`), QMP screenshots, key/text injection, and live H.264 MP4 display recording (`omamox record`, `omamox run --record demo.mp4`).
+- **Native Qt6 Desktop App**: Optional C++/Qt Quick desktop client powered by `libghostty-vt` (`make app`).
 
-## Screenshots
-
-### Omarchy 4.6.3 Live — One-Click Control (via Gliff) & Embedded VNC
-
-![Desktop and Gliff view running Omarchy 4.6.3](docs/screenshots/desktop-gliff.png)
-
-### Create Instances & Drop Straight Into a Shell
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/new-instance.png" alt="New Omarchy Instance modal" />
-      <br /><sub>Pick Tiny or Full mode, preset, user, and passwordless auto-login — managed SSH key wired automatically.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/terminal.png" alt="Built-in SSH PTY Web Terminal" />
-      <br /><sub>Auto-connecting SSH PTY terminal with quick commands and serial console fallback.</sub>
-    </td>
-  </tr>
-</table>
-
-### Manage From Your Phone
-
-<p align="center">
-  <img src="docs/screenshots/mobile-terminal.png" width="340" alt="Responsive mobile web terminal with touch keybar" />
-  <br /><sub>Responsive mobile layout with touch keybar (ESC, TAB, CTRL, arrows) for quick fixes over Tailscale.</sub>
-</p>
-
-## Quick Start
+## Personal Workstation
 
 ```bash
 # 1. Check KVM, QEMU, OVMF, and host readiness
@@ -55,117 +26,143 @@ omamox daemon doctor
 # 2. Install & enable the systemd user service (or run 'omamox daemon' in the foreground)
 omamox daemon install
 
-# 3. Open the embedded Web UI (auto-starts omamox.service & unlocks automatically)
-omamox open
-```
-
-**Authentication is enabled automatically on TCP** to protect the host against QEMU guest loopback access (`10.0.2.2`) and DNS rebinding. On first start, the daemon generates a `0600` token at `~/.local/share/omamox/keys/api.token` and auto-authorizes your host `~/.ssh/id_ed25519.pub`. `omamox open` reads the local token and hands your browser a scrubbed `#unlock=` session cookie automatically; local CLI commands talk over the Unix socket (`omamoxd.sock`) with zero auth prompts.
-
-Running on a headless bare-metal **Omarchy Tiny** box on your LAN or behind a custom hostname?
-
-```bash
-omamox daemon --listen 0.0.0.0:8090 --allow-hosts omamox.lan
-```
-
-## Omarchy Cloud Base Images & Instant Scratch VMs
-
-Omamox is built around **Omarchy Cloud** UEFI GPT images (`cloud-init` NoCloud, `growpart`, `vkms` headless Hyprland, `gliff`, `qemu-guest-agent`, `tailscale`, and `docker` pre-wired) — every new VM boots directly from a thin copy-on-write `qcow2` overlay with zero manual installation:
-
-```bash
-# 1. Pull the Omarchy Cloud base image (or import a local omarchy-cloud-make / omarchy-cloud-export artifact)
+# 3. Pull the Omarchy Cloud base image and open the embedded Web UI
 omamox image pull omarchy-cloud
-# Or import a local build (.qcow2, .raw, or .raw.zst):
-omamox image import omarchy-cloud ~/omarchy-iso/release/omarchy-cloud-2026.12.25-x86_64.qcow2
+omamox open
 
-# Other built-in pull shortcuts: omarchy-cloud-edge, omarchy-vm, omarchy-iso
-omamox image pull omarchy-vm
-
-# Optional: customize a running Omarchy Cloud VM and seal a Layer-2 template (delegates to omarchy-cloud-seal)
-omamox image seal dev1 team-base --desc "Omarchy Cloud + team tools"
+# 4. Launch disposable scratch instances (auto-deleted on exit)
+omamox run --rm              # SSH terminal
+omamox run --rm --control    # Native desktop via Gliff
 ```
 
-Once a base image is imported, turn on **Keep 1 Tiny warm for instant launch** in Web UI **Settings** (or `omamox pool set 1 --image omarchy-cloud`) for sub-second launches:
+Every `omamox` subcommand is also available natively as **`omarchy vm ...`** via the `omarchy-vm` wrapper, and the native Quickshell Omarchy bar panel lives in [`packaging/omarchy-panel/`](packaging/omarchy-panel/).
+
+**TCP authentication is enabled automatically** with a `0600` token at `~/.local/share/omamox/keys/api.token` to protect the host against QEMU guest loopback access (`10.0.2.2`) and DNS rebinding. Local CLI commands use the Unix socket (`omamoxd.sock`) with zero prompts; `omamox open` auto-unlocks the browser.
+
+## Shared DevBox Hypervisor
+
+Turn a bare-metal **Omarchy Tiny** server into a locked-down multi-VM DevBox host:
 
 ```bash
-omamox run --rm              # Claim warm instance -> SSH shell -> auto-destroy on exit
-omamox run --rm --control    # Claim warm instance -> native desktop via Gliff -> auto-destroy when closed
+# 1. Configure zero-secret Tailscale OAuth (mints single-use ephemeral keys) & Tailscale Serve HTTPS
+OMAMOX_TAILSCALE_OAUTH_SECRET=tskey-client-... \
+  omamox tailscale set-oauth kClientId --tags tag:omamox --prefix devbox1
+omamox tailscale serve on
+
+# 2. Enforce host-wide isolation & Pure Tailscale SSH defaults for all new VMs
+omamox defaults set \
+  --isolate-network \
+  --pure-tailscale-ssh \
+  --no-accept-routes \
+  --cloud-init ./team-base.sh
+
+# 3. Register the remote hypervisor on your laptop
+omamox host add devbox https://devbox1.<tailnet>.ts.net --token <api-token> --default
+omamox ls                      # Queries devbox over HTTPS
+omamox ssh dev1                # Connects directly via Tailscale SSH
+omamox control dev1            # Streams desktop via Gliff over Tailscale
 ```
 
-## Native Omarchy Bar Panel
+- **`--isolate-network`**: Blocks guest traffic to host RFC1918 and link-local networks via QEMU slirp guestfwd blackholes while keeping outbound internet and Tailscale working.
+- **`--pure-tailscale-ssh` / `--no-ssh-forward`**: Disables host loopback SSH forwarding (`SSHPort = 0`); access flows exclusively through Tailscale SSH ACLs.
+- **`--no-accept-routes`**: Passes `--accept-routes=false` to `tailscale up` so guests cannot reach advertised corporate/LAN subnets.
 
-Omamox ships a native Quickshell bar panel plugin in [`packaging/omarchy-panel/`](packaging/omarchy-panel/) (installed to `/usr/share/omamox/omarchy-panel/` by the Arch `PKGBUILD`). It polls `omamox panel-status` over the local Unix socket and puts **1-click Scratch Tiny (Control or Terminal)**, running instance controls (`Control`, `SSH`, `Stop`/`Start`), and **`+ New Instance`** / **`Open Web UI`** right in your Omarchy bar.
+## Templates & Shareable Markdown Recipes
 
-## Tailnet (Remote UI + Auto-Joining VMs)
-
-Omamox pairs naturally with Tailscale in two ways:
-
-1. **Reach the Web UI from your laptop or phone** with zero open firewall ports — enable Tailscale Serve with one command (or 1 click in the Web UI) and scan the **Phone QR** code to unlock instantly:
-
-   ```bash
-   omamox tailscale serve on
-   ```
-
-2. **Auto-enroll every new VM onto your Tailnet** via a Tailscale OAuth client (recommended — mints single-use ephemeral keys that never expire) or a reusable auth key (stored `0600`, never written to `state.json`), with an optional hostname prefix:
-
-   ```bash
-   # Recommended: Tailscale OAuth client (reads secret from OMAMOX_TAILSCALE_OAUTH_SECRET or stdin)
-   OMAMOX_TAILSCALE_OAUTH_SECRET=tskey-client-... \
-     omamox tailscale set-oauth kClientId --tags tag:omamox --prefix nuc1
-
-   # Or a reusable auth key
-   omamox tailscale set-key tskey-auth-... --tags tag:omarchy --prefix nuc1
-
-   omamox new dev-ts --image base   # Joins Tailnet as nuc1-dev-ts with Tailscale SSH
-   omamox new local --image base --no-tailscale
-   ```
-
-Once enrolled, Omamox surfaces each VM's `100.x.y.z` IP, MagicDNS hostname, and ready-to-run `gliff omarchy@dev-ts.<your-tailnet>.ts.net` command in both the CLI and Web UI.
-
-## CLI Cheatsheet
-
-Every `omamox` subcommand is also available natively as **`omarchy vm ...`** via the `omarchy-vm` wrapper installed alongside `omamox` (for example, `omarchy vm ls`, `omarchy vm new dev1`, `omarchy vm control dev1`, `omarchy vm run --rm --control`, `omarchy vm open`).
+**Layer-2 Templates** seal any customized VM into a reusable copy-on-write base image:
 
 ```bash
-# Run & create instances (Tiny + passwordless login ON by default; --full auto-enables 3D GPU)
-omamox run --rm                       # Disposable scratch Tiny -> SSH -> auto-delete on exit
-omamox run --rm --control             # Disposable scratch Tiny -> Control via Gliff -> auto-delete when closed
-omamox new dev1 --image base --size s --wait
-omamox new desk1 --full --size m --image base --share ~/Work --port 3000:3000
+omamox template save dev1 team-base --desc "Omarchy Cloud + team tools"
+omamox template ls
+omamox new alice --image team-base
+```
 
-# Inspect & lifecycle
-omamox ls                             # Live CPU %, RSS RAM, and [scratch] badges
-omamox start|stop|restart|rm dev1
-omamox snap create|ls|restore|rm dev1 [snap]
-omamox clone dev1@before-upgrade dev2 --start
-omamox export dev1 dev1.omamox.tar.gz
-omamox import dev1.omamox.tar.gz --name dev1-restored
+**Recipes** are single-file Markdown blueprints (YAML frontmatter + `#cloud-config` or `#!/bin/bash` fenced block) you can share as a URL or pick directly from the **+ New Instance** modal:
 
-# Access & desktop
-omamox ssh dev1 [-- <cmd...>]         # Zero-config SSH via managed Ed25519 key
-omamox ssh --serial dev1              # Direct serial console (Ctrl-] to detach)
-omamox control dev1 [--headless]      # Control a VM's remote desktop via Gliff
-omamox cp [-r] ./app.tar.gz dev1:/tmp/
-omamox open [dev1|--new] [--print]    # Zero-token local Web UI launch
+```bash
+omamox recipe ls
+omamox recipe show pihole
+omamox recipe pull https://example.com/recipes/dev-sandbox.md
+omamox new dns1 --recipe pihole
+omamox new box1 --recipe ./my-recipe.md
+omamox new custom1 --cloud-init ./setup.sh
+```
 
-# Images, Tailnet, keys & daemon
-omamox image pull omarchy-cloud       # Pull Omarchy Cloud base image (also: omarchy-vm, omarchy-iso, or https://...)
-omamox image seal template base       # Auto-seals running VM (uses omarchy-cloud-seal on Cloud guests)
-omamox image ls
-omamox tailscale serve on|off
-omamox tailscale set-oauth <id> --tags tag:omamox --prefix host1
-omamox keys [ls|add|rm]
-omamox daemon [install|doctor]
+## Fleet Updates
+
+Manage every running VM across `local` and all saved remote hosts in `~/.config/omamox/hosts.json`:
+
+```bash
+omamox fleet ls                                        # Unified HOST / VM / STATE / IP / TAILSCALE table
+omamox fleet exec -- uname -r                          # Bounded parallel exec via QEMU Guest Agent
+omamox fleet update --snapshot-before                  # Snapshot pre-update-YYYYMMDD-HHMM + run updates
+omamox fleet update --host devbox --snapshot-before    # Scope to one hypervisor
+```
+
+## Agentic MCP & Video Recording
+
+Omamox ships a zero-dependency stdio **MCP server** (`omamox mcp`) and direct CLI primitives so AI agents (`omabot`, Claude Code, Codex, Antigravity, Pi) can boot VMs, execute commands, inspect screenshots, send keystrokes, snapshot/rollback, and record H.264 MP4 evidence:
+
+```bash
+# Run the built-in MCP server over stdio (optionally targeting a remote --host)
+omamox mcp [--host devbox]
+
+# Direct CLI primitives
+omamox screenshot dev1 --out shot.png
+omamox send-key dev1 ctrl alt f2
+omamox type dev1 "ls -la" --enter
+omamox record start dev1 --out demo.mp4 --fps 10
+omamox record status dev1
+omamox record stop dev1
+
+# Ephemeral recorded run (auto-stops & saves MP4 before cleanup)
+omamox run --rm --record demo.mp4
+```
+
+## Windows 11, Dual-GPU VFIO Gaming & Disposable Masters
+
+Omamox supports optional **Windows 11** VMs with Hyper-V enlightenments, NVIDIA Code 43 bypass, UEFI Secure Boot, `swtpm` TPM 2.0, dual-GPU VFIO passthrough (e.g. ROG Zephyrus G14 / hybrid laptops), Looking Glass IVSHMEM, unattended `Autounattend.xml` installs, and **disposable master templates** that preserve Secure Boot `OVMF_VARS` + TPM 2.0 state:
+
+```bash
+# 1. Inspect host GPUs, IOMMU groups, companion HDMI audio, and vfio-pci binding
+omamox gpu ls
+
+# 2. Pull the Fedora VirtIO Windows drivers ISO & import your Windows 11 ISO
+omamox image pull virtio-win
+omamox image import win11-iso ~/Downloads/Win11_x64.iso
+
+# 3. Create an unattended Windows 11 master VM (auto-enables TPM 2.0, Secure Boot, UEFI & Autounattend.xml)
+omamox new win11-setup --windows --iso win11-iso --virtio-iso virtio-win \
+  --vcpus 8 --mem 16384 --disk 80 --user gamer --password "changeme"
+
+# 4. Seal into a reusable master template (preserves OVMF_VARS + TPM 2.0 state; add --sysprep if running)
+omamox template save win11-setup win11-master --sysprep --desc "Clean Windows 11 gaming master"
+
+# 5. Launch a disposable copy-on-write Windows gaming clone with VFIO dGPU + Looking Glass
+omamox run --rm --windows --image win11-master \
+  --vcpus 8 --mem 16384 --pci 01:00.0,01:00.1 --looking-glass 64
+```
+
+Requires `swtpm` (`sudo pacman -S swtpm`) for TPM 2.0, `edk2-ovmf` for Secure Boot, and IOMMU + `vfio-pci` binding for secondary GPU passthrough.
+
+## Native Qt6 App (`libghostty-vt`)
+
+In addition to the embedded Web UI, Omamox includes a native C++/Qt6 Quick desktop app in [`app/`](app/) with a GPU-accelerated terminal powered by `libghostty-vt`, live Omarchy theme sync, multi-host switcher, recipe pills, and one-click Control/Recording:
+
+```bash
+make app          # Builds app/build/omamox-app via CMake (-j4)
+./app/build/omamox-app
 ```
 
 ## Requirements & Building from Source
 
-On Arch / Omarchy, only a lean QEMU stack is needed:
+On Arch / Omarchy:
 
 ```bash
 sudo pacman -S --needed qemu-base qemu-hw-display-virtio-vga edk2-ovmf openssh
 ```
 
-Optional: `gliff` (one-click Hyprland remote desktop) and `tailscale` (automatic Tailnet enrollment).
+Optional: `gliff` (native Hyprland remote desktop), `tailscale` (Tailnet enrollment & Serve), `ffmpeg` (MP4 display recording).
 
 Build and install from source (Go 1.24+):
 
@@ -175,17 +172,18 @@ make test
 sudo make install PREFIX=/usr   # Installs omamox + omarchy-vm (enables 'omarchy vm ...')
 ```
 
-Arch packaging files (`PKGBUILD`, `omarchy-vm`, `omamox.service`, `omamox-shutdown.service`, `omamox.desktop` — presented as **Virtual Omarchy**) live in [`packaging/arch/`](packaging/arch/) and support both `x86_64` and `aarch64` (including packaging `packaging/omarchy-panel/*` into `/usr/share/omamox/omarchy-panel/`).
+Arch packaging files (`PKGBUILD`, `omarchy-vm`, `omamox.service`, `omamox-shutdown.service`, `virtual-omarchy.desktop`) live in [`packaging/arch/`](packaging/arch/).
 
 ### Environment Variables
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `OMAMOX_HOST` | *(local or default host)* | Saved remote host name from `~/.config/omamox/hosts.json` |
 | `OMAMOX_LISTEN` | `127.0.0.1:8090` | Daemon HTTP + WebSocket listen address |
 | `OMAMOX_TOKEN` | *(auto-generated `0600`)* | Override TCP API token (defaults to `~/.local/share/omamox/keys/api.token`) |
 | `OMAMOX_ALLOW_HOSTS` | *(loopback, host, Tailnet)* | Extra comma-separated `Host` headers allowed on TCP requests |
-| `OMAMOX_ADDR` | *(Unix socket)* | Target a remote daemon (`http://host:8090`) |
-| `OMAMOX_DATA_DIR` | `~/.local/share/omamox` | State, images, VMs, keys, and `ssh_config` |
+| `OMAMOX_ADDR` | *(Unix socket)* | Direct daemon URL override (`https://host` or `http://host:8090`) |
+| `OMAMOX_DATA_DIR` | `~/.local/share/omamox` | State, images, VMs, recipes, recordings, keys, and `ssh_config` |
 | `OMAMOX_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/omamox` | Daemon and QEMU runtime sockets |
 | `OMAMOX_TAILSCALE_AUTHKEY` | *(empty)* | Env override for VM Tailscale auth key |
 | `OMAMOX_TAILSCALE_OAUTH_SECRET` | *(empty)* | Tailscale OAuth client secret read by `omamox tailscale set-oauth` |

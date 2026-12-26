@@ -4,17 +4,23 @@ import (
 	"bufio"
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"omamox/internal/config"
 	"omamox/internal/model"
 )
 
@@ -46,8 +52,8 @@ func startMockQMPServer(t *testing.T) (string, func() []string, func()) {
 						return
 					}
 					var req struct {
-						Execute   string            `json:"execute"`
-						Arguments map[string]string `json:"arguments"`
+						Execute   string         `json:"execute"`
+						Arguments map[string]any `json:"arguments"`
 					}
 					if err := json.Unmarshal(line, &req); err != nil {
 						return
@@ -72,7 +78,7 @@ func startMockQMPServer(t *testing.T) (string, func() []string, func()) {
 						resp := `{"return":{"running":true,"status":"` + curState + `"}}` + "\n"
 						_, _ = c.Write([]byte(resp))
 					case "human-monitor-command":
-						hmp := req.Arguments["command-line"]
+						hmp, _ := req.Arguments["command-line"].(string)
 						if strings.Contains(hmp, "missing") {
 							_, _ = c.Write([]byte(`{"return":"Could not find snapshot 'missing'\n"}` + "\n"))
 						} else if strings.Contains(hmp, "rawpflash") {
@@ -499,6 +505,9 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 	if err := os.MkdirAll(paths.DataDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(paths.OVMFVarsQCOW2, []byte("vars-qcow2"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +556,9 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 		"format=qcow2,cache=writeback,discard=unmap,detect-zeroes=unmap",
 		"-cdrom /tmp/omarchy.iso",
 		"-boot order=dc,menu=on",
-		"if=virtio,format=raw,readonly=on,file=" + paths.SeedISO,
+		"-device virtio-scsi-pci,id=omamox-seed-scsi",
+		"-drive if=none,id=omamox-seed,media=cdrom,format=raw,readonly=on,file=" + paths.SeedISO,
+		"-device scsi-cd,id=" + SeedCDROMDeviceID + ",bus=omamox-seed-scsi.0,drive=omamox-seed",
 		"hostfwd=tcp:127.0.0.1:22205-:22,hostfwd=tcp:127.0.0.1:8080-:80",
 		"-device virtio-net-pci,netdev=net0,mac=52:54:00:aa:bb:cc",
 		"local,path=/home/user/code,mount_tag=code,security_model=mapped-xattr",
@@ -833,11 +844,13 @@ func TestTailscaleDetectionIPsTagsAndProvisioning(t *testing.T) {
 		"VM_TS_ENABLE=true",
 		`VM_TS_AUTHKEY='tskey-auth-k123456'\''quote-9999'`,
 		"VM_TS_SSH=true",
+		"VM_TS_ACCEPT_ROUTES=true",
 		"VM_TS_TAGS='tag:omarchy,tag:dev'",
 		"/var/lib/omamox-tailscale-joined",
 		"pacman -S --needed --noconfirm tailscale",
 		"tailscaled.service",
-		`--timeout=30s --auth-key="$VM_TS_AUTHKEY" --hostname="$VM_TS_HOST" --operator="$VM_USER" --accept-routes`,
+		`--timeout=30s --auth-key=file:/etc/omamox/ts.key --hostname="$VM_TS_HOST" --operator="$VM_USER"`,
+		`TS_ARGS+=(--accept-routes)`,
 		`TS_ARGS+=(--ssh)`,
 		`TS_ARGS+=(--advertise-tags="$VM_TS_TAGS")`,
 	} {
@@ -1212,15 +1225,15 @@ func TestTailscaleHostnamePrefixAndLogout(t *testing.T) {
 
 func TestMintTailscaleOAuthKeyAndServeStatus(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		gotGrantType   string
-		gotClientID    string
-		gotSecret      string
-		gotBearer      string
-		gotReusable    bool
-		gotEphemeral   bool
-		gotPreauth     bool
-		gotTags        []string
+		mu           sync.Mutex
+		gotGrantType string
+		gotClientID  string
+		gotSecret    string
+		gotBearer    string
+		gotReusable  bool
+		gotEphemeral bool
+		gotPreauth   bool
+		gotTags      []string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1403,10 +1416,465 @@ func TestConvertSnapshot(t *testing.T) {
 	}
 }
 
+func TestQMPClientEjectScreendumpAndSendKey(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "qmp-devbox.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	type recorded struct {
+		Execute   string
+		Arguments map[string]any
+	}
+	var (
+		mu   sync.Mutex
+		reqs []recorded
+	)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = c.Write([]byte(`{"QMP":{"version":{"qemu":{"major":9,"minor":2,"micro":0}},"capabilities":[]}}` + "\n"))
+				rd := bufio.NewReader(c)
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var req struct {
+						Execute   string         `json:"execute"`
+						Arguments map[string]any `json:"arguments"`
+					}
+					if err := json.Unmarshal(line, &req); err != nil {
+						return
+					}
+					mu.Lock()
+					reqs = append(reqs, recorded{Execute: req.Execute, Arguments: req.Arguments})
+					mu.Unlock()
+					if req.Execute == "blockdev-open-tray" && req.Arguments["id"] == "missing-dev" {
+						_, _ = c.Write([]byte(`{"error":{"class":"DeviceNotFound","desc":"Device 'missing-dev' not found"}}` + "\n"))
+						continue
+					}
+					_, _ = c.Write([]byte(`{"return":{}}` + "\n"))
+				}
+			}(conn)
+		}
+	}()
+
+	c, err := DialQMP(sock, 2*time.Second)
+	if err != nil {
+		t.Fatalf("DialQMP: %v", err)
+	}
+	defer c.Close()
+
+	if err := c.EjectCDROM(""); err == nil {
+		t.Fatalf("expected error for empty device ID")
+	}
+	if err := c.EjectCDROM("missing-dev"); err == nil || !strings.Contains(err.Error(), "DeviceNotFound") {
+		t.Fatalf("expected DeviceNotFound error, got %v", err)
+	}
+	if err := c.EjectCDROM(SeedCDROMDeviceID); err != nil {
+		t.Fatalf("EjectCDROM: %v", err)
+	}
+	if err := c.Screendump(""); err == nil {
+		t.Fatalf("expected error for empty screendump path")
+	}
+	if err := c.Screendump("/tmp/vm-screen.ppm"); err != nil {
+		t.Fatalf("Screendump: %v", err)
+	}
+	if err := c.SendKey(nil); err == nil {
+		t.Fatalf("expected error for empty key slice")
+	}
+	if err := c.SendKey([]string{"ctrl", " "}); err == nil {
+		t.Fatalf("expected error for blank key entry")
+	}
+	if err := c.SendKey([]string{"ctrl", "alt", "del"}); err != nil {
+		t.Fatalf("SendKey: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// Filter out qmp_capabilities and failed missing-dev open-tray
+	var got []recorded
+	for _, r := range reqs {
+		if r.Execute == "qmp_capabilities" || (r.Execute == "blockdev-open-tray" && r.Arguments["id"] == "missing-dev") {
+			continue
+		}
+		got = append(got, r)
+	}
+	if len(got) != 4 {
+		t.Fatalf("expected 4 QMP calls (open-tray, remove-medium, screendump, send-key), got %d: %+v", len(got), got)
+	}
+	if got[0].Execute != "blockdev-open-tray" || got[0].Arguments["id"] != SeedCDROMDeviceID || got[0].Arguments["force"] != true {
+		t.Fatalf("unexpected blockdev-open-tray call: %+v", got[0])
+	}
+	if got[1].Execute != "blockdev-remove-medium" || got[1].Arguments["id"] != SeedCDROMDeviceID {
+		t.Fatalf("unexpected blockdev-remove-medium call: %+v", got[1])
+	}
+	if got[2].Execute != "screendump" || got[2].Arguments["filename"] != "/tmp/vm-screen.ppm" {
+		t.Fatalf("unexpected screendump call: %+v", got[2])
+	}
+	if got[3].Execute != "send-key" {
+		t.Fatalf("unexpected send-key call: %+v", got[3])
+	}
+	rawKeys, ok := got[3].Arguments["keys"].([]any)
+	if !ok || len(rawKeys) != 3 {
+		t.Fatalf("unexpected send-key payload: %+v", got[3].Arguments)
+	}
+	for i, wantKey := range []string{"ctrl", "alt", "del"} {
+		entry, _ := rawKeys[i].(map[string]any)
+		if entry["type"] != "qcode" || entry["data"] != wantKey {
+			t.Fatalf("send-key[%d] = %+v, want qcode/%s", i, entry, wantKey)
+		}
+	}
+}
+
+func TestResolveVMPathsTmpfsSecrets(t *testing.T) {
+	// Verify ResolveVMPaths puts SeedISO and BootstrapFile under RunDir (tmpfs)
+	paths := ResolveVMPaths("/var/lib/omamox/vms/vm1", "/run/user/1000/omamox/vms/vm1")
+	if paths.SeedISO != "/run/user/1000/omamox/vms/vm1/seed.iso" {
+		t.Fatalf("SeedISO = %q, want under RunDir", paths.SeedISO)
+	}
+	if paths.BootstrapFile != "/run/user/1000/omamox/vms/vm1/bootstrap.json" {
+		t.Fatalf("BootstrapFile = %q, want under RunDir", paths.BootstrapFile)
+	}
+}
+
+func TestValidateCustomCloudInitAndSeedMerging(t *testing.T) {
+	// Empty / whitespace
+	if kind, norm, err := ValidateCustomCloudInit("  \r\n\t "); err != nil || kind != "" || norm != "" {
+		t.Fatalf("empty cloud-init = (%q, %q, %v)", kind, norm, err)
+	}
+
+	// Valid #cloud-config with CRLF
+	kind, norm, err := ValidateCustomCloudInit("#cloud-config\r\npackages:\r\n  - ripgrep")
+	if err != nil || kind != "cloud-config" || norm != "#cloud-config\npackages:\n  - ripgrep\n" {
+		t.Fatalf("cloud-config = (%q, %q, %v)", kind, norm, err)
+	}
+
+	// Valid #! script with CRLF
+	kind, norm, err = ValidateCustomCloudInit("#!/bin/bash\r\necho hello")
+	if err != nil || kind != "script" || norm != "#!/bin/bash\necho hello\n" {
+		t.Fatalf("script = (%q, %q, %v)", kind, norm, err)
+	}
+
+	// Invalid payloads
+	for _, bad := range []string{
+		"packages:\n  - vim\n",
+		"#cloud-config-extra\nfoo: bar\n",
+		"#!\necho no interpreter\n",
+		"#!/bin/bash\nnull\x00byte\n",
+		"#cloud-config\n" + strings.Repeat("a", maxCustomCloudInitBytes),
+	} {
+		if _, _, err := ValidateCustomCloudInit(bad); err == nil {
+			t.Errorf("expected ValidateCustomCloudInit error for %q", bad[:min(len(bad), 32)])
+		}
+	}
+
+	// #cloud-config renders RFC 2046 multipart/mixed parseable by stdlib mime/multipart
+	customYAML := "#cloud-config\n# ==OMAMOX-decoy==\npackages:\n  - ripgrep\n  - jq\n"
+	ud := buildCloudInitUserData(ProvisionOptions{
+		Hostname:        "devbox-1",
+		Username:        "omarchy",
+		CustomCloudInit: customYAML,
+	})
+	msg, err := mail.ReadMessage(strings.NewReader(ud))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage on multipart user-data: %v\n%s", err, ud)
+	}
+	mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/mixed" || params["boundary"] == "" {
+		t.Fatalf("unexpected multipart Content-Type: %q err=%v", msg.Header.Get("Content-Type"), err)
+	}
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	var bodies []string
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("NextPart: %v", err)
+		}
+		if ct := part.Header.Get("Content-Type"); ct != `text/cloud-config; charset="utf-8"` {
+			t.Fatalf("unexpected part Content-Type: %q", ct)
+		}
+		b, err := io.ReadAll(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, string(b))
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 multipart cloud-config parts, got %d", len(bodies))
+	}
+	if !strings.HasPrefix(bodies[0], "#cloud-config\n") || !strings.Contains(bodies[0], `hostname: "devbox-1"`) {
+		t.Fatalf("unexpected base cloud-config part:\n%s", bodies[0])
+	}
+	if strings.TrimSpace(bodies[1]) != strings.TrimSpace(customYAML) {
+		t.Fatalf("unexpected user cloud-config part:\n%s", bodies[1])
+	}
+
+	// #! script places omamox-user-init.sh in seed.iso and invokes it from omamox-provision.sh
+	isoPath := filepath.Join(t.TempDir(), "script-seed.iso")
+	userScript := "#!/bin/bash\necho custom-init-ran\n"
+	if err := WriteSeedISO(isoPath, ProvisionOptions{
+		Hostname:        "script-vm",
+		Username:        "omarchy",
+		CustomCloudInit: userScript,
+	}); err != nil {
+		t.Fatalf("WriteSeedISO(script): %v", err)
+	}
+	isoRaw, err := os.ReadFile(isoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isoText := string(isoRaw)
+	for _, want := range []string{
+		"omamox-user-init.sh",
+		"echo custom-init-ran",
+		"/var/log/omamox-user-init.log",
+		`if [ "$FIRST_BOOT" = "true" ] || [ "$FORCE_PROVISION" = "1" ]; then`,
+	} {
+		if !strings.Contains(isoText, want) {
+			t.Fatalf("script seed.iso missing %q", want)
+		}
+	}
+
+	// BuildProvisionScript embeds base64 fallback for warm-pool QGA claims without CIDATA
+	warmScript := BuildProvisionScript(ProvisionOptions{
+		Hostname:        "warm-script",
+		CustomCloudInit: userScript,
+	})
+	if !strings.Contains(warmScript, base64.StdEncoding.EncodeToString([]byte(userScript))) {
+		t.Fatalf("BuildProvisionScript missing embedded base64 user-init script")
+	}
+
+	// WriteSeedISO rejects invalid CustomCloudInit
+	if err := WriteSeedISO(filepath.Join(t.TempDir(), "bad.iso"), ProvisionOptions{
+		Hostname:        "bad-ci",
+		CustomCloudInit: "not-valid-cloud-init",
+	}); err == nil {
+		t.Fatalf("expected WriteSeedISO to reject invalid CustomCloudInit")
+	}
+}
+
+func TestPureTailscaleSSHNoForwardAndAcceptRoutes(t *testing.T) {
+	noRoutes := false
+	opts := ProvisionOptions{
+		Hostname:              "dev-pure",
+		Username:              "omarchy",
+		Password:              "console-pass",
+		SSHPublicKeys:         []string{"ssh-ed25519 AAAAshouldnotappear dev@host"},
+		Tailscale:             true,
+		TailscaleAuthKey:      "tskey-auth-pure123",
+		TailscaleSSH:          false, // PureTailscaleSSH must force VM_TS_SSH=true
+		PureTailscaleSSH:      true,
+		TailscaleAcceptRoutes: &noRoutes,
+	}
+
+	ud := buildCloudInitUserData(opts)
+	if !strings.Contains(ud, "ssh_pwauth: false") {
+		t.Fatalf("PureTailscaleSSH user-data must force ssh_pwauth: false:\n%s", ud)
+	}
+	if strings.Contains(ud, "ssh_authorized_keys") || strings.Contains(ud, "AAAAshouldnotappear") {
+		t.Fatalf("PureTailscaleSSH user-data must omit ssh_authorized_keys:\n%s", ud)
+	}
+
+	script := buildProvisionScript(opts)
+	for _, want := range []string{
+		"VM_PURE_TS_SSH=true",
+		"VM_TS_SSH=true",
+		"VM_TS_ACCEPT_ROUTES=false",
+		"systemctl disable sshd.service sshd.socket",
+		"systemctl mask sshd.service sshd.socket",
+		"systemctl stop --no-block sshd.service sshd.socket",
+		`printf 'VM_TS_ACCEPT_ROUTES=%q\n' "$VM_TS_ACCEPT_ROUTES"`,
+		`if [ "${VM_TS_ACCEPT_ROUTES:-true}" = "true" ]; then`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("PureTailscaleSSH provision script missing %q:\n%s", want, script)
+		}
+	}
+	// Verify tailscale enroll helper uses --auth-key=file:/etc/omamox/ts.key (never exposes key on cmdline)
+	if !strings.Contains(script, "--auth-key=file:/etc/omamox/ts.key") || strings.Contains(script, `--auth-key="$VM_TS_AUTHKEY"`) {
+		t.Fatalf("tailscale enroll helper must pass auth key via file:/etc/omamox/ts.key:\n%s", script)
+	}
+	if strings.Contains(script, "AAAAshouldnotappear") || strings.Contains(script, "systemctl enable sshd.service") {
+		t.Fatalf("PureTailscaleSSH provision script must not inject SSH keys or enable sshd:\n%s", script)
+	}
+	if bashBin, err := exec.LookPath("bash"); err == nil {
+		for _, candidate := range []string{
+			script,
+			BuildProvisionScript(ProvisionOptions{
+				Hostname:         "bash-check",
+				Tailscale:        true,
+				TailscaleAuthKey: "tskey-auth-abc",
+				CustomCloudInit:  "#!/bin/bash\necho ok\n",
+			}),
+		} {
+			cmd := exec.Command(bashBin, "-n")
+			cmd.Stdin = strings.NewReader(candidate)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("generated provision script failed bash -n: %v\n%s", err, out)
+			}
+		}
+	}
+
+	// BuildArgsWithBoot omits hostfwd -:22 when PureTailscaleSSH or NoSSHForward is true
+	dir := t.TempDir()
+	paths := ResolveVMPaths(filepath.Join(dir, "data"), filepath.Join(dir, "run"))
+	caps := Capabilities{KVM: true}
+
+	pureVM := &model.VM{
+		Name:             "pure-box",
+		NetworkMode:      "user",
+		SSHPort:          22210,
+		PureTailscaleSSH: true,
+		PortForwards:     []model.PortForward{{Protocol: "tcp", HostIP: "127.0.0.1", HostPort: 3000, GuestPort: 3000}},
+	}
+	pureArgs := strings.Join(BuildArgsWithBoot(pureVM, paths, BootOptions{}, caps), " ")
+	if strings.Contains(pureArgs, ":22210-:22") {
+		t.Fatalf("PureTailscaleSSH must omit SSH hostfwd:\n%s", pureArgs)
+	}
+	if !strings.Contains(pureArgs, "hostfwd=tcp:127.0.0.1:3000-:3000") {
+		t.Fatalf("explicit custom port forward should be preserved:\n%s", pureArgs)
+	}
+
+	noFwdVM := &model.VM{
+		Name:         "nofwd-box",
+		NetworkMode:  "user",
+		SSHPort:      22211,
+		NoSSHForward: true,
+	}
+	noFwdArgs := strings.Join(BuildArgsWithBoot(noFwdVM, paths, BootOptions{}, caps), " ")
+	if strings.Contains(noFwdArgs, ":22211-:22") {
+		t.Fatalf("NoSSHForward must omit SSH hostfwd:\n%s", noFwdArgs)
+	}
+
+	// Verify HostDefaults JSON & Config.DefaultsPath
+	cfg := config.Config{DataDir: "/var/lib/omamox"}
+	if cfg.DefaultsPath() != "/var/lib/omamox/defaults.json" {
+		t.Fatalf("DefaultsPath() = %q", cfg.DefaultsPath())
+	}
+	defaults := model.HostDefaults{
+		IsolateNetwork:        true,
+		PureTailscaleSSH:      true,
+		TailscaleAcceptRoutes: false,
+		DefaultCloudInit:      "#cloud-config\n",
+	}
+	raw, err := json.Marshal(defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip model.HostDefaults
+	if err := json.Unmarshal(raw, &roundTrip); err != nil || roundTrip != defaults {
+		t.Fatalf("HostDefaults round-trip mismatch: %+v vs %+v (err=%v)", roundTrip, defaults, err)
+	}
+}
+
+func TestBuildIsolatedLaunchCommandAndFailClosed(t *testing.T) {
+	vm := &model.VM{
+		Name:           "dev-iso",
+		IsolateNetwork: true,
+	}
+	qemuArgs := []string{"-name", "omamox-dev-iso", "-m", "2048M"}
+	hostIPs := []string{"203.0.113.10/29", "203.0.113.11/29", "2001:db8:abcd::5/64", "127.0.0.1", "not-an-ip"}
+
+	// Non-root mode MUST fail closed (systemd user managers ignore IPAddressDeny)
+	if _, _, err := BuildIsolatedLaunchCommand(vm, "/usr/bin/qemu-system-x86_64", qemuArgs, hostIPs, false); err == nil || !strings.Contains(err.Error(), "root") {
+		t.Fatalf("expected non-root BuildIsolatedLaunchCommand to fail closed, got %v", err)
+	}
+
+	// Root mode emits system systemd-run scope without --user, denying base CIDRs + on-link subnets
+	bin, rootArgs, err := BuildIsolatedLaunchCommand(vm, "/usr/bin/qemu-system-x86_64", qemuArgs, hostIPs, true)
+	if err != nil {
+		t.Fatalf("BuildIsolatedLaunchCommand(root): %v", err)
+	}
+	if bin != "systemd-run" {
+		t.Fatalf("bin = %q, want systemd-run", bin)
+	}
+	if slices.Contains(rootArgs, "--user") {
+		t.Fatalf("root isolated launch must omit --user: %v", rootArgs)
+	}
+	if !slices.Contains(rootArgs, "--scope") || !slices.Contains(rootArgs, "--collect") {
+		t.Fatalf("expected --scope --collect in %v", rootArgs)
+	}
+	joined := strings.Join(rootArgs, " ")
+	for _, want := range []string{
+		"--description=Omamox isolated VM dev-iso",
+		"0.0.0.0/8",
+		"10.0.0.0/8",
+		"100.64.0.0/10",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"224.0.0.0/4",
+		"fc00::/7",
+		"fe80::/10",
+		"::1/128",
+		"203.0.113.8/29",
+		"2001:db8:abcd::/64",
+		"IPAddressAllow=127.0.0.53/32",
+		"-- /usr/bin/qemu-system-x86_64 -name omamox-dev-iso -m 2048M",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("BuildIsolatedLaunchCommand missing %q in:\n%s", want, joined)
+		}
+	}
+	if strings.Count(joined, "203.0.113.8/29") != 1 {
+		t.Fatalf("expected deduplicated subnet CIDR in:\n%s", joined)
+	}
+
+	// BuildArgsWithBoot omits SSH hostfwd and port forwards when IsolateNetwork=true
+	isoPaths := ResolveVMPaths(filepath.Join(t.TempDir(), "data"), filepath.Join(t.TempDir(), "run"))
+	isoArgs := strings.Join(BuildArgsWithBoot(&model.VM{
+		Name:           "iso-nofwd",
+		NetworkMode:    "user",
+		SSHPort:        22215,
+		IsolateNetwork: true,
+		PortForwards:   []model.PortForward{{Protocol: "tcp", HostIP: "127.0.0.1", HostPort: 8080, GuestPort: 80}},
+	}, isoPaths, BootOptions{}, Capabilities{KVM: true}), " ")
+	if strings.Contains(isoArgs, "hostfwd=") {
+		t.Fatalf("IsolateNetwork VM must not emit hostfwd args:\n%s", isoArgs)
+	}
+
+	// LaunchWithBoot fails closed if systemd-run is absent from PATH
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	paths := ResolveVMPaths(filepath.Join(dir, "data"), filepath.Join(dir, "run"))
+	if _, err := LaunchWithBoot(vm, paths, BootOptions{}, Capabilities{QEMUBinary: "/usr/bin/qemu-system-x86_64"}); err == nil || !strings.Contains(err.Error(), "systemd-run") {
+		t.Fatalf("expected clear systemd-run error when IsolateNetwork=true and systemd-run missing, got %v", err)
+	}
+
+	// Doctor includes systemd BPF network isolation check
+	checks := Doctor(t.TempDir())
+	foundBPF := false
+	for _, c := range checks {
+		if strings.Contains(c.Name, "systemd BPF") {
+			foundBPF = true
+			if os.Geteuid() != 0 && c.OK {
+				t.Fatalf("expected systemd BPF doctor check to be !OK when non-root: %+v", c)
+			}
+		}
+	}
+	if !foundBPF {
+		t.Fatalf("expected systemd BPF isolation check in Doctor(): %+v", checks)
+	}
+}
+
 func BenchmarkBuildArgs(b *testing.B) {
 	dir := b.TempDir()
 	paths := ResolveVMPaths(filepath.Join(dir, "data"), filepath.Join(dir, "run"))
 	_ = os.MkdirAll(paths.DataDir, 0o700)
+	_ = os.MkdirAll(paths.RunDir, 0o700)
 	_ = os.WriteFile(paths.OVMFVarsQCOW2, []byte("vars"), 0o644)
 	_ = os.WriteFile(paths.SeedISO, []byte("seed"), 0o600)
 	vm := &model.VM{
