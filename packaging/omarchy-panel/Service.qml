@@ -16,12 +16,9 @@ Item {
   property bool appInstalled: false
   property string appBin: ""
   property bool daemonRunning: false
-  property bool refreshing: false
   property bool hasBaseImage: false
-  property string defaultBaseImage: ""
   property var vms: []
   property int runningCount: 0
-  property int stoppedCount: 0
   property var pool: ({ target: 0, ready: 0, warming: 0 })
   property var host: ({ memUsedBytes: 0, memTotalBytes: 0 })
   property string pendingVmName: ""
@@ -33,7 +30,6 @@ Item {
   readonly property bool canLaunchScratch: installed && daemonRunning && hasBaseImage
   readonly property bool canOpenApp: appInstalled || installed
   readonly property bool actionBusy: actionProcess.running
-  readonly property bool busy: locateProcess.running || statusProcess.running || actionProcess.running
   readonly property string statusText: Model.headerBadge(installed, daemonRunning, runningCount, pool)
 
   property string _locateOutput: ""
@@ -78,9 +74,7 @@ Item {
   function clearRuntimeState() {
     daemonRunning = false
     hasBaseImage = false
-    defaultBaseImage = ""
     runningCount = 0
-    stoppedCount = 0
     pool = { target: 0, ready: 0, warming: 0 }
     host = { memUsedBytes: 0, memTotalBytes: 0 }
     publishVMs([])
@@ -93,7 +87,6 @@ Item {
         return
       }
       _locateOutput = ""
-      refreshing = true
       locateProcess.command = [
         "bash", "-lc",
         'printf "%s\\n%s\\n" "$(command -v omamox 2>/dev/null || true)" "$(command -v omamox-app 2>/dev/null || true)"'
@@ -113,7 +106,6 @@ Item {
     _statusFallback = useFallback === true
     _statusOutput = ""
     _statusError = ""
-    refreshing = true
     statusProcess.command = _statusFallback
       ? [omamoxBin, "ls", "--json"]
       : [omamoxBin, "panel-status"]
@@ -128,9 +120,7 @@ Item {
     }
     daemonRunning = parsed.daemonRunning
     hasBaseImage = parsed.hasBaseImage
-    defaultBaseImage = parsed.defaultBaseImage
     runningCount = parsed.runningCount
-    stoppedCount = parsed.stoppedCount
     pool = parsed.pool
     host = parsed.host
     publishVMs(parsed.vms)
@@ -311,7 +301,6 @@ Item {
         root.pollStatus(false)
       } else {
         root.installed = false
-        root.refreshing = false
         root.clearRuntimeState()
       }
     }
@@ -327,14 +316,12 @@ Item {
       var stdout = String(statusStdout.text || root._statusOutput || "")
       var stderr = String(statusStderr.text || root._statusError || "")
       if (exitCode === 0) {
-        root.refreshing = false
         root.applyStatus(stdout)
       } else if (!root._statusFallback) {
         // Older omamox binary without `panel-status` — fall back to `ls --json`.
         root.pollStatus(true)
         return
       } else {
-        root.refreshing = false
         root.clearRuntimeState()
         var errText = stderr || stdout
         if (errText !== "" && !Model.isDaemonOfflineError(errText)) {

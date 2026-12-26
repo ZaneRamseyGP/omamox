@@ -193,13 +193,13 @@ function vmSubtitle(vm) {
 function headerBadge(installed, daemonRunning, runningCount, pool) {
   if (!installed) return "Not installed"
   if (!daemonRunning) return "Daemon off"
-  if (pool && pool.ready > 0) return "● " + pool.ready + " Warm"
+  if (pool && pool.ready > 0) return pool.ready + " Warm"
   if (runningCount > 0) return "Running: " + runningCount
   if (pool && pool.warming > 0) return "Warming…"
   return "Idle"
 }
 
-function headerMeta(installed, checkedInstall, daemonRunning, runningCount, vmCount, pool, host) {
+function headerMeta(installed, checkedInstall, daemonRunning, runningCount, vmCount, host) {
   if (!checkedInstall) return "Checking status…"
   if (!installed) return "Install omamox to manage VMs"
   if (!daemonRunning) return "Start omamox.service to launch VMs"
