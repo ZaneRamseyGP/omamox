@@ -17,9 +17,9 @@ Panel {
 
   // Up and down change lines, left and right step through the line's stops,
   // and only the stop the cursor is on is lit.
-  property string focusSection: "scratchScreen"
+  property string focusSection: "scratch"
   property int vmIndex: 0
-  property string keyStopName: "row"
+  property string keyStopName: "screen"
   property bool cursorActive: false
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
@@ -38,13 +38,14 @@ Panel {
     : (omamox.pool.warming > 0 ? "Warming…" : "")
 
   function navSections() {
-    var sections = ["header", "scratchScreen", "scratchTerminal"]
+    var sections = ["header", "scratch"]
     if (omamox.vms.length > 0) sections.push("vms")
     return sections
   }
 
   function lineStops(section, index) {
     if (section === "header") return ["open", "new"]
+    if (section === "scratch") return ["screen", "terminal"]
     if (section === "vms") {
       var vm = omamox.vms[index]
       return vm && vm.running ? ["screen", "terminal", "stop"] : ["start"]
@@ -67,7 +68,7 @@ Panel {
 
   function ensureCursor() {
     vmIndex = Math.max(0, Math.min(vmIndex, omamox.vms.length - 1))
-    if (navSections().indexOf(focusSection) === -1) focusSection = "scratchScreen"
+    if (navSections().indexOf(focusSection) === -1) focusSection = "scratch"
   }
 
   function moveCursor(dx, dy) {
@@ -148,10 +149,9 @@ Panel {
     if (focusSection === "header") {
       if (keyStop === "new") triggerNewVm()
       else triggerOpenApp()
-    } else if (focusSection === "scratchScreen") {
-      triggerScratchScreen()
-    } else if (focusSection === "scratchTerminal") {
-      triggerScratchTerminal()
+    } else if (focusSection === "scratch") {
+      if (keyStop === "terminal") triggerScratchTerminal()
+      else triggerScratchScreen()
     } else {
       activateVm(omamox.vms[vmIndex], keyStop)
     }
@@ -162,7 +162,8 @@ Panel {
 
   onOpenedChanged: if (opened) {
     cursorActive = false
-    focusSection = "scratchScreen"
+    focusSection = "scratch"
+    keyStopName = "screen"
     if (panelFlick) panelFlick.contentY = 0
     omamox.refresh(true)
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
@@ -335,24 +336,29 @@ Panel {
               }
             }
 
-            PanelRow {
-              glyph: "󰍹"
-              title: "Screen"
-              subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Disposable desktop · gone when closed")
-              available: omamox.canLaunchScratch
-              hasCursor: root.hasStop("scratchScreen", "row")
-              onEntered: root.setCursor("scratchScreen")
-              onTriggered: root.triggerScratchScreen()
-            }
+            RowLayout {
+              width: parent.width
+              spacing: Style.space(6)
 
-            PanelRow {
-              glyph: "󰞷"
-              title: "Terminal"
-              subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Disposable shell · gone on exit")
-              available: omamox.canLaunchScratch
-              hasCursor: root.hasStop("scratchTerminal", "row")
-              onEntered: root.setCursor("scratchTerminal")
-              onTriggered: root.triggerScratchTerminal()
+              ScratchTile {
+                glyph: "󰍹"
+                title: "Screen"
+                subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Gone when closed")
+                available: omamox.canLaunchScratch
+                hasCursor: root.hasStop("scratch", "screen")
+                onEntered: root.setCursor("scratch", "screen")
+                onTriggered: root.triggerScratchScreen()
+              }
+
+              ScratchTile {
+                glyph: "󰞷"
+                title: "Terminal"
+                subtitle: Model.scratchHint(omamox.installed, omamox.daemonRunning, omamox.hasBaseImage, "Gone on exit")
+                available: omamox.canLaunchScratch
+                hasCursor: root.hasStop("scratch", "terminal")
+                onEntered: root.setCursor("scratch", "terminal")
+                onTriggered: root.triggerScratchTerminal()
+              }
             }
           }
 
@@ -452,6 +458,61 @@ Panel {
     enabled: omamox.canOpenApp
     hasCursor: root.hasStop("header", stop)
     onHovered: function(on) { if (on) root.setCursor("header", stop) }
+  }
+
+  // Side-by-side borderless tile for the two disposable Scratch Tiny actions.
+  component ScratchTile: CursorSurface {
+    id: tile
+    property string glyph: ""
+    property string title: ""
+    property string subtitle: ""
+    property bool available: true
+    signal entered()
+    signal triggered()
+
+    Layout.fillWidth: true
+    Layout.preferredWidth: 1
+    implicitHeight: tileContent.implicitHeight + Style.space(20)
+    foreground: root.foreground
+    opacity: available ? 1.0 : 0.5
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: tile.available ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onEntered: tile.entered()
+      onClicked: if (tile.available) tile.triggered()
+    }
+
+    Column {
+      id: tileContent
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(4)
+
+      Label {
+        anchors.horizontalCenter: parent.horizontalCenter
+        text: tile.glyph
+        font.pixelSize: Math.round(Style.font.display * 1.2)
+      }
+
+      Label {
+        width: parent.width
+        horizontalAlignment: Text.AlignHCenter
+        text: tile.title
+      }
+
+      Label {
+        width: parent.width
+        horizontalAlignment: Text.AlignHCenter
+        text: tile.subtitle
+        color: root.dim
+        font.pixelSize: Style.font.caption
+      }
+    }
   }
 
   // A borderless two-line row: a leading glyph (or a status dot when there is

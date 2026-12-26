@@ -188,11 +188,24 @@ func (m *Manager) resolvePullShortcut(spec pullSpec) (pullSpec, error) {
 			spec.TinyReady = true
 			return spec, nil
 		}
-		mf, err := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), channel))
-		if err != nil {
-			return pullSpec{}, err
+		cloudChannel := "cloud-" + channel
+		if arch == "aarch64" {
+			cloudChannel += "-aarch64"
 		}
-		imgURL, imgSHA, imgVer := pickCloudEntry(mf.Cloud, arch)
+		var mf *omarchyManifest
+		var imgURL, imgSHA, imgVer string
+		if cloudMF, cerr := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), cloudChannel)); cerr == nil {
+			mf = cloudMF
+			imgURL, imgSHA, imgVer = pickCloudEntry(cloudMF.Cloud, arch)
+		}
+		if imgURL == "" {
+			fallbackMF, err := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), channel))
+			if err != nil {
+				return pullSpec{}, err
+			}
+			mf = fallbackMF
+			imgURL, imgSHA, imgVer = pickCloudEntry(fallbackMF.Cloud, arch)
+		}
 		if imgURL == "" {
 			return pullSpec{}, fmt.Errorf(
 				"%w: Omarchy Cloud image (%s/%s) is not yet published in latest.json — build and import locally with omarchy-cloud-make/omarchy-cloud-export + `omamox image import`, set OMAMOX_CLOUD_IMAGE_URL, or pull `omarchy-vm` / `omarchy-iso`",
