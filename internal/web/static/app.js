@@ -1387,10 +1387,10 @@
           <div class="onboarding-steps">
             <div class="onboarding-step">
               <span class="step-num">Step 01 · Image</span>
-              <h3>Pull or Import an Omarchy Image</h3>
-              <p>Download the official Omarchy ISO in 1 click, pull any <code class="mono">.qcow2</code>/<code class="mono">.iso</code> URL, or import a local file.</p>
+              <h3>Pull or Import an Omarchy Cloud Image</h3>
+              <p>Pull the pre-built <strong>Omarchy Cloud</strong> base image (<code class="mono">cloud-init</code> + <code class="mono">vkms</code> + <code class="mono">gliff</code>), pull an Omarchy VM/ISO URL, or import a local <code class="mono">.qcow2</code>/<code class="mono">.raw</code>/<code class="mono">.raw.zst</code>.</p>
               <div class="panel-actions">
-                <button type="button" class="btn btn-quick btn-sm" data-action="pull-omarchy-iso">⬇ Pull Omarchy 4.6.3 ISO</button>
+                <button type="button" class="btn btn-quick btn-sm" data-action="pull-omarchy-cloud">⬇ Pull Omarchy Cloud</button>
                 <button type="button" class="btn btn-sm" data-action="pull-image-url">Pull URL</button>
                 <button type="button" class="btn btn-sm" data-action="import-image">Import Local</button>
               </div>
@@ -2631,7 +2631,7 @@
               <p class="panel-sub">Base templates, installer ISOs, and optional pre-warmed Tiny standby.</p>
             </div>
             <div class="panel-actions">
-              <button type="button" class="btn btn-quick btn-sm" data-action="pull-omarchy-iso">⬇ Pull Omarchy 4.6.3 ISO</button>
+              <button type="button" class="btn btn-quick btn-sm" data-action="pull-omarchy-cloud">⬇ Pull Omarchy Cloud</button>
               <button type="button" class="btn btn-sm" data-action="pull-image-url">Pull URL</button>
               <button type="button" class="btn btn-sm" data-action="import-image">Import Local</button>
             </div>
@@ -2653,7 +2653,7 @@
           <div id="pull-jobs-wrap">${renderPullJobsHTML()}</div>
 
           ${sortedImages.length === 0
-            ? `<div class="ssh-keys-empty">No images imported yet. Pull the Omarchy 4.6.3 ISO, pull a qcow2 URL, or import a local image.</div>`
+            ? `<div class="ssh-keys-empty">No images imported yet. Pull Omarchy Cloud, pull a URL/shortcut (<code class="mono">omarchy-vm</code>, <code class="mono">omarchy-iso</code>), or import a local <code class="mono">.qcow2</code>/<code class="mono">.raw</code>/<code class="mono">.raw.zst</code>.</div>`
             : `
               <div class="table-scroll">
                 <table class="data-table">
@@ -3560,11 +3560,11 @@
   }
 
   // ---- Image Pull & Import Modals ----
-  async function startOmarchyISOPull(triggerBtn) {
+  async function startOmarchyShortcutPull(shortcut, label, triggerBtn) {
     const run = async () => {
-      const job = await api('POST', '/api/v1/images/pull', { url: 'omarchy-iso' });
+      const job = await api('POST', '/api/v1/images/pull', { url: shortcut });
       upsertPullJob(job);
-      toast(`Downloading ${job.name || 'Omarchy 4.6.3 ISO'}...`, 'success');
+      toast(`Downloading ${job.name || label}...`, 'success');
       if (state.view !== 'settings' && !(state.view === 'instances' && state.vms.length === 0)) {
         navigate('settings', null, null, true, { settingsTarget: 'images' });
       } else {
@@ -3574,7 +3574,7 @@
     if (triggerBtn) {
       await withBusyButton(triggerBtn, 'Starting...', run, 'Pull failed');
       triggerBtn.disabled = false;
-      triggerBtn.textContent = triggerBtn.dataset.idleLabel || '⬇ Pull Omarchy 4.6.3 ISO';
+      triggerBtn.textContent = triggerBtn.dataset.idleLabel || label;
     } else {
       try { await run(); } catch (err) { toast(`Pull failed: ${err.message}`, 'error'); }
     }
@@ -3589,9 +3589,9 @@
       errPrefix: 'Pull failed',
       bodyHTML: `
         <div class="field">
-          <label for="pull-url">HTTPS URL</label>
-          <input class="input mono" id="pull-url" name="url" required placeholder="https://iso.omarchy.org/omarchy-4.6.3-x86.iso">
-          <span class="hint-text">Supports <code class="mono">.iso</code>, <code class="mono">.qcow2</code>, <code class="mono">.qcow2.gz</code>, and <code class="mono">.qcow2.zst</code>.</span>
+          <label for="pull-url">HTTPS URL or Shortcut</label>
+          <input class="input mono" id="pull-url" name="url" required placeholder="omarchy-cloud, omarchy-vm, omarchy-iso, or https://...">
+          <span class="hint-text">Built-in shortcuts: <code class="mono">omarchy-cloud</code>, <code class="mono">omarchy-cloud-edge</code>, <code class="mono">omarchy-vm</code>, <code class="mono">omarchy-iso</code>. Supports <code class="mono">.qcow2</code>, <code class="mono">.raw</code>, <code class="mono">.raw.zst</code>, <code class="mono">.gz</code>, <code class="mono">.iso</code>.</span>
         </div>
         <div class="form-grid-2">
           <div class="field">
@@ -3772,7 +3772,8 @@
     'scratch-tiny': (el) => launchScratchTiny(el),
     'import-vm': () => openImportVMModal(),
     'import-image': () => openImportImageModal(),
-    'pull-omarchy-iso': (el) => startOmarchyISOPull(el),
+    'pull-omarchy-cloud': (el) => startOmarchyShortcutPull('omarchy-cloud', '⬇ Pull Omarchy Cloud', el),
+    'pull-omarchy-iso': (el) => startOmarchyShortcutPull('omarchy-iso', '⬇ Pull Omarchy 4.6.3 ISO', el),
     'pull-image-url': () => openPullImageModal()
   };
 

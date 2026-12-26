@@ -879,6 +879,66 @@ func TestTailscaleDetectionIPsTagsAndProvisioning(t *testing.T) {
 	}
 }
 
+func TestOmarchyCloudSeedAndProvisioning(t *testing.T) {
+	// Key-only default keeps ssh_pwauth disabled and lock_passwd enabled, matching Omarchy Cloud security.
+	udKeyOnly := buildCloudInitUserData(ProvisionOptions{
+		Hostname:     "cloud-1",
+		Username:     "omarchy",
+		SSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host",
+	})
+	for _, want := range []string{
+		"ssh_pwauth: false",
+		"lock_passwd: true",
+		"groups: [wheel, video, render]",
+		"ssh_authorized_keys:",
+	} {
+		if !strings.Contains(udKeyOnly, want) {
+			t.Fatalf("key-only cloud-init user-data missing %q:\n%s", want, udKeyOnly)
+		}
+	}
+	if strings.Contains(udKeyOnly, "input") || strings.Contains(udKeyOnly, "chpasswd:") {
+		t.Fatalf("key-only cloud-init user-data should omit input group and chpasswd:\n%s", udKeyOnly)
+	}
+
+	// Explicit password unlocks account and enables ssh_pwauth + chpasswd.
+	udPass := buildCloudInitUserData(ProvisionOptions{
+		Hostname: "cloud-2",
+		Username: "dev",
+		Password: "secret",
+	})
+	for _, want := range []string{
+		"ssh_pwauth: true",
+		"lock_passwd: false",
+		"chpasswd:",
+	} {
+		if !strings.Contains(udPass, want) {
+			t.Fatalf("password cloud-init user-data missing %q:\n%s", want, udPass)
+		}
+	}
+
+	// Provisioning script detects Omarchy Cloud, preserves first-boot cloud-init SSH host keys,
+	// delegates user/vkms setup to omarchy-cloud-setup, and adds seat/docker groups when present.
+	script := BuildProvisionScript(ProvisionOptions{
+		InstanceID:        "iid-cloud-1",
+		Hostname:          "cloud-1",
+		Username:          "omarchy",
+		Mode:              model.ModeTiny,
+		PasswordlessLogin: true,
+	})
+	for _, want := range []string{
+		"IS_OMARCHY_CLOUD=true",
+		`[ -n "$CURRENT_INSTANCE_ID" ] || [ ! -f /etc/ssh/ssh_host_ed25519_key ]`,
+		"ssh-keygen -q -t ed25519",
+		"for grp in wheel video render seat docker; do",
+		"/usr/local/bin/omarchy-cloud-setup || true",
+		`[ "$IS_OMARCHY_CLOUD" != "true" ]`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("BuildProvisionScript missing Omarchy Cloud logic %q:\n%s", want, script)
+		}
+	}
+}
+
 func TestMergeSnapshotMetadata(t *testing.T) {
 	ts := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	diskSnaps := []model.Snapshot{

@@ -164,13 +164,21 @@ func buildCloudInitUserData(opts ProvisionOptions) string {
 	b.WriteString("#cloud-config\n")
 	b.WriteString(fmt.Sprintf("hostname: %q\n", opts.Hostname))
 	b.WriteString("manage_etc_hosts: true\n")
-	b.WriteString("ssh_pwauth: true\n")
+	if opts.Password != "" {
+		b.WriteString("ssh_pwauth: true\n")
+	} else {
+		b.WriteString("ssh_pwauth: false\n")
+	}
 	b.WriteString("users:\n")
 	b.WriteString(fmt.Sprintf("  - name: %q\n", opts.Username))
-	b.WriteString("    groups: [wheel, video, input, audio]\n")
+	b.WriteString("    groups: [wheel, video, render]\n")
 	b.WriteString("    shell: /bin/bash\n")
 	b.WriteString("    sudo: ALL=(ALL) NOPASSWD:ALL\n")
-	b.WriteString("    lock_passwd: false\n")
+	if opts.Password != "" {
+		b.WriteString("    lock_passwd: false\n")
+	} else {
+		b.WriteString("    lock_passwd: true\n")
+	}
 	if keys := collectSSHKeys(opts); len(keys) > 0 {
 		b.WriteString("    ssh_authorized_keys:\n")
 		for _, key := range keys {
@@ -265,16 +273,36 @@ elif [ -n "$SEED_HASH" ] && [ -f /var/lib/omamox-seed.sha256 ] && [ "$(cat /var/
   exit 0
 fi
 
-# 0. Reset per-instance machine-id, SSH host keys, and Tailscale node state on clone or new VM from sealed image
+# Detect native Omarchy Cloud guest image (cloud-init + vkms headless Hyprland + gliff)
+IS_OMARCHY_CLOUD=false
+if [ -x /usr/local/bin/omarchy-cloud-setup ] ||
+   grep -qx 'profile=cloud' /var/lib/omarchy/image/target /var/lib/omarchy/image/target.booted 2>/dev/null ||
+   grep -qx 'cloud' /etc/omarchy/profile 2>/dev/null; then
+  IS_OMARCHY_CLOUD=true
+fi
+
+# 0. Reset per-instance machine-id, SSH host keys, and Tailscale node state on clone or warm-pool claim.
+# On fresh first boot of an Omarchy Cloud image (CURRENT_INSTANCE_ID empty), cloud-init has already
+# generated fresh per-instance machine-id and ed25519+rsa SSH host keys, so preserve them.
 if [ "$IDENTITY_CHANGED" = "true" ]; then
   if [ -n "$CURRENT_INSTANCE_ID" ] || [ ! -s /etc/machine-id ]; then
     rm -f /etc/machine-id
     systemd-machine-id-setup 2>/dev/null || dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
   fi
-  rm -f /etc/ssh/ssh_host_*
-  ssh-keygen -A >/dev/null 2>&1 || true
-  systemctl stop tailscaled.service 2>/dev/null || true
-  rm -f /var/lib/tailscale/tailscaled.state /var/lib/omamox-tailscale-joined /etc/omamox/tailscale.env
+  if [ -n "$CURRENT_INSTANCE_ID" ] || [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+    rm -f /etc/ssh/ssh_host_*
+    if [ "$IS_OMARCHY_CLOUD" = "true" ]; then
+      ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key >/dev/null 2>&1 || true
+      ssh-keygen -q -t rsa -N "" -f /etc/ssh/ssh_host_rsa_key >/dev/null 2>&1 || true
+    else
+      ssh-keygen -A >/dev/null 2>&1 || true
+    fi
+    systemctl is-active -q sshd.service 2>/dev/null && systemctl reload sshd.service 2>/dev/null || true
+  fi
+  if [ -n "$CURRENT_INSTANCE_ID" ] || [ -f /var/lib/tailscale/tailscaled.state ]; then
+    systemctl stop tailscaled.service 2>/dev/null || true
+    rm -f /var/lib/tailscale/tailscaled.state /var/lib/omamox-tailscale-joined /etc/omamox/tailscale.env
+  fi
 fi
 
 # 1. Hostname
@@ -283,10 +311,15 @@ if [ -f /etc/hosts ] && grep -q '^127\.0\.1\.1' /etc/hosts; then
   sed -i -E "s/^127\.0\.1\.1.*/127.0.1.1\t$VM_HOST/" /etc/hosts 2>/dev/null || true
 fi
 
-# 2. Ensure user exists with sudo + desktop groups (initial password applied only on first boot)
+# 2. Ensure user exists with sudo + Omarchy Cloud / desktop groups (initial password applied only on first boot)
 if ! id "$VM_USER" >/dev/null 2>&1; then
-  useradd -m -G wheel,video,input,audio -s /bin/bash "$VM_USER"
+  useradd -m -G wheel,video,render -s /bin/bash "$VM_USER"
 fi
+for grp in wheel video render seat docker; do
+  if getent group "$grp" >/dev/null 2>&1; then
+    usermod -aG "$grp" "$VM_USER" 2>/dev/null || true
+  fi
+done
 if [ "$FIRST_BOOT" = "true" ] && [ -n "$VM_PASS" ]; then
   printf '%s:%s\n' "$VM_USER" "$VM_PASS" | chpasswd
   passwd -u "$VM_USER" 2>/dev/null || true
@@ -323,8 +356,12 @@ if [ -n "$USER_HOME" ] && [ -d "$USER_HOME/.local/share/omarchy/bin" ]; then
   export PATH="$USER_HOME/.local/share/omarchy/bin:$PATH"
 fi
 
-# 4. Configure Omarchy mode (tiny vs full)
-if [ "$VM_TINY" = "true" ] && [ -n "$USER_HOME" ]; then
+# 4. Configure Omarchy Cloud / Tiny / Full mode
+if [ "$IS_OMARCHY_CLOUD" = "true" ]; then
+  if [ -x /usr/local/bin/omarchy-cloud-setup ]; then
+    /usr/local/bin/omarchy-cloud-setup || true
+  fi
+elif [ "$VM_TINY" = "true" ] && [ -n "$USER_HOME" ]; then
   mkdir -p "$USER_HOME/.local/state/omarchy"
   : > "$USER_HOME/.local/state/omarchy/tiny"
   chown -R "$VM_USER:$VM_USER" "$USER_HOME/.local"
@@ -332,13 +369,14 @@ elif [ -n "$USER_HOME" ]; then
   rm -f "$USER_HOME/.local/state/omarchy/tiny"
 fi
 
-# 5. Passwordless login (default ON for Omamox instances)
+# 5. Passwordless login (default ON for Omamox instances; serial autologin on Cloud + greetd on Full/legacy)
 SERIAL_DROPIN=/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf
 if [ "$VM_AUTOLOGIN" = "true" ]; then
-  if command -v omarchy-system-login >/dev/null 2>&1; then
-    omarchy-system-login "$VM_USER" --autologin || true
-  elif [ -d /etc/greetd ]; then
-    cat > /etc/greetd/config.toml <<EOF
+  if [ "$IS_OMARCHY_CLOUD" != "true" ]; then
+    if command -v omarchy-system-login >/dev/null 2>&1; then
+      omarchy-system-login "$VM_USER" --autologin || true
+    elif [ -d /etc/greetd ]; then
+      cat > /etc/greetd/config.toml <<EOF
 [terminal]
 vt = 1
 
@@ -350,6 +388,7 @@ user = "$VM_USER"
 command = "agreety --cmd 'uwsm start hyprland-uwsm.desktop'"
 user = "greeter"
 EOF
+    fi
   fi
   # Also allow passwordless serial console login for omamox console / Web Terminal
   mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d
@@ -361,7 +400,7 @@ ExecStart=-/sbin/agetty -o '-p -f -- \\u' --keep-baud 115200,57600,38400,9600 --
     systemctl daemon-reload 2>/dev/null || true
   fi
 else
-  if command -v omarchy-system-login >/dev/null 2>&1; then
+  if [ "$IS_OMARCHY_CLOUD" != "true" ] && command -v omarchy-system-login >/dev/null 2>&1; then
     omarchy-system-login "$VM_USER" || true
   fi
   if [ -f "$SERIAL_DROPIN" ]; then
@@ -418,7 +457,7 @@ fi
 	b.WriteString("if [ -n \"$VM_INSTANCE_ID\" ]; then printf '%s\\n' \"$VM_INSTANCE_ID\" > /var/lib/omamox-instance-id; fi\n")
 	b.WriteString("if [ \"$FIRST_BOOT\" = \"true\" ]; then\n")
 	b.WriteString("  touch /var/lib/omamox-provisioned\n")
-	b.WriteString("  if [ \"$VM_AUTOLOGIN\" = \"true\" ] || [ \"$FORCE_PROVISION\" = \"1\" ]; then\n")
+	b.WriteString("  if [ \"$IS_OMARCHY_CLOUD\" != \"true\" ] && { [ \"$VM_AUTOLOGIN\" = \"true\" ] || [ \"$FORCE_PROVISION\" = \"1\" ]; }; then\n")
 	b.WriteString("    systemctl restart --no-block greetd.service 2>/dev/null || true\n")
 	b.WriteString("  fi\n")
 	b.WriteString("fi\n")

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -337,6 +338,111 @@ func TestCancelPullJobAndCloseCleanup(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(m.Config().ImagesDir()); len(entries) != 0 {
 		t.Fatalf("expected no leftover temp files after Close(), got %d entries", len(entries))
+	}
+}
+
+func TestOmarchyCloudManifestPullImportAndSeal(t *testing.T) {
+	t.Setenv("OMAMOX_CLOUD_IMAGE_URL", "")
+	cloudPayload := []byte("omarchy-cloud-qcow2-payload")
+	cloudSum := sha256.Sum256(cloudPayload)
+	cloudSHA := hex.EncodeToString(cloudSum[:])
+
+	vmPayload := []byte("omarchy-vm-qcow2-payload")
+	vmSum := sha256.Sum256(vmPayload)
+	vmSHA := hex.EncodeToString(vmSum[:])
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stable/latest.json":
+			// Simulate stable before .cloud is published (has .vm only).
+			fmt.Fprintf(w, `{"version":"4.6.3","channel":"stable","vm":{"url":"%s/omarchy-4.6.3.qcow2","sha256":"%s"}}`, srv.URL, vmSHA)
+		case "/edge/latest.json":
+			fmt.Fprintf(w, `{"version":"2026.12.25-edge","channel":"edge","cloud":{"x86_64":{"qcow2_url":"%s/omarchy-cloud-2026.12.25-x86_64.qcow2","sha256":"%s"},"aarch64":{"qcow2_url":"%s/omarchy-cloud-2026.12.25-aarch64.qcow2","sha256":"%s"}}}`, srv.URL, cloudSHA, srv.URL, cloudSHA)
+		case "/omarchy-cloud-2026.12.25-x86_64.qcow2", "/omarchy-cloud-2026.12.25-aarch64.qcow2":
+			_, _ = w.Write(cloudPayload)
+		case "/omarchy-4.6.3.qcow2":
+			_, _ = w.Write(vmPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	m, _ := newTestManager(t)
+	m.ops.manifestBaseURL = srv.URL
+
+	// 1. omarchy-cloud returns a clear ErrNotFound when stable latest.json has no .cloud section yet.
+	if _, err := m.StartImagePull(model.PullImageRequest{URL: "omarchy-cloud"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when .cloud missing from manifest, got: %v", err)
+	}
+
+	// 2. omarchy-cloud-edge resolves arch-specific .cloud.qcow2_url + SHA256 and marks TinyReady=true.
+	job, err := m.StartImagePull(model.PullImageRequest{URL: "omarchy-cloud-edge"})
+	if err != nil {
+		t.Fatalf("StartImagePull omarchy-cloud-edge: %v", err)
+	}
+	done := waitPullJobDone(t, m, job.ID)
+	if done.Status != "done" {
+		t.Fatalf("omarchy-cloud-edge pull failed: %+v", done)
+	}
+	img, err := m.store.GetImage("omarchy-cloud-2026.12.25-edge")
+	if err != nil || img.Kind != model.ImageKindBase || !img.TinyReady {
+		t.Fatalf("unexpected pulled cloud image: %+v err=%v", img, err)
+	}
+
+	// 3. omarchy-vm resolves .vm.url + SHA256 from stable latest.json.
+	vmJob, err := m.StartImagePull(model.PullImageRequest{URL: "omarchy-vm"})
+	if err != nil {
+		t.Fatalf("StartImagePull omarchy-vm: %v", err)
+	}
+	vmDone := waitPullJobDone(t, m, vmJob.ID)
+	if vmDone.Status != "done" {
+		t.Fatalf("omarchy-vm pull failed: %+v", vmDone)
+	}
+	if vmImg, err := m.store.GetImage("omarchy-4.6.3"); err != nil || vmImg.Kind != model.ImageKindBase || !vmImg.TinyReady {
+		t.Fatalf("unexpected pulled vm image: %+v err=%v", vmImg, err)
+	}
+
+	// 4. OMAMOX_CLOUD_IMAGE_URL env override resolves omarchy-cloud directly.
+	t.Setenv("OMAMOX_CLOUD_IMAGE_URL", srv.URL+"/omarchy-cloud-2026.12.25-x86_64.qcow2")
+	envJob, err := m.StartImagePull(model.PullImageRequest{URL: "omarchy-cloud", Name: "cloud-env"})
+	if err != nil {
+		t.Fatalf("StartImagePull env override: %v", err)
+	}
+	if envDone := waitPullJobDone(t, m, envJob.ID); envDone.Status != "done" {
+		t.Fatalf("env override cloud pull failed: %+v", envDone)
+	}
+
+	// 5. ImportImage auto-decompresses .raw.gz and auto-marks omarchy-cloud base images as TinyReady.
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte("raw-cloud-disk-bytes"))
+	_ = gw.Close()
+	gzSrc := filepath.Join(t.TempDir(), "omarchy-cloud-2026.12.25-x86_64.raw.gz")
+	if err := os.WriteFile(gzSrc, gzBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write gzSrc: %v", err)
+	}
+	imported, err := m.ImportImage(model.ImportImageRequest{
+		Name:       "omarchy-cloud-local",
+		SourcePath: gzSrc,
+		Copy:       true,
+	})
+	if err != nil {
+		t.Fatalf("ImportImage .raw.gz: %v", err)
+	}
+	if !imported.TinyReady || imported.Kind != model.ImageKindBase || !strings.HasSuffix(imported.Path, ".raw") {
+		t.Fatalf("unexpected imported cloud image: %+v", imported)
+	}
+	rawBytes, err := os.ReadFile(imported.Path)
+	if err != nil || string(rawBytes) != "raw-cloud-disk-bytes" {
+		t.Fatalf("decompressed import content mismatch: %q err=%v", string(rawBytes), err)
+	}
+
+	// 6. sealAutoPrepScript delegates to omarchy-cloud-seal when present on Omarchy Cloud guests.
+	sealScript := sealAutoPrepScript()
+	if !strings.Contains(sealScript, "/usr/local/bin/omarchy-cloud-seal --keep-users") {
+		t.Fatalf("sealAutoPrepScript missing omarchy-cloud-seal branch:\n%s", sealScript)
 	}
 }
 

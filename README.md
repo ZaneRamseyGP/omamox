@@ -67,25 +67,28 @@ Running on a headless bare-metal **Omarchy Tiny** box on your LAN or behind a cu
 omamox daemon --listen 0.0.0.0:8090 --allow-hosts omamox.lan
 ```
 
-## Golden Tiny Image & Instant Scratch VMs
+## Omarchy Cloud Base Images & Instant Scratch VMs
 
-Install Omarchy once, seal it into a golden `base` image, and every new VM boots from an instant copy-on-write `qcow2` overlay:
+Omamox is built around **Omarchy Cloud** UEFI GPT images (`cloud-init` NoCloud, `growpart`, `vkms` headless Hyprland, `gliff`, `qemu-guest-agent`, `tailscale`, and `docker` pre-wired) — every new VM boots directly from a thin copy-on-write `qcow2` overlay with zero manual installation:
 
 ```bash
-# 1. Pull the official Omarchy ISO and boot a template VM
-omamox image pull omarchy-iso
-omamox new template --iso omarchy-4.6.3 --disk 30
-omamox open template
+# 1. Pull the Omarchy Cloud base image (or import a local omarchy-cloud-make / omarchy-cloud-export artifact)
+omamox image pull omarchy-cloud
+# Or import a local build (.qcow2, .raw, or .raw.zst):
+omamox image import omarchy-cloud ~/omarchy-iso/release/omarchy-cloud-2026.12.25-x86_64.qcow2
 
-# 2. Seal directly from the running template (auto-preps first-boot units, resets identity, shuts down, and seals)
-omamox image seal template base --desc "Omarchy golden image"
+# Other built-in pull shortcuts: omarchy-cloud-edge, omarchy-vm, omarchy-iso
+omamox image pull omarchy-vm
+
+# Optional: customize a running Omarchy Cloud VM and seal a Layer-2 template (delegates to omarchy-cloud-seal)
+omamox image seal dev1 team-base --desc "Omarchy Cloud + team tools"
 ```
 
-Once `base` is sealed, turn on **Keep 1 Tiny warm for instant launch** in Web UI **Settings** (or `omamox pool set 1 --image base`) for sub-second launches:
+Once a base image is imported, turn on **Keep 1 Tiny warm for instant launch** in Web UI **Settings** (or `omamox pool set 1 --image omarchy-cloud`) for sub-second launches:
 
 ```bash
-omamox run --rm              # Claim warm Tiny -> SSH shell -> auto-destroy on exit
-omamox run --rm --gliff      # Claim warm Tiny -> native Gliff window -> auto-destroy when closed
+omamox run --rm              # Claim warm instance -> SSH shell -> auto-destroy on exit
+omamox run --rm --gliff      # Claim warm instance -> native Gliff window -> auto-destroy when closed
 ```
 
 ## Native Omarchy Bar Panel
@@ -143,8 +146,8 @@ omamox cp [-r] ./app.tar.gz dev1:/tmp/
 omamox open [dev1|--new] [--print]    # Zero-token local Web UI launch
 
 # Images, Tailnet, keys & daemon
-omamox image pull omarchy-iso         # Pull official Omarchy ISO (or any https:// image)
-omamox image seal template base       # Auto-preps & shuts down running VM, then seals
+omamox image pull omarchy-cloud       # Pull Omarchy Cloud base image (also: omarchy-vm, omarchy-iso, or https://...)
+omamox image seal template base       # Auto-seals running VM (uses omarchy-cloud-seal on Cloud guests)
 omamox image ls
 omamox tailscale serve on|off
 omamox tailscale set-oauth <id> --tags tag:omamox --prefix host1
@@ -184,6 +187,7 @@ Arch packaging files (`PKGBUILD`, `omamox.service`, `omamox-shutdown.service`, `
 | `OMAMOX_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/omamox` | Daemon and QEMU runtime sockets |
 | `OMAMOX_TAILSCALE_AUTHKEY` | *(empty)* | Env override for VM Tailscale auth key |
 | `OMAMOX_TAILSCALE_OAUTH_SECRET` | *(empty)* | Tailscale OAuth client secret read by `omamox tailscale set-oauth` |
+| `OMAMOX_CLOUD_IMAGE_URL` | *(manifest)* | Override HTTPS URL used by `omamox image pull omarchy-cloud` |
 
 ## License
 

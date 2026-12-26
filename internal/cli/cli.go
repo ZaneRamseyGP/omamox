@@ -1777,7 +1777,7 @@ func cmdImage(cfg config.Config, addrOverride string, client *api.Client, args [
 			return printJSON(imgs)
 		}
 		if len(imgs) == 0 {
-			fmt.Println("No images yet. Import one with: omamox image import base /path/to/omarchy.qcow2")
+			fmt.Println("No images yet. Pull Omarchy Cloud with: omamox image pull omarchy-cloud (or import a local .qcow2/.raw/.raw.zst)")
 			return nil
 		}
 		tw := newTabWriter()
@@ -1894,7 +1894,7 @@ func cmdImagePull(client *api.Client, args []string) error {
 		return err
 	}
 
-	rawURL := "omarchy-iso"
+	rawURL := "omarchy-cloud"
 	if fs.NArg() >= 1 {
 		rawURL = strings.TrimSpace(fs.Arg(0))
 	}

@@ -78,6 +78,7 @@ type backendOps struct {
 	setTailscaleServe      func(enable bool, targetURL string) (string, error)
 	availableDiskBytes     func(dir string) (uint64, error)
 	pullDiskSpaceBuffer    *int64
+	manifestBaseURL        string
 	lookPathGliff          func() (string, error)
 	spawnGliff             func(bin string, args []string) error
 	ensureSSHInclude       func(sshConfigPath string) error
@@ -2313,12 +2314,27 @@ func (m *Manager) SealVM(name string, req model.SealVMRequest) (*model.Image, er
 
 // sealAutoPrepScript builds the non-interactive root guest prep & identity cleanup
 // script executed via qemu-guest-agent before sealing a running VM into a base template.
+// On Omarchy Cloud guests it delegates directly to omarchy-cloud-seal so Layer-2
+// golden images keep cloud-init, vkms, and hardened credential wiping intact.
 func sealAutoPrepScript() string {
+	cloudBranch := `#!/bin/bash
+set -euo pipefail
+if [ -x /usr/local/bin/omarchy-cloud-seal ]; then
+  rm -f /var/lib/omamox-provisioned /var/lib/omamox-seed.sha256 /var/lib/omamox-tailscale-joined /var/lib/omamox-instance-id /etc/omamox/tailscale.env
+  /usr/local/bin/omarchy-cloud-seal --keep-users
+  sync
+  exit 0
+fi
+`
 	lines := strings.Split(qemu.GoldenImagePrepScript(), "\n")
-	out := make([]string, 0, len(lines)+4)
+	out := make([]string, 0, len(lines)+8)
+	out = append(out, strings.TrimRight(cloudBranch, "\n"))
 	inHeredoc := false
 	skipMkinitcpio := false
-	for _, line := range lines {
+	for i, line := range lines {
+		if i == 0 && strings.HasPrefix(line, "#!") {
+			continue
+		}
 		trimmed := strings.TrimSpace(line)
 		if inHeredoc {
 			out = append(out, line)
@@ -2706,7 +2722,11 @@ func (m *Manager) ImportImage(req model.ImportImageRequest) (*model.Image, error
 		return nil, fmt.Errorf("%w: source_path %q is a directory", ErrInvalid, absSrc)
 	}
 
-	ext := strings.ToLower(filepath.Ext(absSrc))
+	uncompBase, compression := splitCompressionExt(filepath.Base(absSrc))
+	if compression != "" && !req.Copy {
+		return nil, fmt.Errorf("%w: compressed image %q requires copy=true to decompress into Omamox storage", ErrInvalid, filepath.Base(absSrc))
+	}
+	ext := strings.ToLower(filepath.Ext(uncompBase))
 	kind := req.Kind
 	if kind == "" {
 		if ext == ".iso" {
@@ -2756,11 +2776,42 @@ func (m *Manager) ImportImage(req model.ImportImageRequest) (*model.Image, error
 		}
 	}()
 
+	destPath := absSrc
+	inspectPath := absSrc
+	var tempDecompPath string
+	defer func() {
+		if tempDecompPath != "" {
+			_ = os.Remove(tempDecompPath)
+		}
+	}()
+	if req.Copy {
+		if err := os.MkdirAll(m.cfg.ImagesDir(), 0o700); err != nil {
+			return nil, fmt.Errorf("create images dir: %w", err)
+		}
+		if compression != "" {
+			switch compression {
+			case ".gz":
+				tempDecompPath, err = decompressGzipFile(context.Background(), m.cfg.ImagesDir(), absSrc)
+			case ".zst", ".zstd":
+				tempDecompPath, err = decompressZstdFile(context.Background(), m.cfg.ImagesDir(), absSrc)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("decompress image: %w", err)
+			}
+			inspectPath = tempDecompPath
+		}
+	}
+
 	format := "raw"
 	sizeBytes, virtualSize := st.Size(), st.Size()
+	if inspectPath != absSrc {
+		if dstSt, statErr := os.Stat(inspectPath); statErr == nil {
+			sizeBytes, virtualSize = dstSt.Size(), dstSt.Size()
+		}
+	}
 	if kind == model.ImageKindISO {
 		format = "iso"
-	} else if info, err := m.ops.inspectDisk(absSrc); err == nil && info != nil {
+	} else if info, err := m.ops.inspectDisk(inspectPath); err == nil && info != nil {
 		if info.Format != "" {
 			format = info.Format
 		}
@@ -2774,15 +2825,28 @@ func (m *Manager) ImportImage(req model.ImportImageRequest) (*model.Image, error
 		format = "qcow2"
 	}
 
-	destPath := absSrc
 	if req.Copy {
 		destExt := ext
 		if destExt == "" {
 			destExt = "." + format
 		}
 		destPath = filepath.Join(m.cfg.ImagesDir(), name+destExt)
-		if err := qemu.CopyFile(absSrc, destPath); err != nil {
+		if tempDecompPath != "" {
+			if err := os.Rename(tempDecompPath, destPath); err != nil {
+				return nil, fmt.Errorf("finalize decompressed image: %w", err)
+			}
+			tempDecompPath = ""
+		} else if err := qemu.CopyFile(absSrc, destPath); err != nil {
 			return nil, fmt.Errorf("copy image: %w", err)
+		}
+	}
+
+	tinyReady := req.TinyReady
+	desc := strings.TrimSpace(req.Description)
+	if kind == model.ImageKindBase && isOmarchyCloudImageName(name, uncompBase) {
+		tinyReady = true
+		if desc == "" {
+			desc = "Omarchy Cloud base image"
 		}
 	}
 
@@ -2793,8 +2857,8 @@ func (m *Manager) ImportImage(req model.ImportImageRequest) (*model.Image, error
 		Path:        destPath,
 		SizeBytes:   sizeBytes,
 		VirtualSize: virtualSize,
-		Description: req.Description,
-		TinyReady:   req.TinyReady,
+		Description: desc,
+		TinyReady:   tinyReady,
 		KernelPath:  kernelPath,
 		InitrdPath:  initrdPath,
 		KernelArgs:  kernelArgs,

@@ -686,10 +686,12 @@ func (m *Manager) warmStandby(ctx context.Context, name string, timeout time.Dur
 
 		if err := m.guestPing(paths.QGASock, 800*time.Millisecond); err == nil {
 			// Require explicit guest readiness before pausing so first-boot provisioning never races warm claims.
+			// On Omarchy Cloud guests (99-omarchy.cfg), wait for /run/omamox-ready so cloud-init,
+			// omarchy-cloud-setup, and headless Hyprland finish before pausing the warm standby.
 			readyCode, _, _, readyErr := m.guestExec(
 				paths.QGASock,
 				"/bin/sh",
-				[]string{"-c", "test -f /run/omamox-ready || systemctl is-active -q sshd.service"},
+				[]string{"-c", "test -f /run/omamox-ready || ( [ ! -f /etc/cloud/cloud.cfg.d/99-omarchy.cfg ] && systemctl is-active -q sshd.service )"},
 				nil,
 				3*time.Second,
 			)

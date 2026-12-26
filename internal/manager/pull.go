@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -27,11 +29,253 @@ import (
 )
 
 const (
+	defaultOmarchyManifestBase = "https://nightly.omarchy.org"
 	defaultOmarchyISOURL       = "https://iso.omarchy.org/omarchy-4.6.3-x86.iso"
 	defaultOmarchyISOName      = "omarchy-4.6.3"
 	defaultOmarchyISODesc      = "Official Omarchy 4.6.3 installer ISO"
 	defaultPullDiskSpaceBuffer = int64(512 * 1024 * 1024) // 512 MiB headroom
 )
+
+type omarchyManifest struct {
+	Version string              `json:"version"`
+	Channel string              `json:"channel"`
+	URL     string              `json:"url"`
+	SHA256  string              `json:"sha256"`
+	VM      *omarchyImageEntry  `json:"vm,omitempty"`
+	Cloud   *omarchyCloudEntry  `json:"cloud,omitempty"`
+}
+
+type omarchyImageEntry struct {
+	URL      string `json:"url"`
+	QCOW2URL string `json:"qcow2_url,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+	Version  string `json:"version,omitempty"`
+}
+
+type omarchyCloudEntry struct {
+	URL      string                        `json:"url,omitempty"`
+	QCOW2URL string                        `json:"qcow2_url,omitempty"`
+	SHA256   string                        `json:"sha256,omitempty"`
+	Version  string                        `json:"version,omitempty"`
+	X8664    *omarchyImageEntry            `json:"x86_64,omitempty"`
+	AArch64  *omarchyImageEntry            `json:"aarch64,omitempty"`
+	Arches   map[string]*omarchyImageEntry `json:"arches,omitempty"`
+}
+
+func isOmarchyCloudImageName(names ...string) bool {
+	for _, n := range names {
+		if strings.Contains(strings.ToLower(n), "omarchy-cloud") {
+			return true
+		}
+	}
+	return false
+}
+
+func hostArchName() string {
+	if runtime.GOARCH == "arm64" {
+		return "aarch64"
+	}
+	return "x86_64"
+}
+
+func (m *Manager) manifestBase() string {
+	if m != nil && strings.TrimSpace(m.ops.manifestBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(m.ops.manifestBaseURL), "/")
+	}
+	return defaultOmarchyManifestBase
+}
+
+type pullSpec struct {
+	URL       string
+	Name      string
+	Kind      model.ImageKind
+	Desc      string
+	SHA256    string
+	TinyReady bool
+}
+
+func newPullHTTPClient(headerTimeout time.Duration, maxRedirects int) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: headerTimeout,
+		},
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			}
+			_, err := validatePullURL(r.URL.String())
+			return err
+		},
+	}
+}
+
+func fetchOmarchyManifest(manifestURL string) (*omarchyManifest, error) {
+	if _, err := validatePullURL(manifestURL); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := newPullHTTPClient(10*time.Second, 5).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch Omarchy manifest (%s): %w", manifestURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch Omarchy manifest (%s): unexpected HTTP status %s", manifestURL, resp.Status)
+	}
+	var mf omarchyManifest
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&mf); err != nil {
+		return nil, fmt.Errorf("decode Omarchy manifest (%s): %w", manifestURL, err)
+	}
+	return &mf, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func pickCloudEntry(c *omarchyCloudEntry, arch string) (urlStr, sha, ver string) {
+	if c == nil {
+		return "", "", ""
+	}
+	var entry *omarchyImageEntry
+	if arch == "aarch64" {
+		entry = c.AArch64
+	} else {
+		entry = c.X8664
+	}
+	if entry == nil && c.Arches != nil {
+		entry = c.Arches[arch]
+	}
+	if entry != nil {
+		urlStr = firstNonEmpty(entry.QCOW2URL, entry.URL)
+		sha = strings.TrimSpace(entry.SHA256)
+		ver = strings.TrimSpace(entry.Version)
+	}
+	urlStr = firstNonEmpty(urlStr, c.QCOW2URL, c.URL)
+	sha = firstNonEmpty(sha, c.SHA256)
+	ver = firstNonEmpty(ver, c.Version)
+	return urlStr, sha, ver
+}
+
+func (m *Manager) resolvePullShortcut(spec pullSpec) (pullSpec, error) {
+	shortcut := strings.ToLower(strings.TrimSpace(spec.URL))
+	channel := "stable"
+	if strings.HasSuffix(shortcut, "-edge") {
+		channel = "edge"
+	}
+
+	switch shortcut {
+	case "", "omarchy-cloud", "omarchy-cloud-edge":
+		arch := hostArchName()
+		if envURL := strings.TrimSpace(os.Getenv("OMAMOX_CLOUD_IMAGE_URL")); envURL != "" && channel == "stable" {
+			spec.URL = envURL
+			spec.Name = firstNonEmpty(spec.Name, "omarchy-cloud")
+			if spec.Kind == "" {
+				spec.Kind = model.ImageKindBase
+			}
+			spec.Desc = firstNonEmpty(spec.Desc, fmt.Sprintf("Omarchy Cloud (%s)", arch))
+			spec.TinyReady = true
+			return spec, nil
+		}
+		mf, err := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), channel))
+		if err != nil {
+			return pullSpec{}, err
+		}
+		imgURL, imgSHA, imgVer := pickCloudEntry(mf.Cloud, arch)
+		if imgURL == "" {
+			return pullSpec{}, fmt.Errorf(
+				"%w: Omarchy Cloud image (%s/%s) is not yet published in latest.json — build and import locally with omarchy-cloud-make/omarchy-cloud-export + `omamox image import`, set OMAMOX_CLOUD_IMAGE_URL, or pull `omarchy-vm` / `omarchy-iso`",
+				ErrNotFound, channel, arch,
+			)
+		}
+		imgVer = firstNonEmpty(imgVer, mf.Version)
+		defaultName := "omarchy-cloud"
+		if imgVer != "" {
+			defaultName = "omarchy-cloud-" + imgVer
+		} else if channel == "edge" {
+			defaultName = "omarchy-cloud-edge"
+		}
+		spec.URL = imgURL
+		spec.Name = firstNonEmpty(spec.Name, defaultName)
+		if spec.Kind == "" {
+			spec.Kind = model.ImageKindBase
+		}
+		spec.Desc = firstNonEmpty(spec.Desc, strings.TrimSpace(fmt.Sprintf("Omarchy Cloud %s (%s)", imgVer, arch)))
+		spec.SHA256 = firstNonEmpty(spec.SHA256, imgSHA)
+		spec.TinyReady = true
+		return spec, nil
+
+	case "omarchy-vm", "omarchy-vm-edge":
+		mf, err := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), channel))
+		if err != nil {
+			return pullSpec{}, err
+		}
+		if mf.VM == nil || strings.TrimSpace(mf.VM.URL) == "" {
+			return pullSpec{}, fmt.Errorf("%w: Omarchy VM image (%s) not found in latest.json", ErrNotFound, channel)
+		}
+		ver := strings.TrimSpace(mf.Version)
+		defaultName := shortcut
+		if ver != "" {
+			defaultName = "omarchy-" + ver
+			if channel == "edge" {
+				defaultName = "omarchy-edge-" + ver
+			}
+		}
+		spec.URL = strings.TrimSpace(mf.VM.URL)
+		spec.Name = firstNonEmpty(spec.Name, defaultName)
+		if spec.Kind == "" {
+			spec.Kind = model.ImageKindBase
+		}
+		spec.Desc = firstNonEmpty(spec.Desc, fmt.Sprintf("Official Omarchy %s VM image (%s)", ver, channel))
+		spec.SHA256 = firstNonEmpty(spec.SHA256, mf.VM.SHA256)
+		spec.TinyReady = true
+		return spec, nil
+
+	case "omarchy-iso":
+		spec.URL = defaultOmarchyISOURL
+		spec.Name = firstNonEmpty(spec.Name, defaultOmarchyISOName)
+		if spec.Kind == "" {
+			spec.Kind = model.ImageKindISO
+		}
+		spec.Desc = firstNonEmpty(spec.Desc, defaultOmarchyISODesc)
+		return spec, nil
+
+	case "omarchy-iso-edge":
+		mf, err := fetchOmarchyManifest(fmt.Sprintf("%s/edge/latest.json", m.manifestBase()))
+		if err != nil {
+			return pullSpec{}, err
+		}
+		if strings.TrimSpace(mf.URL) == "" {
+			return pullSpec{}, fmt.Errorf("%w: Omarchy edge ISO not found in latest.json", ErrNotFound)
+		}
+		ver := strings.TrimSpace(mf.Version)
+		defaultName := "omarchy-edge"
+		if ver != "" {
+			defaultName = "omarchy-edge-" + ver
+		}
+		spec.URL = strings.TrimSpace(mf.URL)
+		spec.Name = firstNonEmpty(spec.Name, defaultName)
+		if spec.Kind == "" {
+			spec.Kind = model.ImageKindISO
+		}
+		spec.Desc = firstNonEmpty(spec.Desc, fmt.Sprintf("Official Omarchy %s edge ISO", ver))
+		spec.SHA256 = firstNonEmpty(spec.SHA256, mf.SHA256)
+		return spec, nil
+	}
+
+	return spec, nil
+}
 
 func statfsAvailableBytes(dir string) (uint64, error) {
 	var st syscall.Statfs_t
@@ -96,23 +340,18 @@ func formatHumanBytes(n uint64) string {
 // or ISO into ImagesDir, verifying optional SHA256, decompressing .gz/.zst if
 // needed, registering the image in Store, and emitting live image.pull events.
 func (m *Manager) StartImagePull(req model.PullImageRequest) (*model.PullJob, error) {
-	rawURL := strings.TrimSpace(req.URL)
-	name := strings.TrimSpace(req.Name)
-	kind := req.Kind
-	desc := strings.TrimSpace(req.Description)
-
-	if rawURL == "" || strings.EqualFold(rawURL, "omarchy-iso") {
-		rawURL = defaultOmarchyISOURL
-		if name == "" {
-			name = defaultOmarchyISOName
-		}
-		if kind == "" {
-			kind = model.ImageKindISO
-		}
-		if desc == "" {
-			desc = defaultOmarchyISODesc
-		}
+	spec, err := m.resolvePullShortcut(pullSpec{
+		URL:       strings.TrimSpace(req.URL),
+		Name:      strings.TrimSpace(req.Name),
+		Kind:      req.Kind,
+		Desc:      strings.TrimSpace(req.Description),
+		SHA256:    strings.ToLower(strings.TrimSpace(req.SHA256)),
+		TinyReady: req.TinyReady,
+	})
+	if err != nil {
+		return nil, err
 	}
+	rawURL, name, kind, desc, wantSHA, tinyReady := spec.URL, spec.Name, spec.Kind, spec.Desc, spec.SHA256, spec.TinyReady
 
 	parsedURL, err := validatePullURL(rawURL)
 	if err != nil {
@@ -138,8 +377,14 @@ func (m *Manager) StartImagePull(req model.PullImageRequest) (*model.PullJob, er
 	if kind != model.ImageKindBase && kind != model.ImageKindISO {
 		return nil, fmt.Errorf("%w: image kind must be \"base\" or \"iso\"", ErrInvalid)
 	}
+	if kind == model.ImageKindBase && isOmarchyCloudImageName(name, uncompBase) {
+		tinyReady = true
+		if desc == "" {
+			desc = "Omarchy Cloud base image"
+		}
+	}
 
-	wantSHA := strings.ToLower(strings.TrimSpace(req.SHA256))
+	wantSHA = strings.ToLower(strings.TrimSpace(wantSHA))
 	if wantSHA != "" {
 		if len(wantSHA) != 64 {
 			return nil, fmt.Errorf("%w: sha256 must be 64 hex characters", ErrInvalid)
@@ -190,7 +435,7 @@ func (m *Manager) StartImagePull(req model.PullImageRequest) (*model.PullJob, er
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		m.runImagePull(ctx, cancel, job.ID, parsedURL.String(), name, kind, desc, req.TinyReady, wantSHA, uncompExt, compression)
+		m.runImagePull(ctx, cancel, job.ID, parsedURL.String(), name, kind, desc, tinyReady, wantSHA, uncompExt, compression)
 	}()
 
 	return snap, nil
@@ -338,19 +583,7 @@ func (m *Manager) runImagePull(
 		return
 	}
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			ResponseHeaderTimeout: 30 * time.Second,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			_, err := validatePullURL(req.URL.String())
-			return err
-		},
-	}
+	client := newPullHTTPClient(30*time.Second, 10)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
