@@ -840,6 +840,7 @@ func TestBuildArgsUEFISharesNetworkingAndModes(t *testing.T) {
 		},
 	}
 	caps := Capabilities{
+		Arch:         "amd64",
 		KVM:          true,
 		OVMFCodePath: "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
 		OVMFVarsPath: "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
