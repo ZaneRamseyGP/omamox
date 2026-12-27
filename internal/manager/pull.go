@@ -188,25 +188,37 @@ func (m *Manager) resolvePullShortcut(spec pullSpec) (pullSpec, error) {
 			spec.TinyReady = true
 			return spec, nil
 		}
-		cloudChannel := "cloud-" + channel
-		if arch == "aarch64" {
-			cloudChannel += "-aarch64"
+		cloudChannelFor := func(ch string) string {
+			if arch == "aarch64" {
+				return "cloud-" + ch + "-aarch64"
+			}
+			return "cloud-" + ch
+		}
+		candidates := []string{cloudChannelFor(channel), channel}
+		if channel == "stable" {
+			// Fall back to nightly cloud-edge until a cloud-stable channel is published.
+			candidates = append(candidates, cloudChannelFor("edge"))
 		}
 		var mf *omarchyManifest
 		var imgURL, imgSHA, imgVer string
-		if cloudMF, cerr := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), cloudChannel)); cerr == nil {
-			mf = cloudMF
-			imgURL, imgSHA, imgVer = pickCloudEntry(cloudMF.Cloud, arch)
-		}
-		if imgURL == "" {
-			fallbackMF, err := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), channel))
-			if err != nil {
-				return pullSpec{}, err
+		var lastErr error
+		sawManifest := false
+		for _, cand := range candidates {
+			candMF, cerr := fetchOmarchyManifest(fmt.Sprintf("%s/%s/latest.json", m.manifestBase(), cand))
+			if cerr != nil {
+				lastErr = cerr
+				continue
 			}
-			mf = fallbackMF
-			imgURL, imgSHA, imgVer = pickCloudEntry(fallbackMF.Cloud, arch)
+			sawManifest = true
+			if u, s, v := pickCloudEntry(candMF.Cloud, arch); u != "" {
+				mf, imgURL, imgSHA, imgVer = candMF, u, s, v
+				break
+			}
 		}
 		if imgURL == "" {
+			if !sawManifest && lastErr != nil {
+				return pullSpec{}, lastErr
+			}
 			return pullSpec{}, fmt.Errorf(
 				"%w: Omarchy Cloud image (%s/%s) is not yet published in latest.json — build and import locally with omarchy-cloud-make/omarchy-cloud-export + `omamox image import`, set OMAMOX_CLOUD_IMAGE_URL, or pull `omarchy-vm` / `omarchy-iso`",
 				ErrNotFound, channel, arch,

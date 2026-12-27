@@ -519,6 +519,16 @@ if [ "$IS_OMARCHY_CLOUD" = "true" ]; then
   if [ -x /usr/local/bin/omarchy-cloud-setup ]; then
     /usr/local/bin/omarchy-cloud-setup || true
   fi
+  VM_UID=$(id -u "$VM_USER" 2>/dev/null || true)
+  if [ -n "$VM_UID" ] && [ -d "/run/user/$VM_UID" ]; then
+    if [ "$VM_TINY" != "true" ] && [ -f "/run/user/$VM_UID/omarchy-tiny" ]; then
+      runuser -u "$VM_USER" -- env XDG_RUNTIME_DIR="/run/user/$VM_UID" \
+        systemctl --user restart omarchy-cloud-headless.service 2>/dev/null || true
+    elif [ "$VM_TINY" = "true" ] && [ -f "/run/user/$VM_UID/omarchy-cloud-headless" ] && [ ! -f "/run/user/$VM_UID/omarchy-tiny" ]; then
+      runuser -u "$VM_USER" -- env XDG_RUNTIME_DIR="/run/user/$VM_UID" \
+        systemctl --user restart omarchy-cloud-headless.service 2>/dev/null || true
+    fi
+  fi
 elif [ "$VM_TINY" = "true" ] && [ -n "$USER_HOME" ]; then
   mkdir -p "$USER_HOME/.local/state/omarchy"
   : > "$USER_HOME/.local/state/omarchy/tiny"

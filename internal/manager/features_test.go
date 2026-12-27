@@ -372,10 +372,33 @@ func TestOmarchyCloudManifestPullImportAndSeal(t *testing.T) {
 	m, _ := newTestManager(t)
 	m.ops.manifestBaseURL = srv.URL
 
-	// 1. omarchy-cloud returns a clear ErrNotFound when stable latest.json has no .cloud section yet.
+	// 1. omarchy-cloud returns a clear ErrNotFound when neither stable nor cloud-edge publishes .cloud yet.
 	if _, err := m.StartImagePull(model.PullImageRequest{URL: "omarchy-cloud"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound when .cloud missing from manifest, got: %v", err)
 	}
+
+	// 1b. omarchy-cloud automatically falls back to cloud-edge/latest.json when published.
+	cloudEdgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cloud-edge/latest.json", "/cloud-edge-aarch64/latest.json":
+			fmt.Fprintf(w, `{"version":"2026.12.27.558","channel":"cloud-edge","cloud":{"url":"%s/omarchy-cloud-2026.12.25-x86_64.qcow2","qcow2_url":"%s/omarchy-cloud-2026.12.25-x86_64.qcow2","sha256":"%s"}}`, srv.URL, srv.URL, cloudSHA)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cloudEdgeSrv.Close()
+	m.ops.manifestBaseURL = cloudEdgeSrv.URL
+	ceJob, err := m.StartImagePull(model.PullImageRequest{URL: "omarchy-cloud"})
+	if err != nil {
+		t.Fatalf("StartImagePull omarchy-cloud via cloud-edge fallback: %v", err)
+	}
+	if ceDone := waitPullJobDone(t, m, ceJob.ID); ceDone.Status != "done" {
+		t.Fatalf("omarchy-cloud via cloud-edge failed: %+v", ceDone)
+	}
+	if ceImg, err := m.store.GetImage("omarchy-cloud-2026.12.27.558"); err != nil || !ceImg.TinyReady {
+		t.Fatalf("unexpected cloud-edge pulled image: %+v err=%v", ceImg, err)
+	}
+	m.ops.manifestBaseURL = srv.URL
 
 	// 2. omarchy-cloud-edge resolves arch-specific .cloud.qcow2_url + SHA256 and marks TinyReady=true.
 	job, err := m.StartImagePull(model.PullImageRequest{URL: "omarchy-cloud-edge"})

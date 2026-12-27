@@ -1,21 +1,30 @@
 # Omamox
 
-**A lean, single-binary Proxmox alternative built on QEMU — just for Omarchy Tiny and Full Omarchy.**
+**A lean, single-binary QEMU hypervisor and native desktop app for Omarchy Tiny and Full Omarchy.**
 
-Run Omamox on your daily-driver **Omarchy** desktop as a personal workstation hypervisor, or deploy it on a dedicated **Omarchy Tiny** server as a shared DevBox hypervisor for your team or homelab. Control everything from the CLI, the embedded Web UI, the native Qt6 desktop app, or the built-in MCP server for AI agents.
+Run Omamox on your daily-driver **Omarchy** desktop as a personal workstation hypervisor, or deploy the single `omamox` Go binary on a headless **Omarchy Tiny** server as a shared DevBox hypervisor for your team or homelab. Everything you can do in the native desktop app can also be done from the CLI, the embedded Web UI, or the built-in MCP server for AI agents.
 
-![Omamox Dashboard](docs/screenshots/dashboard.png)
+![Virtual Omarchy — Native Qt6 App with Terminal and Agent Chat Drawer](docs/screenshots/app-agent-dark.png)
 
 ## Highlights
 
-- **Single binary, zero Go dependencies**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, pure-Go QR code & PPM→PNG encoder, stdio MCP server, live Omarchy theme sync, and offline Web UI compiled into one `omamox` binary (`x86_64` & `aarch64`).
-- **Omarchy Tiny & Full Omarchy**: Defaults to lean Tiny instances (~350 MB idle), or pass `--full` (auto-enabling 3D `virtio-gpu-gl` when supported) for a complete Hyprland desktop.
-- **Instant Scratch VMs & Warm Standby**: Keep a pre-booted, paused Tiny standby ready for <1s launches (`omamox run --rm`, `omamox run --rm --control`).
+- **Single Go binary, zero external Go deps**: Daemon, CLI, WebSocket server, Linux PTY bridge, NoCloud ISO9660 generator, Ed25519 SSH key manager, pure-Go QR & PPM→PNG encoder, stdio MCP server, live Omarchy theme sync, and offline Web UI compiled into one `omamox` binary (`x86_64` & `aarch64`).
+- **Native Qt6 Desktop App (`omamox-app`)**: GPU-accelerated embedded terminal (`libghostty-vt`), embedded **Screen** view (native **Gliff** H.264 stream with automatic QEMU VNC fallback), collapsible right-side **Agent Chat drawer** (Claude Code, Codex, Antigravity, OpenCode, Pi, Local), multi-host switcher, live dark/light Omarchy theme sync, and **hold `Alt`** in New VM to launch disposable instances.
+- **Omarchy Cloud Tiny & Full**: Pulls nightly `omarchy-cloud` (`x86_64` & `aarch64`) straight from `nightly.omarchy.org` with SHA-256 verification. Defaults to lean **Tiny** (~350 MB idle) in sudoless mode, or switch to **Full (Quickshell)** with `--full` (or live inside the guest via `omarchy system tiny off`).
+- **Instant Scratch VMs & Warm Standby**: Keep a pre-booted, paused Tiny standby ready for <1s disposable launches from the CLI (`omamox run --rm`, `omamox run --rm --control`) or the native Omarchy bar panel.
+- **Complete Agentic Driving (CLI & MCP)**: Built-in stdio MCP server (`omamox mcp [--vm <name>]`), `omamox agent <vm>`, QEMU Guest Agent `exec` and `file read|write`, QMP `screenshot`, `click`/`mouse`, `send-key`, `type`, `wait`, `logs`, and H.264 MP4 display recording (`omamox record`).
 - **Shared DevBox Isolation**: Network isolation (`--isolate-network`), zero-secret Tailscale OAuth minting, Pure Tailscale SSH (`--pure-tailscale-ssh` / `--no-ssh-forward`), `--no-accept-routes`, host-wide defaults, and named remote hosts (`--host`).
-- **Templates & Shareable Markdown Recipes**: Seal VMs into Layer-2 base templates (`omamox template save`) or spin up repeatable appliances (Pi-hole, Agent Sandbox, etc.) from single-file Markdown recipes (`omamox recipe`).
-- **Fleet Operations**: Inspect, run bounded-parallel commands, or update every running VM across all your hosts with optional pre-update snapshots (`omamox fleet update --snapshot-before`).
-- **Agentic MCP & Video Recording**: Built-in stdio MCP server (`omamox mcp`), QMP screenshots, key/text injection, and live H.264 MP4 display recording (`omamox record`, `omamox run --record demo.mp4`).
-- **Native Qt6 Desktop App**: Optional C++/Qt Quick desktop client powered by `libghostty-vt` (`make app`).
+- **Templates, Shareable Markdown Recipes & Fleet Ops**: Seal VMs into Layer-2 base templates (`omamox template save`), launch repeatable setups from single-file Markdown recipes (`omamox recipe`), and run parallel updates across hosts (`omamox fleet update --snapshot-before`).
+
+## Screenshots
+
+| Embedded Screen (Gliff / VNC) | Light Theme + Agent Chat |
+|---|---|
+| ![Embedded Screen](docs/screenshots/app-screen.png) | ![Light Theme](docs/screenshots/app-agent-light.png) |
+
+| Streamlined New VM | Omarchy Bar Panel |
+|---|---|
+| ![New VM Dialog](docs/screenshots/app-new-vm.png) | ![Omarchy Bar Panel](docs/screenshots/bar-panel.png) |
 
 ## Personal Workstation
 
@@ -23,14 +32,16 @@ Run Omamox on your daily-driver **Omarchy** desktop as a personal workstation hy
 # 1. Check KVM, QEMU, OVMF, and host readiness
 omamox daemon doctor
 
-# 2. Install & enable the systemd user service (or run 'omamox daemon' in the foreground)
+# 2. Install & enable the systemd user service
 omamox daemon install
 
-# 3. Pull the Omarchy Cloud base image and open the embedded Web UI
+# 3. Pull the latest Omarchy Cloud image (x86_64 or aarch64)
 omamox image pull omarchy-cloud
-omamox open
 
-# 4. Launch disposable scratch instances (auto-deleted on exit)
+# 4. Launch the native desktop app (or embedded Web UI with 'omamox open')
+omamox-app
+
+# 5. Launch disposable scratch instances (auto-deleted on exit)
 omamox run --rm              # SSH terminal
 omamox run --rm --control    # Native desktop via Gliff
 ```
@@ -67,7 +78,36 @@ omamox control dev1            # Streams desktop via Gliff over Tailscale
 - **`--pure-tailscale-ssh` / `--no-ssh-forward`**: Disables host loopback SSH forwarding (`SSHPort = 0`); access flows exclusively through Tailscale SSH ACLs.
 - **`--no-accept-routes`**: Passes `--accept-routes=false` to `tailscale up` so guests cannot reach advertised corporate/LAN subnets.
 
-## Templates & Shareable Markdown Recipes
+## Agentic Driving, MCP & Video Recording
+
+Drive any VM from the right-side **Agent** drawer (`Ctrl+Shift+A`) in `omamox-app`, directly from the CLI, or via the built-in stdio **MCP server** (`omamox mcp`):
+
+```bash
+# Drive a VM directly with your configured Omarchy coding agent
+omamox agent ls
+omamox agent dev1 --agent claude "Install Postgres and run the test suite"
+
+# Run the built-in stdio MCP server (pre-bound to a VM or targeting a remote host)
+omamox mcp [--vm dev1] [--host devbox]
+
+# Direct CLI primitives (full GUI parity)
+omamox wait dev1 --for agent --timeout 60
+omamox exec dev1 -- systemctl --failed
+omamox file read dev1 /etc/hostname
+omamox file write dev1 /tmp/hello.txt --from ./hello.txt
+omamox screenshot dev1 --out shot.png
+omamox click dev1 640 400
+omamox mouse dev1 scroll 640 400 --scroll-y 3
+omamox send-key dev1 ctrl alt f2
+omamox type dev1 "ls -la" --enter
+omamox record start dev1 --out demo.mp4 --fps 10
+omamox record stop dev1
+
+# Ephemeral recorded run (auto-stops & saves MP4 before cleanup)
+omamox run --rm --record demo.mp4
+```
+
+## Templates, Shareable Recipes & Fleet Updates
 
 **Layer-2 Templates** seal any customized VM into a reusable copy-on-write base image:
 
@@ -77,20 +117,17 @@ omamox template ls
 omamox new alice --image team-base
 ```
 
-**Recipes** are single-file Markdown blueprints (YAML frontmatter + `#cloud-config` or `#!/bin/bash` fenced block) you can share as a URL or pick directly from the **+ New Instance** modal:
+**Recipes** are single-file Markdown blueprints (YAML frontmatter + `#cloud-config` or `#!/bin/bash` fenced block):
 
 ```bash
 omamox recipe ls
 omamox recipe show pihole
 omamox recipe pull https://example.com/recipes/dev-sandbox.md
 omamox new dns1 --recipe pihole
-omamox new box1 --recipe ./my-recipe.md
-omamox new custom1 --cloud-init ./setup.sh
+omamox new custom1 --cloud-init ./setup.sh --disposable
 ```
 
-## Fleet Updates
-
-Manage every running VM across `local` and all saved remote hosts in `~/.config/omamox/hosts.json`:
+**Fleet Operations** span `local` and all saved remote hosts in `~/.config/omamox/hosts.json`:
 
 ```bash
 omamox fleet ls                                        # Unified HOST / VM / STATE / IP / TAILSCALE table
@@ -99,75 +136,42 @@ omamox fleet update --snapshot-before                  # Snapshot pre-update-YYY
 omamox fleet update --host devbox --snapshot-before    # Scope to one hypervisor
 ```
 
-## Agentic MCP & Video Recording
-
-Omamox ships a zero-dependency stdio **MCP server** (`omamox mcp`) and direct CLI primitives so AI agents (`omabot`, Claude Code, Codex, Antigravity, Pi) can boot VMs, execute commands, inspect screenshots, send keystrokes, snapshot/rollback, and record H.264 MP4 evidence:
-
-```bash
-# Run the built-in MCP server over stdio (optionally targeting a remote --host)
-omamox mcp [--host devbox]
-
-# Direct CLI primitives
-omamox screenshot dev1 --out shot.png
-omamox send-key dev1 ctrl alt f2
-omamox type dev1 "ls -la" --enter
-omamox record start dev1 --out demo.mp4 --fps 10
-omamox record status dev1
-omamox record stop dev1
-
-# Ephemeral recorded run (auto-stops & saves MP4 before cleanup)
-omamox run --rm --record demo.mp4
-```
-
 ## Windows 11, Dual-GPU VFIO Gaming & Disposable Masters
 
-Omamox supports optional **Windows 11** VMs with Hyper-V enlightenments, NVIDIA Code 43 bypass, UEFI Secure Boot, `swtpm` TPM 2.0, dual-GPU VFIO passthrough (e.g. ROG Zephyrus G14 / hybrid laptops), Looking Glass IVSHMEM, unattended `Autounattend.xml` installs, and **disposable master templates** that preserve Secure Boot `OVMF_VARS` + TPM 2.0 state:
+Omamox supports **Windows 11** VMs with Hyper-V enlightenments, NVIDIA Code 43 bypass, UEFI Secure Boot, `swtpm` TPM 2.0, dual-GPU VFIO passthrough (e.g. ROG Zephyrus G14 / hybrid laptops), Looking Glass IVSHMEM, unattended `Autounattend.xml` installs, and **disposable master templates** that preserve Secure Boot `OVMF_VARS` + TPM 2.0 state:
 
 ```bash
-# 1. Inspect host GPUs, IOMMU groups, companion HDMI audio, and vfio-pci binding
 omamox gpu ls
-
-# 2. Pull the Fedora VirtIO Windows drivers ISO & import your Windows 11 ISO
 omamox image pull virtio-win
 omamox image import win11-iso ~/Downloads/Win11_x64.iso
-
-# 3. Create an unattended Windows 11 master VM (auto-enables TPM 2.0, Secure Boot, UEFI & Autounattend.xml)
 omamox new win11-setup --windows --iso win11-iso --virtio-iso virtio-win \
   --vcpus 8 --mem 16384 --disk 80 --user gamer --password "changeme"
-
-# 4. Seal into a reusable master template (preserves OVMF_VARS + TPM 2.0 state; add --sysprep if running)
 omamox template save win11-setup win11-master --sysprep --desc "Clean Windows 11 gaming master"
-
-# 5. Launch a disposable copy-on-write Windows gaming clone with VFIO dGPU + Looking Glass
 omamox run --rm --windows --image win11-master \
   --vcpus 8 --mem 16384 --pci 01:00.0,01:00.1 --looking-glass 64
 ```
 
-Requires `swtpm` (`sudo pacman -S swtpm`) for TPM 2.0, `edk2-ovmf` for Secure Boot, and IOMMU + `vfio-pci` binding for secondary GPU passthrough.
-
-## Native Qt6 App (`libghostty-vt`)
-
-In addition to the embedded Web UI, Omamox includes a native C++/Qt6 Quick desktop app in [`app/`](app/) with a GPU-accelerated terminal powered by `libghostty-vt`, live Omarchy theme sync, multi-host switcher, recipe pills, and one-click Control/Recording:
-
-```bash
-make app          # Builds app/build/omamox-app via CMake (-j4)
-./app/build/omamox-app
-```
+Requires `swtpm`, `edk2-ovmf`, and IOMMU + `vfio-pci` binding for secondary GPU passthrough.
 
 ## Requirements & Building from Source
 
 On Arch / Omarchy:
 
 ```bash
+# Headless server / CLI
 sudo pacman -S --needed qemu-base qemu-hw-display-virtio-vga edk2-ovmf openssh
+
+# Native Qt6 desktop app (additional)
+sudo pacman -S --needed qt6-base qt6-declarative qt6-wayland libghostty-vt ffmpeg cmake
 ```
 
-Optional: `gliff` (native Hyprland remote desktop), `tailscale` (Tailnet enrollment & Serve), `ffmpeg` (MP4 display recording).
+Optional: `gliff` (native Hyprland remote desktop), `tailscale` (Tailnet enrollment & Serve).
 
 Build and install from source (Go 1.24+):
 
 ```bash
 make build
+make app          # Builds app/build/omamox-app via CMake (-j4)
 make test
 sudo make install PREFIX=/usr   # Installs omamox + omarchy-vm (enables 'omarchy vm ...')
 ```
