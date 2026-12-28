@@ -1364,8 +1364,11 @@ func TestAutoStartLocalDaemonPolicyAndFlow(t *testing.T) {
 	daemonStartTimeout = 2 * time.Second
 
 	var calls [][]string
+	var ulnMu sync.Mutex
 	var uln net.Listener
 	t.Cleanup(func() {
+		ulnMu.Lock()
+		defer ulnMu.Unlock()
 		if uln != nil {
 			_ = uln.Close()
 		}
@@ -1378,7 +1381,11 @@ func TestAutoStartLocalDaemonPolicyAndFlow(t *testing.T) {
 		if len(args) >= 3 && args[0] == "enable" && args[1] == "--now" {
 			go func() {
 				time.Sleep(80 * time.Millisecond)
-				uln, _ = net.Listen("unix", sockPath)
+				if ln, err := net.Listen("unix", sockPath); err == nil {
+					ulnMu.Lock()
+					uln = ln
+					ulnMu.Unlock()
+				}
 			}()
 			return "", "", nil
 		}
