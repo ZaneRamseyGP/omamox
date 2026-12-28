@@ -30,6 +30,12 @@ class OmamoxController : public QObject {
     Q_PROPERTY(QVariantList images READ images NOTIFY imagesChanged)
     Q_PROPERTY(QVariantList baseTemplates READ baseTemplates NOTIFY imagesChanged)
     Q_PROPERTY(QVariantList installerIsos READ installerIsos NOTIFY imagesChanged)
+    Q_PROPERTY(bool pullActive READ pullActive NOTIFY pullChanged)
+    Q_PROPERTY(QString pullName READ pullName NOTIFY pullChanged)
+    Q_PROPERTY(double pullPercent READ pullPercent NOTIFY pullChanged)
+    Q_PROPERTY(double pullBytesDone READ pullBytesDone NOTIFY pullChanged)
+    Q_PROPERTY(double pullBytesTotal READ pullBytesTotal NOTIFY pullChanged)
+    Q_PROPERTY(QString pullError READ pullError NOTIFY pullChanged)
     Q_PROPERTY(QVariantList presets READ presets NOTIFY presetsChanged)
     Q_PROPERTY(QVariantList recipes READ recipes NOTIFY recipesChanged)
     Q_PROPERTY(QVariantMap pool READ pool NOTIFY poolChanged)
@@ -68,6 +74,12 @@ public:
     QVariantList images() const { return m_images; }
     QVariantList baseTemplates() const;
     QVariantList installerIsos() const;
+    bool pullActive() const { return m_pullActive; }
+    QString pullName() const { return m_pullName; }
+    double pullPercent() const { return m_pullPercent; }
+    double pullBytesDone() const { return m_pullBytesDone; }
+    double pullBytesTotal() const { return m_pullBytesTotal; }
+    QString pullError() const { return m_pullError; }
     QVariantList presets() const { return m_presets; }
     QVariantList recipes() const { return m_recipes; }
     QVariantMap pool() const { return m_pool; }
@@ -118,6 +130,7 @@ public:
     Q_INVOKABLE void deleteSnapshot(const QString& vmName, const QString& snapName);
 
     // Images / Templates
+    Q_INVOKABLE void pullImage(const QString& url = QStringLiteral("omarchy-cloud"));
     Q_INVOKABLE void deleteImage(const QString& name);
 
     // Defaults & Pool
@@ -145,6 +158,7 @@ signals:
     void selectedVmChanged();
     void snapshotsChanged();
     void imagesChanged();
+    void pullChanged();
     void presetsChanged();
     void recipesChanged();
     void poolChanged();
@@ -161,6 +175,7 @@ private:
     void fetchHostInfo(quint64 gen);
     void fetchVms(quint64 gen);
     void fetchImages(quint64 gen);
+    void fetchPulls(quint64 gen);
     void fetchPresets(quint64 gen);
     void fetchRecipes(quint64 gen);
     void fetchPool(quint64 gen);
@@ -206,6 +221,13 @@ private:
     QString m_selectedVmName;
     QVariantList m_snapshots;
     QVariantList m_images;
+    bool m_pullActive = false;
+    QString m_pullJobId;
+    QString m_pullName;
+    double m_pullPercent = 0.0;
+    double m_pullBytesDone = 0.0;
+    double m_pullBytesTotal = 0.0;
+    QString m_pullError;
     QVariantList m_presets;
     QVariantList m_recipes;
     QVariantMap m_pool;

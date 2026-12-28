@@ -412,6 +412,17 @@ func dialUnixSocketReady(sockPath string) bool {
 	return true
 }
 
+func waitForDaemonSocket(sockPath string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if dialUnixSocketReady(sockPath) {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return dialUnixSocketReady(sockPath)
+}
+
 func ensureLocalDaemonRunning(cfg config.Config) error {
 	if dialUnixSocketReady(cfg.SocketPath) {
 		return nil
@@ -950,6 +961,9 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 			createReq.Mode = ""
 		}
 	}
+	if strings.TrimSpace(createReq.Image) == "" && strings.TrimSpace(createReq.ISO) == "" && !hasRecipe && !*winFlags.windows {
+		return errors.New("no base image installed — pull Omarchy Cloud first with: omamox image pull omarchy-cloud")
+	}
 
 	startedAt := time.Now()
 	vm, err := client.CreateVM(createReq)
@@ -1381,7 +1395,7 @@ func cmdSSH(cfg config.Config, addrOverride string, client *api.Client, args []s
 		}
 		return err
 	}
-	if vm.State != model.StateRunning {
+	if vm.State != model.StateRunning && vm.State != model.StateStarting {
 		return fmt.Errorf("instance %q is %s (start it first with: omamox start %s)", vm.Name, vm.State, vm.Name)
 	}
 	if _, wantDirect := tailscaleTarget(vm, remote); !wantDirect && vm.NetworkMode == "bridge" && len(vm.GuestIPs) == 0 {
@@ -1404,16 +1418,28 @@ func runVMSSH(ctx context.Context, isRemote bool, client *api.Client, vm *model.
 	if err != nil {
 		return err
 	}
+	if vm.NetworkMode != "bridge" && vm.SSHPort > 0 {
+		if err := waitForLocalSSHReady(ctx, client, vm); err != nil {
+			return err
+		}
+	}
 	sshBin, err := exec.LookPath("ssh")
 	if err != nil {
 		return errors.New("ssh binary not found (install with: sudo pacman -S openssh)")
 	}
 
 	var sshArgs []string
+	if len(extra) == 0 && pty.IsTerminal(os.Stdin.Fd()) {
+		sshArgs = append(sshArgs, "-tt")
+	}
 	if keyInfo.SSHConfigPath != "" {
 		sshArgs = append(sshArgs, "-F", keyInfo.SSHConfigPath)
 	}
-	sshArgs = append(sshArgs, "omamox-"+vm.Name)
+	sshArgs = append(sshArgs,
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+		"omamox-"+vm.Name,
+	)
 	sshArgs = append(sshArgs, extra...)
 
 	cmd := exec.CommandContext(ctx, sshBin, sshArgs...)
@@ -1426,6 +1452,42 @@ func runVMSSH(ctx context.Context, isRemote bool, client *api.Client, vm *model.
 		return err
 	}
 	return nil
+}
+
+func waitForLocalSSHReady(ctx context.Context, client *api.Client, vm *model.VM) error {
+	addr := fmt.Sprintf("127.0.0.1:%d", vm.SSHPort)
+	if api.ProbeSSHReady(addr, 1500*time.Millisecond) {
+		return nil
+	}
+
+	interactive := pty.IsTerminal(os.Stderr.Fd())
+	if interactive {
+		fmt.Fprintf(os.Stderr, "\r\x1b[2mWaiting for %s to boot…\x1b[0m", vm.Name)
+		defer fmt.Fprint(os.Stderr, "\r\x1b[2K")
+	}
+
+	deadline := time.Now().Add(60 * time.Second)
+	lastStateCheck := time.Now()
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if api.ProbeSSHReady(addr, 1500*time.Millisecond) {
+			return nil
+		}
+		if client != nil && time.Since(lastStateCheck) >= 3*time.Second {
+			lastStateCheck = time.Now()
+			if cur, err := client.GetVM(vm.Name); err == nil && cur.State != model.StateRunning && cur.State != model.StateStarting {
+				return fmt.Errorf("instance %q stopped while waiting for SSH (state=%s)", vm.Name, cur.State)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("timed out waiting for SSH on %q (try: omamox ssh --serial %s)", vm.Name, vm.Name)
 }
 
 func cmdExec(client *api.Client, args []string) error {
@@ -2888,6 +2950,7 @@ func cmdSystemd(cfg config.Config, args []string) error {
 		} else {
 			fmt.Println("Enabled and started omamox.service and omamox-shutdown.service (systemd user units).")
 		}
+		waitForDaemonSocket(cfg.SocketPath, 5*time.Second)
 		warnIfLingerDisabled()
 		return nil
 	default:

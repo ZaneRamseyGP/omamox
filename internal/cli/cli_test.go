@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -490,6 +491,8 @@ func TestNewJSONWaitWaitsBeforePrinting(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+			_ = json.NewEncoder(w).Encode([]model.Image{{Name: "omarchy-cloud", Kind: model.ImageKindBase, TinyReady: true}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(model.VM{
@@ -714,6 +717,8 @@ func TestNewCLICommands(t *testing.T) {
 				ServeEnabled: body.Enable,
 				ServeURL:     urlVal,
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+			_ = json.NewEncoder(w).Encode([]model.Image{{Name: "omarchy-cloud", Kind: model.ImageKindBase, TinyReady: true}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
 			_ = json.NewDecoder(r.Body).Decode(&lastCreateReq)
 			w.WriteHeader(http.StatusCreated)
@@ -743,6 +748,8 @@ func TestNewCLICommands(t *testing.T) {
 					SSHPort:     22201,
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+			_ = json.NewEncoder(w).Encode([]model.Image{{Name: "omarchy-cloud", Kind: model.ImageKindBase, TinyReady: true}})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run":
 			_ = json.NewEncoder(w).Encode(model.VM{Name: "scratch-run", State: model.StateRunning, Mode: model.ModeTiny})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/scratch-run/ssh-ready":
@@ -972,6 +979,8 @@ func TestRunEphemeralCleanupOnCancelAndError(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+			_ = json.NewEncoder(w).Encode([]model.Image{{Name: "omarchy-cloud", Kind: model.ImageKindBase, TinyReady: true}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
 			var req model.CreateVMRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1260,5 +1269,67 @@ func TestV1OpenPanelStatusAndShortcuts(t *testing.T) {
 	})
 	if err != nil || !strings.Contains(docOut, `"name"`) {
 		t.Fatalf("daemon doctor --json: out=%q err=%v", docOut, err)
+	}
+}
+
+func TestRunRejectsMissingBaseImageAndWaitsForLocalSSH(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/images" {
+			_ = json.NewEncoder(w).Encode([]model.Image{})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	client := api.NewClient(config.Config{ListenAddr: ts.URL}, ts.URL)
+	err := cmdRunWithContext(context.Background(), "", client, []string{"devbox"})
+	if err == nil || !strings.Contains(err.Error(), "no base image installed") {
+		t.Fatalf("expected missing base image error, got: %v", err)
+	}
+
+	// Verify waitForLocalSSHReady waits cleanly until guest emits SSH- banner
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	var ready atomic.Bool
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		ready.Store(true)
+	}()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if ready.Load() {
+				_, _ = conn.Write([]byte("SSH-2.0-OpenSSH_9.9\r\n"))
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	vm := &model.VM{Name: "devbox", State: model.StateRunning, SSHPort: port}
+	if err := waitForLocalSSHReady(context.Background(), nil, vm); err != nil {
+		t.Fatalf("waitForLocalSSHReady: %v", err)
+	}
+
+	// Verify waitForDaemonSocket returns true once socket appears
+	sockPath := filepath.Join(t.TempDir(), "omamox.sock")
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		if uln, uerr := net.Listen("unix", sockPath); uerr == nil {
+			defer uln.Close()
+			time.Sleep(400 * time.Millisecond)
+		}
+	}()
+	if !waitForDaemonSocket(sockPath, 2*time.Second) {
+		t.Fatal("expected waitForDaemonSocket to succeed once unix socket binds")
 	}
 }

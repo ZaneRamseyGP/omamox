@@ -14,6 +14,7 @@ OmDialog {
 
     readonly property bool disposableMode: App.altHeld
     readonly property var sources: sourceKind === "iso" ? App.installerIsos : App.baseTemplates
+    readonly property bool hasSelectedSource: sources.length > 0 && sourceCombo.currentIndex >= 0 && sourceCombo.currentIndex < sources.length
     readonly property string presetSummary: {
         for (var i = 0; i < App.presets.length; ++i) {
             var preset = App.presets[i]
@@ -129,10 +130,20 @@ OmDialog {
     footerDivider: true
     title: "New Virtual Machine"
 
+    Connections {
+        target: App
+        function onImagesChanged() {
+            if (dlg.sources.length > 0 && (sourceCombo.currentIndex < 0 || sourceCombo.currentIndex >= dlg.sources.length)) {
+                sourceCombo.currentIndex = 0
+            }
+        }
+    }
+
     onAccepted: {
-        var chosen = (sourceCombo.currentIndex >= 0 && sourceCombo.currentIndex < sources.length)
-            ? sources[sourceCombo.currentIndex].name
-            : ""
+        if (!dlg.hasSelectedSource) {
+            return
+        }
+        var chosen = dlg.sources[sourceCombo.currentIndex].name
 
         var params = {
             name: nameField.text.trim(),
@@ -169,6 +180,85 @@ OmDialog {
             x: 20
             width: scroll.availableWidth - 40
             spacing: 16
+
+            Rectangle {
+                Layout.fillWidth: true
+                visible: dlg.sources.length === 0
+                implicitHeight: noImageCol.implicitHeight + 24
+                radius: 8
+                color: Qt.alpha(Theme.accent, 0.08)
+                border.width: 1
+                border.color: Qt.alpha(Theme.accent, 0.28)
+
+                ColumnLayout {
+                    id: noImageCol
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: dlg.sourceKind === "iso"
+                                    ? "No installer ISOs imported"
+                                    : (App.pullActive
+                                        ? ("Pulling " + (App.pullName || "Omarchy Cloud") + "… " + Math.round(App.pullPercent) + "%")
+                                        : "No base image installed yet")
+                                font.family: Theme.uiFont
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                                color: Theme.foreground
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: dlg.sourceKind === "iso"
+                                    ? "Import an ISO with omamox image import or switch Source to Template."
+                                    : (App.pullActive
+                                        ? (App.pullBytesTotal > 0
+                                            ? (App.formatBytes(App.pullBytesDone) + " / " + App.formatBytes(App.pullBytesTotal))
+                                            : "Downloading Omarchy Cloud image…")
+                                        : "Pull the Omarchy Cloud base image (~2.4 GB) before launching a VM.")
+                                font.family: Theme.uiFont
+                                font.pixelSize: 12
+                                color: Theme.muted
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        OmButton {
+                            visible: dlg.sourceKind === "base" && !App.pullActive
+                            text: "Pull Omarchy Cloud"
+                            variant: "primary"
+                            compact: true
+                            onClicked: App.pullImage("omarchy-cloud")
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: dlg.sourceKind === "base" && App.pullActive
+                        implicitHeight: 5
+                        radius: 2.5
+                        color: Qt.alpha(Theme.foreground, 0.12)
+
+                        Rectangle {
+                            height: parent.height
+                            radius: parent.radius
+                            width: Math.max(0, Math.min(parent.width, parent.width * (App.pullPercent / 100.0)))
+                            color: Theme.accent
+                        }
+                    }
+                }
+            }
 
             OmField {
                 label: "Name"
@@ -415,7 +505,10 @@ OmDialog {
         OmButton {
             text: dlg.disposableMode ? "Launch Disposable VM" : "Launch VM"
             variant: "primary"
-            tip: "Hold Alt to launch a disposable scratch VM"
+            enabled: dlg.hasSelectedSource
+            tip: dlg.hasSelectedSource
+                ? "Hold Alt to launch a disposable scratch VM"
+                : "Pull a base image first before launching a VM"
             onClicked: dlg.accept()
         }
     ]

@@ -81,9 +81,70 @@ OmPage {
         }
 
         OmButton {
+            text: App.pullActive ? ("Pulling " + Math.round(App.pullPercent) + "%") : "Pull Omarchy Cloud"
+            variant: "primary"
+            enabled: !App.pullActive
+            onClicked: App.pullImage("omarchy-cloud")
+        }
+
+        OmButton {
             text: "Refresh"
             glyph: "refresh"
             onClicked: App.refreshAll()
+        }
+    }
+
+    Rectangle {
+        Layout.fillWidth: true
+        Layout.topMargin: 16
+        visible: App.pullActive
+        implicitHeight: pullCol.implicitHeight + 24
+        radius: 8
+        color: Qt.alpha(Theme.accent, 0.08)
+        border.width: 1
+        border.color: Qt.alpha(Theme.accent, 0.25)
+
+        ColumnLayout {
+            id: pullCol
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 8
+
+            RowLayout {
+                Layout.fillWidth: true
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "Pulling " + (App.pullName || "omarchy-cloud") + "…"
+                    font.family: Theme.uiFont
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                    color: Theme.foreground
+                }
+
+                Text {
+                    text: App.pullBytesTotal > 0
+                        ? (App.formatBytes(App.pullBytesDone) + " / " + App.formatBytes(App.pullBytesTotal) + " · " + Math.round(App.pullPercent) + "%")
+                        : (Math.round(App.pullPercent) + "%")
+                    font.family: Theme.monoFont
+                    font.pixelSize: 12
+                    color: Theme.muted
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 5
+                radius: 2.5
+                color: Qt.alpha(Theme.foreground, 0.12)
+
+                Rectangle {
+                    height: parent.height
+                    radius: parent.radius
+                    width: Math.max(0, Math.min(parent.width, parent.width * (App.pullPercent / 100.0)))
+                    color: Theme.accent
+                }
+            }
         }
     }
 
@@ -119,12 +180,21 @@ OmPage {
 
         Text {
             Layout.fillWidth: true
-            text: "Import one with omamox image pull omarchy-cloud, or save any VM as a template."
+            text: "Pull the Omarchy Cloud base image (~2.4 GB), or save any VM as a template."
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
             font.family: Theme.uiFont
             font.pixelSize: 13
             color: Theme.muted
+        }
+
+        OmButton {
+            Layout.alignment: Qt.AlignHCenter
+            Layout.topMargin: 6
+            text: App.pullActive ? ("Pulling… " + Math.round(App.pullPercent) + "%") : "Pull Omarchy Cloud"
+            variant: "primary"
+            enabled: !App.pullActive
+            onClicked: App.pullImage("omarchy-cloud")
         }
     }
 }

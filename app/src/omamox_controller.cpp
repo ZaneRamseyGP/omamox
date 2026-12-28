@@ -136,6 +136,13 @@ void OmamoxController::selectHost(const QString& id) {
     m_selectedVmName.clear();
     m_snapshots.clear();
     m_images.clear();
+    m_pullActive = false;
+    m_pullJobId.clear();
+    m_pullName.clear();
+    m_pullPercent = 0.0;
+    m_pullBytesDone = 0.0;
+    m_pullBytesTotal = 0.0;
+    m_pullError.clear();
     m_recipes.clear();
     m_pool.clear();
     m_defaults = defaultHostDefaults();
@@ -150,6 +157,7 @@ void OmamoxController::selectHost(const QString& id) {
     emit selectedVmChanged();
     emit snapshotsChanged();
     emit imagesChanged();
+    emit pullChanged();
     emit recipesChanged();
     emit poolChanged();
     emit defaultsChanged();
@@ -224,6 +232,7 @@ void OmamoxController::refreshAll() {
     fetchHostInfo(gen);
     fetchVms(gen);
     fetchImages(gen);
+    fetchPulls(gen);
     fetchPresets(gen);
     fetchRecipes(gen);
     fetchPool(gen);
@@ -242,6 +251,9 @@ void OmamoxController::pollTick() {
     fetchHostInfo(gen);
     fetchVms(gen);
     fetchPool(gen);
+    if (m_pullActive) {
+        fetchPulls(gen);
+    }
     if (!m_selectedVmName.isEmpty()) {
         refreshRecordStatus(m_selectedVmName);
     }
@@ -400,6 +412,95 @@ void OmamoxController::fetchImages(quint64 gen) {
             emit imagesChanged();
         }
     });
+}
+
+void OmamoxController::fetchPulls(quint64 gen) {
+    m_api.get(QStringLiteral("/api/v1/images/pulls"), [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok() || !resp.json.isArray()) return;
+
+        const bool wasActive = m_pullActive;
+        const QString trackedId = m_pullJobId;
+
+        QJsonObject activeJob;
+        QJsonObject trackedJob;
+        for (const QJsonValue& v : resp.json.array()) {
+            if (!v.isObject()) continue;
+            const QJsonObject obj = v.toObject();
+            const QString id = obj.value(QStringLiteral("id")).toString();
+            const QString status = obj.value(QStringLiteral("status")).toString();
+            if (!trackedId.isEmpty() && id == trackedId) {
+                trackedJob = obj;
+            }
+            if (activeJob.isEmpty() && status == QLatin1String("running")) {
+                activeJob = obj;
+            }
+        }
+
+        if (!activeJob.isEmpty()) {
+            m_pullActive = true;
+            m_pullJobId = activeJob.value(QStringLiteral("id")).toString();
+            m_pullName = activeJob.value(QStringLiteral("name")).toString();
+            m_pullPercent = activeJob.value(QStringLiteral("percent")).toDouble();
+            m_pullBytesDone = activeJob.value(QStringLiteral("bytes_done")).toDouble();
+            m_pullBytesTotal = activeJob.value(QStringLiteral("bytes_total")).toDouble();
+            m_pullError.clear();
+            emit pullChanged();
+            return;
+        }
+
+        if (wasActive || !trackedJob.isEmpty()) {
+            m_pullActive = false;
+            m_pullJobId.clear();
+            const QString status = trackedJob.value(QStringLiteral("status")).toString();
+            const QString name = trackedJob.value(QStringLiteral("name")).toString();
+            const QString err = trackedJob.value(QStringLiteral("error")).toString();
+            if (status == QLatin1String("error") && !err.isEmpty()) {
+                m_pullError = err;
+                showToast(QStringLiteral("Image pull failed: %1").arg(err), true);
+            } else if (status == QLatin1String("done") || (wasActive && status.isEmpty())) {
+                m_pullPercent = 100.0;
+                m_pullError.clear();
+                showToast(QStringLiteral("Pulled %1").arg(name.isEmpty() ? QStringLiteral("base image") : name));
+                fetchImages(gen);
+            }
+            emit pullChanged();
+        }
+    });
+}
+
+void OmamoxController::pullImage(const QString& url) {
+    const QString target = url.trimmed().isEmpty() ? QStringLiteral("omarchy-cloud") : url.trimmed();
+    QJsonObject body;
+    body.insert(QStringLiteral("url"), target);
+
+    m_pullActive = true;
+    m_pullName = target;
+    m_pullPercent = 0.0;
+    m_pullBytesDone = 0.0;
+    m_pullBytesTotal = 0.0;
+    m_pullError.clear();
+    emit pullChanged();
+
+    const quint64 gen = m_generation;
+    m_api.postJson(QStringLiteral("/api/v1/images/pull"), body, [this, gen, target](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok()) {
+            m_pullActive = false;
+            m_pullError = resp.error;
+            emit pullChanged();
+            showToast(QStringLiteral("Pull %1 failed: %2").arg(target, resp.error), true);
+            return;
+        }
+        const QJsonObject obj = resp.json.object();
+        m_pullJobId = obj.value(QStringLiteral("id")).toString();
+        const QString name = obj.value(QStringLiteral("name")).toString();
+        if (!name.isEmpty()) {
+            m_pullName = name;
+        }
+        emit pullChanged();
+        fetchPulls(gen);
+    }, 30000);
 }
 
 void OmamoxController::fetchPresets(quint64 gen) {
@@ -1075,8 +1176,10 @@ QString OmamoxController::gliffCommandForVm(const QVariantMap& vm) const {
 
 QVariantMap OmamoxController::terminalCommand(const QString& vmName, const QString& mode) const {
     QVariantMap out;
+    const QString siblingOmamox = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("omamox"));
+    const QString omamoxExe = QFileInfo(siblingOmamox).isExecutable() ? siblingOmamox : QStringLiteral("omamox");
     if (mode == QLatin1String("serial")) {
-        out.insert(QStringLiteral("program"), QStringLiteral("omamox"));
+        out.insert(QStringLiteral("program"), omamoxExe);
         out.insert(QStringLiteral("args"), QStringList{QStringLiteral("ssh"), QStringLiteral("--serial"), vmName});
         return out;
     }
@@ -1103,20 +1206,8 @@ QVariantMap OmamoxController::terminalCommand(const QString& vmName, const QStri
         return out;
     }
 
-    QStringList args{QStringLiteral("-tt")};
-    const QString sshCfg = localSshConfigPath();
-    if (QFileInfo::exists(sshCfg)) {
-        args << QStringLiteral("-F") << sshCfg;
-    }
-    args << QStringLiteral("-o") << QStringLiteral("ConnectTimeout=5")
-         << QStringLiteral("-o") << QStringLiteral("ServerAliveInterval=15")
-         << QStringLiteral("-o") << QStringLiteral("ServerAliveCountMax=3")
-         << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
-         << QStringLiteral("-o") << QStringLiteral("UserKnownHostsFile=/dev/null")
-         << QStringLiteral("omamox-%1").arg(vmName);
-
-    out.insert(QStringLiteral("program"), QStringLiteral("ssh"));
-    out.insert(QStringLiteral("args"), args);
+    out.insert(QStringLiteral("program"), omamoxExe);
+    out.insert(QStringLiteral("args"), QStringList{QStringLiteral("ssh"), vmName});
     return out;
 }
 
