@@ -40,6 +40,15 @@
       isolate_network: false,
       pure_tailscale_ssh: false,
       tailscale_accept_routes: true,
+      headless: false,
+      default_auto_start: false,
+      default_vcpus: 0,
+      default_memory_mb: 0,
+      default_disk_gb: 0,
+      host_mem_reserve_mb: 0,
+      host_disk_reserve_gb: 0,
+      max_vms: 0,
+      snapshot_keep: 0,
       default_cloud_init: ''
     },
 
@@ -150,6 +159,28 @@
     if (!mb) return '0M';
     if (mb >= 1024) return mb % 1024 === 0 ? `${mb / 1024}G` : `${(mb / 1024).toFixed(1)}G`;
     return `${mb}M`;
+  }
+
+  function parseNonNegInt(raw) {
+    const trimmed = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (!trimmed) return 0;
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function hasHostSizingDefaults(defs) {
+    return Boolean(defs && ((defs.default_vcpus || 0) > 0 || (defs.default_memory_mb || 0) > 0 || (defs.default_disk_gb || 0) > 0));
+  }
+
+  function hostSizingDefaultInfo(defs) {
+    const fallback = state.presets.find((p) => p.name === 'small') || { vcpus: 2, memory_mb: 2048, disk_gb: 30 };
+    const vcpus = (defs && defs.default_vcpus > 0) ? defs.default_vcpus : fallback.vcpus;
+    const memoryMB = (defs && defs.default_memory_mb > 0) ? defs.default_memory_mb : fallback.memory_mb;
+    const diskGB = (defs && defs.default_disk_gb > 0) ? defs.default_disk_gb : fallback.disk_gb;
+    return {
+      label: `Host default · ${vcpus}C / ${formatCompactMemMB(memoryMB)}`,
+      title: `Host default: ${vcpus} vCPU · ${formatMemoryMB(memoryMB)} · ${diskGB} GB disk`
+    };
   }
 
   function vmSSHCommand(vm) {
@@ -1053,6 +1084,12 @@
           const form = document.getElementById('defaults-config-form');
           const busy = form && (form.contains(document.activeElement) || form.dataset.dirty === 'true');
           if (!busy) renderWorkspace();
+        } else if (state.view === 'vm' && state.selectedVM && state.vmTab === 'settings') {
+          const form = document.getElementById('cfg-edit-form');
+          const snapInput = document.getElementById('snap-name-input');
+          const busy = (form && (form.contains(document.activeElement) || form.dataset.dirty === 'true')) ||
+            (snapInput && (document.activeElement === snapInput || snapInput.value.trim() !== ''));
+          if (!busy) renderVMTabBody();
         }
         return;
       }
@@ -1363,6 +1400,7 @@
               <button type="button" class="sidebar-vm-item ${active ? 'active' : ''}" data-open-vm="${esc(vm.name)}">
                 <span class="status-dot ${esc(vm.state || 'stopped')}"></span>
                 <span class="sidebar-vm-name">${esc(vm.name)}</span>
+                ${vm.headless ? '<span class="micro-tag headless" title="Headless VM (no virtual display / VNC)">H</span>' : ''}
                 ${vm.ephemeral ? '<span class="micro-tag scratch" title="Disposable scratch VM">S</span>' : ''}
                 <span class="sidebar-vm-mode">${m === 'tiny' ? 'Tiny' : 'Full'}</span>
               </button>
@@ -1432,6 +1470,7 @@
         <h1 class="page-title mono">${esc(vm.name)}</h1>
         <span class="badge badge-${esc(vm.state)}">${esc(vm.state)}</span>
         <span class="badge ${m === 'tiny' ? 'badge-tiny' : 'badge-full'}">${m === 'tiny' ? 'TINY' : 'FULL'}</span>
+        ${vm.headless ? '<span class="badge badge-headless" title="Headless VM — no virtual display or VNC (-vga none)">Headless</span>' : ''}
         ${vm.ephemeral ? '<span class="badge badge-scratch" title="Disposable scratch VM — auto-deletes when stopped">SCRATCH</span>' : ''}
         <span class="topbar-live-metric mono hide-mobile" id="vm-topbar-metric" title="Host QEMU RSS memory &amp; CPU (${vm.vcpus} vCPU · ${formatMemoryMB(vm.memory_mb)} allocated)">${esc(formatVMCompute(vm))}</span>
       `;
@@ -1442,10 +1481,12 @@
       right.innerHTML = `
         ${isRunning ? `
           <button type="button" class="btn btn-gliff btn-sm" data-gliff-menu="${esc(vm.name)}" title="Stream native desktop via Gliff">Control ▾</button>
-          <button type="button" class="btn ${isRecording ? 'btn-danger btn-recording-active' : ''} btn-sm" data-vm-record-toggle="${esc(vm.name)}" title="${isRecording ? 'Stop video recording' : 'Record VM display to MP4'}">
-            <span class="rec-dot ${isRecording ? 'pulsing' : ''}"></span>${isRecording ? 'Stop Rec' : 'Record'}
-          </button>
-          <button type="button" class="btn btn-sm" data-vm-screenshot="${esc(vm.name)}" title="Download live PNG screenshot">Screenshot</button>
+          ${!vm.headless || isRecording ? `
+            <button type="button" class="btn ${isRecording ? 'btn-danger btn-recording-active' : ''} btn-sm" data-vm-record-toggle="${esc(vm.name)}" title="${isRecording ? 'Stop video recording' : 'Record VM display to MP4'}">
+              <span class="rec-dot ${isRecording ? 'pulsing' : ''}"></span>${isRecording ? 'Stop Rec' : 'Record'}
+            </button>
+          ` : ''}
+          ${!vm.headless ? `<button type="button" class="btn btn-sm" data-vm-screenshot="${esc(vm.name)}" title="Download live PNG screenshot">Screenshot</button>` : ''}
           <button type="button" class="btn btn-sm" data-vm-act="restart" data-vm="${esc(vm.name)}" title="Reboot guest">Restart</button>
           <button type="button" class="btn btn-warn btn-sm" data-vm-act="stop" data-vm="${esc(vm.name)}" title="Graceful shutdown">Stop</button>
           <button type="button" class="btn btn-ghost btn-sm btn-icon-more" data-vm-more-menu="${esc(vm.name)}" aria-label="More VM actions" title="More VM actions">⋯</button>
@@ -1676,6 +1717,7 @@
           </div>
           <div class="vm-badges">
             ${vm.ephemeral ? '<span class="badge badge-scratch" title="Disposable scratch VM — auto-deletes when stopped">SCRATCH</span>' : ''}
+            ${vm.headless ? '<span class="badge badge-headless" title="Headless VM — no virtual display or VNC (-vga none)">Headless</span>' : ''}
             ${vm.tailscale_ip ? `<span class="badge badge-tailnet" title="${esc(vm.tailscale_dns || vm.tailscale_ip)}">Tailnet</span>` : ''}
             <span class="badge ${m === 'tiny' ? 'badge-tiny' : 'badge-full'}">${m === 'tiny' ? 'TINY' : 'FULL'}</span>
             <span class="badge badge-${esc(vm.state || 'stopped')}">${esc(vm.state || 'stopped')}</span>
@@ -2073,10 +2115,14 @@
     body.querySelector('#term-snap-btn').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       const snapName = defaultSnapshotName();
+      const payload = { name: snapName };
+      if (vm.headless) payload.disk_only = true;
+      const keep = parseNonNegInt(state.defaults && state.defaults.snapshot_keep);
+      if (keep > 0) payload.keep = keep;
       btn.disabled = true;
       btn.textContent = 'Saving...';
       try {
-        await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots`, { name: snapName });
+        await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots`, payload);
         toast(`Snapshot "${snapName}" saved`, 'success');
         fetchSnapshots(vm.name);
       } catch (err) {
@@ -2216,6 +2262,34 @@
 
   // ---- VM Tab 2: Screen (Full-bleed VNC + ONE compact toolbar) ----
   function renderScreenTab(body, vm) {
+    if (vm.headless) {
+      teardownVNC();
+      body.innerHTML = `
+        <div class="vnc-card" id="vnc-card">
+          <div class="term-empty-state">
+            <div class="term-empty-icon">&gt;_</div>
+            <div class="term-empty-title">Headless VM — no virtual display (-vga none). Use Terminal or Serial Console.</div>
+            <div class="term-empty-sub">This instance runs without a virtual GPU or VNC framebuffer to minimize overhead.</div>
+            <div class="term-empty-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="vnc-headless-term">&gt;_ Terminal</button>
+              <button type="button" class="btn btn-sm" id="vnc-headless-serial">Serial Console</button>
+            </div>
+          </div>
+        </div>
+      `;
+      body.querySelector('#vnc-headless-term')?.addEventListener('click', () => {
+        navigate('vm', vm.name, 'terminal');
+      });
+      body.querySelector('#vnc-headless-serial')?.addEventListener('click', () => {
+        const store = getTermStore(vm.name);
+        const existingSerial = store.tabs.find((t) => t.mode === 'serial');
+        if (existingSerial) store.activeId = existingSerial.id;
+        else createTermTab(vm.name, 'serial');
+        navigate('vm', vm.name, 'terminal');
+      });
+      return;
+    }
+
     const isRunning = vm.state === 'running';
 
     body.innerHTML = `
@@ -2288,7 +2362,7 @@
   }
 
   function patchScreenOverlay(vm) {
-    if (!vm) return;
+    if (!vm || vm.headless) return;
     const isRunning = vm.state === 'running';
     ['vnc-gliff-btn', 'vnc-connect-btn'].forEach((id) => {
       const el = document.getElementById(id);
@@ -2370,6 +2444,8 @@
     const isStopped = vm.state === 'stopped' || vm.state === 'error';
     const isLive = vm.state === 'running' || vm.state === 'paused';
     const snaps = state.snapshotsCache[vm.name] || [];
+    const snapshotKeep = parseNonNegInt(state.defaults && state.defaults.snapshot_keep);
+    const showPrune = snapshotKeep > 0 && snaps.length > snapshotKeep;
     const defaultSnap = defaultSnapshotName();
     const sshCmd = vmSSHCommand(vm);
     const reachableAddr = vmReachableAddr(vm);
@@ -2393,13 +2469,18 @@
               <p class="panel-sub">${isLive ? 'Live RAM + Disk snapshots via QMP for instant rollback.' : 'Fast offline qcow2 disk snapshots.'}</p>
             </div>
             <div class="panel-actions">
+              ${showPrune ? `<button type="button" class="btn btn-warn btn-xs" id="snap-prune-btn" title="Delete oldest snapshots so at most ${snapshotKeep} remain">Prune to ${snapshotKeep}</button>` : ''}
               <span class="badge ${isLive ? 'badge-cyan' : 'badge-muted'}">${isLive ? 'Live RAM + Disk' : 'Offline Disk'}</span>
               <button type="button" class="btn btn-ghost btn-xs" id="snap-refresh-btn" title="Refresh snapshots">↻</button>
             </div>
           </div>
 
-          <form id="snap-create-form" class="input-row">
+          <form id="snap-create-form" class="input-row snap-create-row">
             <input class="input mono" id="snap-name-input" type="text" placeholder="${esc(defaultSnap)}" value="">
+            <label class="inline-check" title="Capture disk state only (quiesced via guest agent when running; skips RAM dump)">
+              <input type="checkbox" id="snap-disk-only" name="disk_only"${vm.headless ? ' checked' : ''}>
+              <span>Disk only</span>
+            </label>
             <button type="submit" class="btn btn-primary btn-sm" id="snap-create-btn">+ Snapshot</button>
           </form>
 
@@ -2501,6 +2582,7 @@
               ${toggleRow({ name: 'passwordless_login', title: 'Passwordless Auto-Login', desc: `Auto-login ${vm.username || 'omarchy'} on boot`, checked: !!vm.passwordless_login, disabled: !isStopped })}
               ${toggleRow({ name: 'auto_start', title: 'Auto-Start with Daemon', desc: 'Boot when Omamox starts', checked: !!vm.auto_start })}
             </div>
+            ${toggleRow({ id: 'cfg-headless', name: 'headless', title: 'Headless (no virtual display / VNC)', desc: 'Run with -vga none (Tiny mode only)', checked: m === 'tiny' && !!vm.headless, disabled: !isStopped || m === 'full' })}
 
             <div class="field">
               <label>Notes</label>
@@ -2546,12 +2628,30 @@
     body.querySelector('#snap-create-form').addEventListener('submit', (e) => {
       e.preventDefault();
       const name = body.querySelector('#snap-name-input').value.trim() || defaultSnapshotName();
+      const diskOnly = Boolean(body.querySelector('#snap-disk-only')?.checked);
+      const keep = parseNonNegInt(state.defaults && state.defaults.snapshot_keep);
+      const payload = { name };
+      if (diskOnly) payload.disk_only = true;
+      if (keep > 0) payload.keep = keep;
       withBusyButton(body.querySelector('#snap-create-btn'), 'Saving...', async () => {
-        await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots`, { name });
+        await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots`, payload);
         toast(`Snapshot "${name}" created`, 'success');
         await fetchSnapshots(vm.name);
         renderIfActiveTab(vm.name, 'settings');
       }, 'Snapshot failed');
+    });
+
+    body.querySelector('#snap-prune-btn')?.addEventListener('click', (e) => {
+      const btn = e.currentTarget;
+      const keep = parseNonNegInt(state.defaults && state.defaults.snapshot_keep);
+      if (keep < 1) return;
+      withBusyButton(btn, 'Pruning...', async () => {
+        const res = await api('POST', `/api/v1/vms/${encodeURIComponent(vm.name)}/snapshots/prune`, { keep });
+        const deleted = Array.isArray(res && res.deleted) ? res.deleted.length : 0;
+        toast(deleted > 0 ? `Pruned ${deleted} snapshot${deleted === 1 ? '' : 's'}, keeping ${keep}` : `No snapshots to prune (keeping ${keep})`, 'success');
+        await fetchSnapshots(vm.name);
+        renderIfActiveTab(vm.name, 'settings');
+      }, 'Prune failed');
     });
 
     body.querySelector('#snap-refresh-btn').addEventListener('click', async () => {
@@ -2633,6 +2733,15 @@
 
     const editForm = body.querySelector('#cfg-edit-form');
     const saveBtn = body.querySelector('#cfg-save-btn');
+    const cfgModeSelect = editForm.elements.mode;
+    const cfgHeadlessInput = body.querySelector('#cfg-headless');
+    if (cfgModeSelect && cfgHeadlessInput && isStopped) {
+      cfgModeSelect.addEventListener('change', () => {
+        const isFull = cfgModeSelect.value === 'full';
+        if (isFull) cfgHeadlessInput.checked = false;
+        cfgHeadlessInput.disabled = isFull;
+      });
+    }
     const buildConfigPatch = () => {
       const fd = new FormData(editForm);
       const payload = {};
@@ -2655,6 +2764,10 @@
         if (!Number.isNaN(diskVal) && diskVal !== vm.disk_gb) payload.disk_gb = diskVal;
         const nextPwless = editForm.elements.passwordless_login.checked;
         if (nextPwless !== !!vm.passwordless_login) payload.passwordless_login = nextPwless;
+        if (cfgHeadlessInput) {
+          const nextHeadless = modeVal !== 'full' && cfgHeadlessInput.checked;
+          if (nextHeadless !== !!vm.headless) payload.headless = nextHeadless;
+        }
       }
       return payload;
     };
@@ -3129,7 +3242,7 @@
           <div class="panel-head">
             <div>
               <h3 class="panel-title">Hypervisor Defaults</h3>
-              <p class="panel-sub">Host-wide network isolation, Tailscale SSH, and cloud-init defaults applied to new VMs.</p>
+              <p class="panel-sub">Host-wide defaults for new VMs, sizing, quotas, snapshot retention, and cloud-init.</p>
             </div>
           </div>
 
@@ -3155,6 +3268,62 @@
               desc: 'Pass --accept-routes=false so guests cannot reach advertised subnet routes',
               checked: Boolean(state.defaults && state.defaults.tailscale_accept_routes === false)
             })}
+            ${toggleRow({
+              id: 'def-headless',
+              name: 'headless',
+              title: 'Headless by default',
+              desc: 'Launch new Tiny VMs with no virtual display or VNC (-vga none)',
+              checked: Boolean(state.defaults && state.defaults.headless)
+            })}
+            ${toggleRow({
+              id: 'def-auto-start',
+              name: 'default_auto_start',
+              title: 'Auto-start new VMs',
+              desc: 'Boot newly created VMs automatically when the daemon starts',
+              checked: Boolean(state.defaults && state.defaults.default_auto_start)
+            })}
+
+            <div class="form-grid-4">
+              <div class="field">
+                <label for="def-vcpus">Default vCPUs</label>
+                <input class="input mono" id="def-vcpus" name="default_vcpus" type="number" min="0" max="128" placeholder="preset"
+                  value="${(state.defaults && state.defaults.default_vcpus > 0) ? state.defaults.default_vcpus : ''}">
+              </div>
+              <div class="field">
+                <label for="def-memory-mb">Default RAM (MB)</label>
+                <input class="input mono" id="def-memory-mb" name="default_memory_mb" type="number" min="0" step="256" placeholder="preset"
+                  value="${(state.defaults && state.defaults.default_memory_mb > 0) ? state.defaults.default_memory_mb : ''}">
+              </div>
+              <div class="field">
+                <label for="def-disk-gb">Default Disk (GB)</label>
+                <input class="input mono" id="def-disk-gb" name="default_disk_gb" type="number" min="0" max="4096" placeholder="preset"
+                  value="${(state.defaults && state.defaults.default_disk_gb > 0) ? state.defaults.default_disk_gb : ''}">
+              </div>
+              <div class="field">
+                <label for="def-snapshot-keep">Snapshots to Keep</label>
+                <input class="input mono" id="def-snapshot-keep" name="snapshot_keep" type="number" min="0" placeholder="off"
+                  value="${(state.defaults && state.defaults.snapshot_keep > 0) ? state.defaults.snapshot_keep : ''}">
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="def-host-mem-reserve">Host RAM Reserve (MB)</label>
+                <input class="input mono" id="def-host-mem-reserve" name="host_mem_reserve_mb" type="number" min="0" step="256" placeholder="off"
+                  value="${(state.defaults && state.defaults.host_mem_reserve_mb > 0) ? state.defaults.host_mem_reserve_mb : ''}">
+              </div>
+              <div class="field">
+                <label for="def-host-disk-reserve">Host Disk Reserve (GB)</label>
+                <input class="input mono" id="def-host-disk-reserve" name="host_disk_reserve_gb" type="number" min="0" placeholder="off"
+                  value="${(state.defaults && state.defaults.host_disk_reserve_gb > 0) ? state.defaults.host_disk_reserve_gb : ''}">
+              </div>
+              <div class="field">
+                <label for="def-max-vms">Max VMs</label>
+                <input class="input mono" id="def-max-vms" name="max_vms" type="number" min="0" placeholder="unlimited"
+                  value="${(state.defaults && state.defaults.max_vms > 0) ? state.defaults.max_vms : ''}">
+              </div>
+            </div>
+            <div class="hint-text">Leave sizing or quota fields blank (or 0) to fall back to presets / no limit.</div>
 
             <div class="field">
               <label for="def-cloud-init">Default Cloud-Init / Setup Script (optional)</label>
@@ -3363,6 +3532,15 @@
             isolate_network: ws.querySelector('#def-isolate-net').checked,
             pure_tailscale_ssh: ws.querySelector('#def-pure-ts-ssh').checked,
             tailscale_accept_routes: !ws.querySelector('#def-no-accept-routes').checked,
+            headless: ws.querySelector('#def-headless').checked,
+            default_auto_start: ws.querySelector('#def-auto-start').checked,
+            default_vcpus: parseNonNegInt(ws.querySelector('#def-vcpus').value),
+            default_memory_mb: parseNonNegInt(ws.querySelector('#def-memory-mb').value),
+            default_disk_gb: parseNonNegInt(ws.querySelector('#def-disk-gb').value),
+            host_mem_reserve_mb: parseNonNegInt(ws.querySelector('#def-host-mem-reserve').value),
+            host_disk_reserve_gb: parseNonNegInt(ws.querySelector('#def-host-disk-reserve').value),
+            max_vms: parseNonNegInt(ws.querySelector('#def-max-vms').value),
+            snapshot_keep: parseNonNegInt(ws.querySelector('#def-snapshot-keep').value),
             default_cloud_init: ws.querySelector('#def-cloud-init').value
           };
           const updated = await api('PUT', '/api/v1/defaults', payload);
@@ -3610,13 +3788,18 @@
     const baseImages = state.images.filter((i) => i.kind !== 'iso');
     const isos = state.images.filter((i) => i.kind === 'iso');
     const defaultBase = defaultBaseImage();
+    const defs = state.defaults || { isolate_network: false, pure_tailscale_ssh: false, tailscale_accept_routes: true, default_cloud_init: '' };
+    const hasHostDefault = hasHostSizingDefaults(defs);
+    const hostSizing = hasHostDefault ? hostSizingDefaultInfo(defs) : null;
+    const sizeOptions = hasHostDefault
+      ? [{ preset: '', label: hostSizing.label, title: hostSizing.title }, ...SIZE_OPTIONS]
+      : SIZE_OPTIONS;
 
     let selectedMode = 'tiny';
-    let selectedPreset = 'small';
+    let selectedPreset = hasHostDefault ? '' : 'small';
     let selectedRecipe = '';
     let nameTouched = false;
     const suggestedName = nextSuggestedVMName('tiny');
-    const defs = state.defaults || { isolate_network: false, pure_tailscale_ssh: false, tailscale_accept_routes: true, default_cloud_init: '' };
     const recipes = Array.isArray(state.recipes) ? state.recipes : [];
 
     // Determine initial unified source value: base:<name> | iso:<name> | blank
@@ -3635,13 +3818,18 @@
     const tsConfigured = Boolean(tsCfg.oauth_configured || tsCfg.configured);
 
     let pfList;
-    const { card } = showFormModal({
+    const { card, submitBtn } = showFormModal({
       title: 'New Omarchy Instance',
       formId: 'new-vm-form',
       submitText: 'Launch',
       busyText: 'Launching...',
       errPrefix: 'Launch failed',
       bodyHTML: `
+        <div id="nv-source-prompt" class="source-prompt-box hidden" role="status">
+          <span class="source-prompt-text" id="nv-source-prompt-text"></span>
+          ${baseImages.length === 0 ? '<button type="button" class="btn btn-quick btn-xs" id="nv-pull-cloud-btn">⬇ Pull Omarchy Cloud</button>' : ''}
+        </div>
+
         ${recipes.length > 0 ? `
           <div class="field" id="nv-recipes-wrap">
             <label>Prebuilt Recipes</label>
@@ -3672,11 +3860,19 @@
           </div>
         </div>
 
+        ${toggleRow({
+          id: 'nv-headless',
+          name: 'headless',
+          title: 'Headless (no virtual display / VNC)',
+          desc: 'Run with -vga none for lowest overhead (Tiny mode only)',
+          checked: Boolean(defs.headless)
+        })}
+
         <div class="field">
           <label>Size</label>
-          <div class="size-pills" id="nv-size-pills">
-            ${SIZE_OPTIONS.map((opt) => `
-              <button type="button" class="size-pill mono ${opt.preset === selectedPreset ? 'selected' : ''}" data-preset="${opt.preset}">${esc(opt.label)}</button>
+          <div class="size-pills${sizeOptions.length === 4 ? ' size-pills-4' : ''}" id="nv-size-pills">
+            ${sizeOptions.map((opt) => `
+              <button type="button" class="size-pill mono ${opt.preset === selectedPreset ? 'selected' : ''}" data-preset="${esc(opt.preset)}"${opt.title ? ` title="${esc(opt.title)}"` : ''}>${esc(opt.label)}</button>
             `).join('')}
           </div>
         </div>
@@ -3750,7 +3946,7 @@
               <textarea class="textarea mono" id="nv-extra-ssh" name="ssh_public_key" rows="2" placeholder="One-off ssh-ed25519 / ssh-rsa key for this VM..."></textarea>
             </div>
 
-            ${toggleRow({ name: 'auto_start', title: 'Auto-Start with Daemon', desc: 'Boot automatically when Omamox starts', checked: false })}
+            ${toggleRow({ name: 'auto_start', title: 'Auto-Start with Daemon', desc: 'Boot automatically when Omamox starts', checked: Boolean(defs.default_auto_start) })}
           </div>
         </details>
 
@@ -3797,6 +3993,9 @@
         let iso = '';
         if (sourceVal.startsWith('base:')) image = sourceVal.slice(5);
         else if (sourceVal.startsWith('iso:')) iso = sourceVal.slice(4);
+        if (!image && !iso) {
+          throw new Error('Select a base image or installer ISO before launching');
+        }
 
         const shares = [];
         const rawShare = String(fd.get('share_path') || '').trim();
@@ -3824,13 +4023,14 @@
         const isolateNet = Boolean(card.querySelector('#nv-isolate-net')?.checked);
         const pureTSSSH = Boolean(card.querySelector('#nv-pure-ts-ssh')?.checked);
         const noAcceptRoutes = Boolean(card.querySelector('#nv-no-accept-routes')?.checked);
+        const headlessChecked = selectedMode === 'tiny' && Boolean(card.querySelector('#nv-headless')?.checked);
 
         const payload = {
           name,
           recipe: selectedRecipe || undefined,
           mode: selectedMode,
           tiny_mode: selectedMode === 'tiny',
-          preset: selectedPreset,
+          headless: headlessChecked,
           image,
           iso,
           username: String(fd.get('username') || 'omarchy').trim() || 'omarchy',
@@ -3848,6 +4048,9 @@
           shares,
           port_forwards: portForwards
         };
+        if (selectedPreset) {
+          payload.preset = selectedPreset;
+        }
 
         const t0 = performance.now();
         const created = await api('POST', '/api/v1/vms', payload);
@@ -3869,10 +4072,49 @@
     nameInput.select();
     nameInput.addEventListener('input', () => { nameTouched = true; });
 
+    const headlessInput = card.querySelector('#nv-headless');
+    const syncHeadlessForMode = () => {
+      if (!headlessInput) return;
+      const isFull = selectedMode === 'full';
+      if (isFull) headlessInput.checked = false;
+      headlessInput.disabled = isFull;
+    };
+    syncHeadlessForMode();
+
+    const sourceSelect = card.querySelector('#nv-source');
+    const sourcePrompt = card.querySelector('#nv-source-prompt');
+    const sourcePromptText = card.querySelector('#nv-source-prompt-text');
+    const syncSourceGuard = () => {
+      const val = sourceSelect ? sourceSelect.value : 'blank';
+      const isBlank = !val || val === 'blank';
+      if (submitBtn) {
+        submitBtn.disabled = isBlank;
+        submitBtn.title = isBlank ? 'Select a base image or installer ISO to launch' : '';
+      }
+      if (sourcePrompt && sourcePromptText) {
+        sourcePrompt.classList.toggle('hidden', !isBlank);
+        if (isBlank) {
+          sourcePromptText.textContent = baseImages.length === 0
+            ? (isos.length === 0
+              ? 'No base image or installer ISO installed yet. Pull Omarchy Cloud to launch a VM.'
+              : 'Blank-disk launch is disabled. Select an installer ISO in More options or pull Omarchy Cloud.')
+            : 'Blank-disk launch is disabled. Select a base template or installer ISO in More options.';
+        }
+      }
+    };
+    sourceSelect?.addEventListener('change', syncSourceGuard);
+    syncSourceGuard();
+
+    card.querySelector('#nv-pull-cloud-btn')?.addEventListener('click', () => {
+      closeModal();
+      startOmarchyShortcutPull('omarchy-cloud', '⬇ Pull Omarchy Cloud', null);
+    });
+
     card.querySelectorAll('#nv-mode-picker [data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         selectedMode = btn.dataset.mode;
         card.querySelectorAll('#nv-mode-picker [data-mode]').forEach((b) => b.classList.toggle('selected', b === btn));
+        syncHeadlessForMode();
         if (!nameTouched) {
           nameInput.value = nextSuggestedVMName(selectedMode === 'full' ? 'omarchy' : 'tiny');
         }
@@ -3929,6 +4171,8 @@
         if (selectedRecipe === recName) {
           selectedRecipe = '';
           card.querySelectorAll('#nv-recipe-pills [data-recipe-name]').forEach((b) => b.classList.remove('selected'));
+          selectedPreset = hasHostDefault ? '' : 'small';
+          card.querySelectorAll('#nv-size-pills [data-preset]').forEach((b) => b.classList.toggle('selected', b.dataset.preset === selectedPreset));
           if (cloudInitInput) cloudInitInput.value = defs.default_cloud_init || '';
           if (!nameTouched) nameInput.value = nextSuggestedVMName(selectedMode === 'full' ? 'omarchy' : 'tiny');
           return;
@@ -3943,16 +4187,17 @@
         if (rec.mode === 'tiny' || rec.mode === 'full') {
           selectedMode = rec.mode;
           card.querySelectorAll('#nv-mode-picker [data-mode]').forEach((b) => b.classList.toggle('selected', b.dataset.mode === selectedMode));
+          syncHeadlessForMode();
         }
         if (rec.preset) {
           selectedPreset = rec.preset;
           card.querySelectorAll('#nv-size-pills [data-preset]').forEach((b) => b.classList.toggle('selected', b.dataset.preset === selectedPreset));
         }
-        if (rec.image) {
-          const srcSel = card.querySelector('#nv-source');
+        if (rec.image && sourceSelect) {
           const optVal = `base:${rec.image}`;
-          if (srcSel && Array.from(srcSel.options).some((o) => o.value === optVal)) {
-            srcSel.value = optVal;
+          if (Array.from(sourceSelect.options).some((o) => o.value === optVal)) {
+            sourceSelect.value = optVal;
+            syncSourceGuard();
           }
         }
         if (Array.isArray(rec.ports) && rec.ports.length > 0 && pfList) {
