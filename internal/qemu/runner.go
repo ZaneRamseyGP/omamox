@@ -32,6 +32,10 @@ const (
 	// holding seed.iso, used for live QMP ejection after first-boot provisioning.
 	SeedCDROMDeviceID = "omamox-seed-dev"
 
+	// PrimaryDiskDeviceID is the QMP block device ID for the primary VM disk,
+	// used for live disk-only internal snapshots (blockdev-snapshot-internal-sync).
+	PrimaryDiskDeviceID = "disk0"
+
 	maxCustomCloudInitBytes = 256 * 1024
 )
 
@@ -41,8 +45,8 @@ var ErrQMPTimeout = errors.New("qemu started but QMP socket did not become ready
 
 var ovmfCacheMu sync.Mutex
 
-// BootOptions configures optional direct-kernel fast-boot and installer overrides
-// when building QEMU args or launching a VM.
+// BootOptions configures optional direct-kernel fast-boot, installer overrides,
+// and host directory metadata used for isolated VM sandboxing.
 type BootOptions struct {
 	ISOPath          string
 	VirtIOWinISOPath string
@@ -50,6 +54,9 @@ type BootOptions struct {
 	InitrdPath       string
 	KernelArgs       string
 	CacheDir         string
+	ImagesDir        string
+	KeysDir          string
+	DaemonSock       string
 }
 
 // VMPaths groups all filesystem and socket paths for a single VM instance.
@@ -789,6 +796,11 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		args = append(args, "-accel", "tcg", "-cpu", cpuModel)
 	}
 
+	// Enable QEMU seccomp sandboxing for isolated Linux VMs.
+	if vm.IsolateNetwork && !vm.Windows {
+		args = append(args, "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny")
+	}
+
 	// UEFI firmware (OVMF / AAVMF) if requested and available.
 	// Prefer qcow2 OVMF_VARS so QEMU live snapshots (savevm) succeed on UEFI VMs.
 	ovmfCode := caps.OVMFCodePath
@@ -831,9 +843,10 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		)
 	}
 
-	// Primary virtio disk (qcow2 with writeback cache for fast boot & first-boot I/O)
+	// Primary virtio disk (qcow2 with writeback cache and explicit node-name=disk0 for live QMP snapshots)
 	args = append(args,
-		"-drive", fmt.Sprintf("if=virtio,file=%s,format=qcow2,cache=writeback,discard=unmap,detect-zeroes=unmap", escapeQEMUOpt(paths.Disk)),
+		"-drive", fmt.Sprintf("if=none,id=drive0,node-name=%s,file=%s,format=qcow2,cache=writeback,discard=unmap,detect-zeroes=unmap", PrimaryDiskDeviceID, escapeQEMUOpt(paths.Disk)),
+		"-device", "virtio-blk-pci,drive=drive0",
 	)
 
 	// Optional installer ISO vs fast disk boot
@@ -907,31 +920,38 @@ func BuildArgsWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capab
 		}
 	}
 
-	// Wayland/Hyprland friendly display + headless VNC on Unix socket (served to Web UI)
-	switch {
-	case vm.GPUAccel:
+	// Display: pure headless (-vga none, zero display module deps) vs Wayland/VNC display
+	if vm.Headless {
 		args = append(args,
-			"-device", "virtio-gpu-gl-pci",
-			"-display", "egl-headless",
-		)
-	case isARM64:
-		args = append(args,
-			"-device", "virtio-gpu-pci",
+			"-vga", "none",
 			"-display", "none",
 		)
-	default:
+	} else {
+		switch {
+		case vm.GPUAccel:
+			args = append(args,
+				"-device", "virtio-gpu-gl-pci",
+				"-display", "egl-headless",
+			)
+		case isARM64:
+			args = append(args,
+				"-device", "virtio-gpu-pci",
+				"-display", "none",
+			)
+		default:
+			args = append(args,
+				"-device", "virtio-vga",
+				"-display", "none",
+			)
+		}
 		args = append(args,
-			"-device", "virtio-vga",
-			"-display", "none",
+			"-vnc", fmt.Sprintf("unix:%s", paths.VNCSock),
+			// Absolute USB pointer prevents cursor drift in browser VNC
+			"-device", "qemu-xhci",
+			"-device", "usb-tablet",
+			"-device", "usb-kbd",
 		)
 	}
-	args = append(args,
-		"-vnc", fmt.Sprintf("unix:%s", paths.VNCSock),
-		// Absolute USB pointer prevents cursor drift in browser VNC
-		"-device", "qemu-xhci",
-		"-device", "usb-tablet",
-		"-device", "usb-kbd",
-	)
 
 	// Networking (attach per-VM unique locally administered MAC when set)
 	nicDev := "virtio-net-pci,netdev=net0"
@@ -1089,6 +1109,9 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	if caps.QEMUBinary == "" {
 		return 0, fmt.Errorf("%s not found (install with: sudo pacman -S qemu-full edk2-ovmf)", qemuBinaryNameForArch(arch))
 	}
+	if !vm.Headless && !vm.GPUAccel && caps.VirtioVGAError != "" {
+		return 0, fmt.Errorf("display device unavailable for non-headless VM %q: %s (install: %s)", vm.Name, caps.VirtioVGAError, virtioVGAFixHint(arch))
+	}
 	if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
 		return 0, err
 	}
@@ -1167,25 +1190,13 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	defer logFile.Close()
 
 	args := BuildArgsWithBoot(vm, paths, boot, caps)
-	launchBin := caps.QEMUBinary
-	launchArgs := args
 	if vm.IsolateNetwork {
-		systemdRunBin, err := exec.LookPath("systemd-run")
-		if err != nil {
-			cleanupHelpers()
-			return 0, fmt.Errorf("isolate_network requested for VM %q but systemd-run was not found in PATH", vm.Name)
-		}
-		_, isoArgs, isoErr := BuildIsolatedLaunchCommand(vm, caps.QEMUBinary, args, CollectHostNonLoopbackIPs(), os.Geteuid() == 0)
-		if isoErr != nil {
-			cleanupHelpers()
-			return 0, fmt.Errorf("isolate_network requested for VM %q: %w", vm.Name, isoErr)
-		}
-		launchBin = systemdRunBin
-		launchArgs = isoArgs
+		return launchHardenedIsolatedVM(vm, paths, boot, caps, args, logFile, cleanupHelpers)
 	}
-	fmt.Fprintf(logFile, "\n=== omamox launch %s ===\n%s %s\n", time.Now().Format(time.RFC3339), launchBin, strings.Join(launchArgs, " "))
 
-	cmd := exec.Command(launchBin, launchArgs...)
+	fmt.Fprintf(logFile, "\n=== omamox launch %s ===\n%s %s\n", time.Now().Format(time.RFC3339), caps.QEMUBinary, strings.Join(args, " "))
+
+	cmd := exec.Command(caps.QEMUBinary, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -1231,18 +1242,132 @@ func LaunchWithBoot(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabili
 	return pid, fmt.Errorf("%w (pid=%d); check %s", ErrQMPTimeout, pid, paths.LogFile)
 }
 
-var isolatedBaseDenyCIDRs = []string{
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.168.0.0/16",
-	"224.0.0.0/4",
-	"fc00::/7",
-	"fe80::/10",
-	"::1/128",
+func launchHardenedIsolatedVM(vm *model.VM, paths VMPaths, boot BootOptions, caps Capabilities, qemuArgs []string, logFile *os.File, cleanupHelpers func()) (int, error) {
+	systemdRunBin, err := exec.LookPath("systemd-run")
+	if err != nil {
+		cleanupHelpers()
+		return 0, fmt.Errorf("isolate_network requested for VM %q but systemd-run was not found in PATH", vm.Name)
+	}
+	if os.Geteuid() != 0 {
+		cleanupHelpers()
+		return 0, fmt.Errorf("isolate_network requested for VM %q: systemd BPF IPAddressDeny requires running omamoxd as root (system systemd manager)", vm.Name)
+	}
+
+	runtimeName := vm.EffectiveRuntimeName()
+	vmUser, uid, gid, err := EnsureIsolatedVMUser(runtimeName)
+	if err != nil {
+		cleanupHelpers()
+		return 0, fmt.Errorf("isolate_network user setup for VM %q: %w", vm.Name, err)
+	}
+
+	var extraRO []string
+	for _, p := range []string{boot.ISOPath, boot.VirtIOWinISOPath, boot.KernelPath, boot.InitrdPath} {
+		if p = strings.TrimSpace(p); p != "" {
+			extraRO = append(extraRO, p)
+		}
+	}
+	if err := PrepareIsolatedVMPaths(paths, uid, gid, boot.ImagesDir, extraRO...); err != nil {
+		cleanupHelpers()
+		return 0, fmt.Errorf("isolate_network path permissions for VM %q: %w", vm.Name, err)
+	}
+
+	unitName := IsolatedVMUnitName(runtimeName)
+	if sc, scErr := exec.LookPath("systemctl"); scErr == nil {
+		_ = exec.Command(sc, "reset-failed", unitName).Run()
+	}
+
+	opts := IsolatedLaunchOptions{
+		IsRoot:        true,
+		UnitName:      unitName,
+		User:          vmUser,
+		Group:         vmUser,
+		Slice:         DefaultIsolatedSlice,
+		MemoryMaxMB:   max(vm.MemoryMB, 512) + DefaultIsolatedMemOverheadMB,
+		TasksMax:      DefaultIsolatedTasksMax,
+		DataDir:       paths.DataDir,
+		RunDir:        paths.RunDir,
+		ImagesDir:     boot.ImagesDir,
+		KeysDir:       boot.KeysDir,
+		DaemonSock:    boot.DaemonSock,
+		LogFile:       paths.LogFile,
+		ReadOnlyPaths: extraRO,
+	}
+	_, isoArgs, isoErr := BuildHardenedIsolatedLaunchCommand(vm, caps.QEMUBinary, qemuArgs, CollectHostNonLoopbackIPs(), opts)
+	if isoErr != nil {
+		cleanupHelpers()
+		return 0, fmt.Errorf("isolate_network requested for VM %q: %w", vm.Name, isoErr)
+	}
+
+	fmt.Fprintf(logFile, "\n=== omamox launch %s ===\n%s %s\n", time.Now().Format(time.RFC3339), systemdRunBin, strings.Join(isoArgs, " "))
+	_ = logFile.Sync()
+
+	out, err := exec.Command(systemdRunBin, isoArgs...).CombinedOutput()
+	if err != nil {
+		cleanupHelpers()
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = TailFile(paths.LogFile, 12)
+		}
+		return 0, fmt.Errorf("start isolated qemu unit %s: %w\n%s", unitName, err, detail)
+	}
+
+	// Poll QMP readiness; systemd-run starts the transient service under PID 1 directly.
+	deadline := time.Now().Add(6 * time.Second)
+	backoff := 10 * time.Millisecond
+	scBin, _ := exec.LookPath("systemctl")
+	for time.Now().Before(deadline) {
+		if c, err := DialQMP(paths.QMPSock, 200*time.Millisecond); err == nil {
+			c.Close()
+			if pid := ReadPIDFile(paths.PIDFile); pid > 0 {
+				return pid, nil
+			}
+			if pid := systemdUnitMainPID(scBin, unitName); pid > 0 {
+				return pid, nil
+			}
+		}
+		if scBin != "" && !systemdUnitAlive(scBin, unitName) {
+			cleanupHelpers()
+			tail := TailFile(paths.LogFile, 12)
+			return 0, fmt.Errorf("qemu exited immediately:\n%s", tail)
+		}
+		time.Sleep(backoff)
+		backoff = min(backoff+10*time.Millisecond, 50*time.Millisecond)
+	}
+
+	pid := ReadPIDFile(paths.PIDFile)
+	if pid <= 0 && scBin != "" {
+		pid = systemdUnitMainPID(scBin, unitName)
+	}
+	if pid <= 0 || !ProcessAlive(pid) {
+		cleanupHelpers()
+		tail := TailFile(paths.LogFile, 12)
+		return 0, fmt.Errorf("qemu exited during startup:\n%s", tail)
+	}
+	return pid, fmt.Errorf("%w (pid=%d); check %s", ErrQMPTimeout, pid, paths.LogFile)
+}
+
+func systemdUnitMainPID(scBin, unitName string) int {
+	if scBin == "" || unitName == "" {
+		return 0
+	}
+	out, err := exec.Command(scBin, "show", "-p", "MainPID", "--value", unitName).Output()
+	if err != nil {
+		return 0
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return pid
+}
+
+func systemdUnitAlive(scBin, unitName string) bool {
+	if scBin == "" || unitName == "" {
+		return true
+	}
+	out, err := exec.Command(scBin, "show", "-p", "ActiveState", "--value", unitName).Output()
+	if err != nil {
+		return false
+	}
+	st := strings.TrimSpace(string(out))
+	return st == "active" || st == "activating" || st == "reloading"
 }
 
 func hostIPToCIDR(ip net.IP) string {
@@ -1306,60 +1431,6 @@ func CollectHostNonLoopbackIPs() []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// BuildIsolatedLaunchCommand wraps a QEMU launch inside a transient system systemd scope
-// whose cgroup BPF IP filter blocks guest access to loopback, RFC1918/ULA/CGNAT/link-local/
-// multicast/unspecified networks, and all detected host interface subnets while allowing
-// the host systemd-resolved DNS stub (127.0.0.53/32).
-// Fails closed when isRoot is false because systemd user managers do not enforce IPAddressDeny.
-func BuildIsolatedLaunchCommand(vm *model.VM, qemuBin string, qemuArgs []string, hostIPs []string, isRoot bool) (bin string, args []string, err error) {
-	if !isRoot {
-		return "", nil, errors.New("systemd BPF IPAddressDeny requires running omamoxd as root (system systemd manager); user managers ignore IP firewalling")
-	}
-
-	seen := make(map[string]struct{}, len(isolatedBaseDenyCIDRs)+len(hostIPs))
-	deny := make([]string, 0, len(isolatedBaseDenyCIDRs)+len(hostIPs))
-	addEntry := func(entry string) {
-		if entry == "" {
-			return
-		}
-		if _, ok := seen[entry]; !ok {
-			seen[entry] = struct{}{}
-			deny = append(deny, entry)
-		}
-	}
-	for _, cidr := range isolatedBaseDenyCIDRs {
-		addEntry(cidr)
-	}
-	for _, raw := range hostIPs {
-		raw = strings.TrimSpace(raw)
-		if strings.Contains(raw, "/") {
-			if ip, ipNet, parseErr := net.ParseCIDR(raw); parseErr == nil {
-				addEntry(hostIPNetToCIDR(ip, ipNet.Mask))
-			}
-			continue
-		}
-		addEntry(hostIPToCIDR(net.ParseIP(raw)))
-	}
-
-	args = make([]string, 0, 10+len(qemuArgs))
-	desc := "Omamox isolated VM"
-	if name := vm.EffectiveRuntimeName(); name != "" {
-		desc += " " + name
-	}
-	args = append(args,
-		"--scope",
-		"--quiet",
-		"--collect",
-		"--description="+desc,
-		"-p", "IPAddressDeny="+strings.Join(deny, " "),
-		"-p", "IPAddressAllow=127.0.0.53/32",
-		"--",
-		qemuBin,
-	)
-	args = append(args, qemuArgs...)
-	return "systemd-run", args, nil
 }
 
 // ProcessAlive checks whether a PID is currently running.

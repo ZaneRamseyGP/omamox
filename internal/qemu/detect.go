@@ -34,6 +34,8 @@ type Capabilities struct {
 	KVM                 bool
 	KVMError            string
 	GPUAccelAvailable   bool
+	VirtioVGAAvailable  bool
+	VirtioVGAError      string
 }
 
 // HostTailscaleStatus describes the host machine's Tailscale connection status.
@@ -176,6 +178,7 @@ func Detect() Capabilities {
 			if out, err := exec.Command(p, "-device", "help").Output(); err == nil {
 				c.GPUAccelAvailable = parseGPUAccelSupport(string(out))
 			}
+			c.VirtioVGAAvailable, c.VirtioVGAError = probeDisplayDevice(p, arch)
 		}
 		if c.DefaultMachine == "" {
 			if arch == "arm64" {
@@ -424,10 +427,18 @@ func Doctor(dataDir string) []model.DoctorCheck {
 			FixHint: fwHint,
 		},
 		{
-			Name:    "Gliff remote desktop",
-			OK:      caps.GliffBinary != "",
-			Detail:  cmp.Or(caps.GliffBinary, "not found in PATH (optional for one-click native Hyprland remote desktop)"),
-			FixHint: "Install gliff on Omarchy for one-click remote desktop sessions",
+			Name:     "Display device",
+			OK:       caps.QEMUBinary != "" && caps.VirtioVGAAvailable,
+			Optional: true,
+			Detail:   virtioVGADetail(caps, arch),
+			FixHint:  virtioVGAFixHint(arch),
+		},
+		{
+			Name:     "Gliff remote desktop",
+			OK:       caps.GliffBinary != "",
+			Optional: true,
+			Detail:   cmp.Or(caps.GliffBinary, "not found in PATH (optional for one-click native Hyprland remote desktop)"),
+			FixHint:  "Install gliff on Omarchy for one-click remote desktop sessions",
 		},
 	}
 
@@ -447,8 +458,110 @@ func Doctor(dataDir string) []model.DoctorCheck {
 	}
 
 	checks = append(checks, systemdBPFIsolationCheck())
+	checks = append(checks, CheckIsolatedDNS("/etc/resolv.conf"))
 
 	return checks
+}
+
+func displayDeviceNameForArch(arch string) string {
+	if normalizeArch(arch) == "arm64" {
+		return "virtio-gpu-pci"
+	}
+	return "virtio-vga"
+}
+
+// probeDisplayDevice verifies that QEMU's default display device module actually
+// loads without crashing (e.g. Arch Linux segfaults when qemu-hw-display-virtio-vga
+// is installed without qemu-hw-display-virtio-gpu and qemu-hw-display-virtio-gpu-pci).
+func probeDisplayDevice(qemuBin, arch string) (bool, string) {
+	dev := displayDeviceNameForArch(arch)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, qemuBin, "-device", dev+",help").CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return false, fmt.Sprintf("%s failed to load (%s)", dev, detail)
+	}
+	return true, ""
+}
+
+func virtioVGADetail(c Capabilities, arch string) string {
+	dev := displayDeviceNameForArch(arch)
+	if c.QEMUBinary == "" {
+		return "QEMU not installed"
+	}
+	if c.VirtioVGAAvailable {
+		return dev + " ready (required only for non-headless VMs)"
+	}
+	if c.VirtioVGAError != "" {
+		return c.VirtioVGAError + " (headless VMs with --headless still work)"
+	}
+	return dev + " unavailable (headless VMs with --headless still work)"
+}
+
+func virtioVGAFixHint(arch string) string {
+	if normalizeArch(arch) == "arm64" {
+		return "sudo pacman -S qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci (or pass --headless)"
+	}
+	return "sudo pacman -S qemu-hw-display-virtio-vga qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci (or pass --headless)"
+}
+
+// CheckIsolatedDNS verifies whether /etc/resolv.conf has at least one nameserver
+// reachable from an --isolate-network VM (i.e. not blocked by IPAddressDeny, or 127.0.0.53).
+func CheckIsolatedDNS(resolvConfPath string) model.DoctorCheck {
+	const name = "Isolated guest DNS"
+	b, err := os.ReadFile(resolvConfPath)
+	if err != nil {
+		return model.DoctorCheck{
+			Name:     name,
+			OK:       true,
+			Optional: true,
+			Detail:   fmt.Sprintf("could not read %s (%v)", resolvConfPath, err),
+		}
+	}
+	var allowed, blocked []string
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		ns := fields[1]
+		ip := net.ParseIP(ns)
+		if ip == nil {
+			continue
+		}
+		if IsIPAllowedByIsolation(ip) {
+			allowed = append(allowed, ns)
+		} else {
+			blocked = append(blocked, ns)
+		}
+	}
+	if len(allowed) == 0 && len(blocked) > 0 {
+		return model.DoctorCheck{
+			Name:     name,
+			OK:       false,
+			Optional: true,
+			Detail:   fmt.Sprintf("all nameservers in %s (%s) are blocked by --isolate-network IPAddressDeny", resolvConfPath, strings.Join(blocked, ", ")),
+			FixHint:  "Point /etc/resolv.conf at systemd-resolved (127.0.0.53) or a public resolver so slirp DNS works under --isolate-network",
+		}
+	}
+	if len(allowed) == 0 {
+		return model.DoctorCheck{
+			Name:     name,
+			OK:       true,
+			Optional: true,
+			Detail:   fmt.Sprintf("no nameservers listed in %s", resolvConfPath),
+		}
+	}
+	return model.DoctorCheck{
+		Name:     name,
+		OK:       true,
+		Optional: true,
+		Detail:   fmt.Sprintf("%s reachable under --isolate-network (%s)", strings.Join(allowed, ", "), resolvConfPath),
+	}
 }
 
 func systemdBPFIsolationCheck() model.DoctorCheck {

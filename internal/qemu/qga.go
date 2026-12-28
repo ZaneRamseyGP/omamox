@@ -197,6 +197,69 @@ func GuestSetTime(sockPath string, timeout time.Duration) error {
 	return err
 }
 
+// GuestFSFreezeStatus returns the guest filesystem freeze status ("thawed" or "frozen").
+func GuestFSFreezeStatus(sockPath string, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	c, err := dialQGA(sockPath, timeout)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	raw, err := c.call("guest-fsfreeze-status", nil)
+	if err != nil {
+		return "", err
+	}
+	var status string
+	if err := json.Unmarshal(raw, &status); err != nil {
+		return "", fmt.Errorf("qga guest-fsfreeze-status decode: %w", err)
+	}
+	return status, nil
+}
+
+// GuestFSFreeze freezes mounted guest filesystems for a crash-consistent live disk snapshot.
+func GuestFSFreeze(sockPath string, timeout time.Duration) (int, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	c, err := dialQGA(sockPath, timeout)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	raw, err := c.call("guest-fsfreeze-freeze", nil)
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	if err := json.Unmarshal(raw, &count); err != nil {
+		return 0, fmt.Errorf("qga guest-fsfreeze-freeze decode: %w", err)
+	}
+	return count, nil
+}
+
+// GuestFSThaw thaws frozen guest filesystems.
+func GuestFSThaw(sockPath string, timeout time.Duration) (int, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	c, err := dialQGA(sockPath, timeout)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	raw, err := c.call("guest-fsfreeze-thaw", nil)
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	if err := json.Unmarshal(raw, &count); err != nil {
+		return 0, fmt.Errorf("qga guest-fsfreeze-thaw decode: %w", err)
+	}
+	return count, nil
+}
+
 // GuestExec runs a command inside the guest via qemu-guest-agent guest-exec,
 // optionally piping stdin (base64-encoded), and polls guest-exec-status until completion.
 func GuestExec(sockPath, path string, args []string, stdin []byte, timeout time.Duration) (exitCode int, stdout, stderr string, err error) {

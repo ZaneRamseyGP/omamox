@@ -2190,6 +2190,117 @@ func TestBuildIsolatedLaunchCommandAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestHeadlessBuildArgsHardenedIsolationAndDNSDoctor(t *testing.T) {
+	dir := t.TempDir()
+	paths := ResolveVMPaths(filepath.Join(dir, "vms", "box1"), filepath.Join(dir, "run", "box1"))
+	vm := &model.VM{
+		Name:           "box1",
+		Mode:           model.ModeTiny,
+		VCPUs:          8,
+		MemoryMB:       16384,
+		Headless:       true,
+		IsolateNetwork: true,
+	}
+	args := strings.Join(BuildArgsWithBoot(vm, paths, BootOptions{}, Capabilities{KVM: true}), " ")
+	for _, want := range []string{
+		"-vga none -display none",
+		"-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+		"id=drive0,node-name=disk0",
+		"-device virtio-blk-pci,drive=drive0",
+	} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("headless isolated BuildArgsWithBoot missing %q:\n%s", want, args)
+		}
+	}
+	for _, forbid := range []string{"virtio-vga", "-vnc", "qemu-xhci", "usb-tablet", "usb-kbd"} {
+		if strings.Contains(args, forbid) {
+			t.Fatalf("headless BuildArgsWithBoot must omit %q:\n%s", forbid, args)
+		}
+	}
+
+	// Non-headless launch fails fast when virtio-vga probe reported an error
+	_, err := LaunchWithBoot(&model.VM{Name: "gui1"}, paths, BootOptions{}, Capabilities{
+		QEMUBinary:     "/usr/bin/qemu-system-x86_64",
+		VirtioVGAError: "virtio-vga failed to load (signal: segmentation fault)",
+	})
+	if err == nil || !strings.Contains(err.Error(), "qemu-hw-display-virtio-gpu") || !strings.Contains(err.Error(), "--headless") {
+		t.Fatalf("expected actionable virtio-vga preflight error, got: %v", err)
+	}
+
+	// Hardened transient service launch command
+	opts := IsolatedLaunchOptions{
+		IsRoot:        true,
+		UnitName:      IsolatedVMUnitName("box1"),
+		User:          IsolatedVMUserName("box1"),
+		Group:         IsolatedVMUserName("box1"),
+		DataDir:       paths.DataDir,
+		RunDir:        paths.RunDir,
+		ImagesDir:     filepath.Join(dir, "images"),
+		KeysDir:       filepath.Join(dir, "keys"),
+		DaemonSock:    filepath.Join(dir, "run", "omamoxd.sock"),
+		LogFile:       paths.LogFile,
+		ReadOnlyPaths: []string{filepath.Join(dir, "extra.iso")},
+	}
+	bin, hArgs, err := BuildHardenedIsolatedLaunchCommand(vm, "/usr/bin/qemu-system-x86_64", []string{"-name", "omamox-box1"}, []string{"91.99.43.175/32"}, opts)
+	if err != nil || bin != "systemd-run" {
+		t.Fatalf("BuildHardenedIsolatedLaunchCommand: bin=%q err=%v", bin, err)
+	}
+	hJoined := strings.Join(hArgs, " ")
+	for _, want := range []string{
+		"--unit=omamox-vm-box1.service",
+		"Type=exec",
+		"User=omx-box1",
+		"Group=omx-box1",
+		"SupplementaryGroups=kvm",
+		"Slice=omamox-vms.slice",
+		"MemoryMax=18432M",
+		"MemorySwapMax=0",
+		"TasksMax=512",
+		"NoNewPrivileges=yes",
+		"ProtectSystem=strict",
+		"DevicePolicy=closed",
+		"DeviceAllow=/dev/kvm rw",
+		"SocketBindDeny=ipv4:tcp",
+		"SocketBindDeny=ipv6:tcp",
+		"InaccessiblePaths=" + opts.KeysDir,
+		"InaccessiblePaths=" + opts.DaemonSock,
+		"BindReadOnlyPaths=" + opts.ImagesDir,
+		"198.18.0.0/15",
+		"240.0.0.0/4",
+		"::ffff:0:0/96",
+		"64:ff9b::/96",
+		"91.99.43.175/32",
+		"IPAddressAllow=127.0.0.53/32",
+	} {
+		if !strings.Contains(hJoined, want) {
+			t.Fatalf("hardened isolated launch missing %q:\n%s", want, hJoined)
+		}
+	}
+
+	// Username truncation stays valid <= 32 chars
+	longUser := IsolatedVMUserName("very-long-developer-workstation-name-that-exceeds-limit")
+	if len(longUser) > 32 || !strings.HasPrefix(longUser, "omx-") {
+		t.Fatalf("unexpected truncated IsolatedVMUserName: %q (len=%d)", longUser, len(longUser))
+	}
+
+	// Isolated DNS doctor check
+	goodResolv := filepath.Join(dir, "resolv-good.conf")
+	_ = os.WriteFile(goodResolv, []byte("nameserver 185.12.64.1\n"), 0o644)
+	if c := CheckIsolatedDNS(goodResolv); !c.OK {
+		t.Fatalf("expected public DNS to pass CheckIsolatedDNS: %+v", c)
+	}
+	stubResolv := filepath.Join(dir, "resolv-stub.conf")
+	_ = os.WriteFile(stubResolv, []byte("nameserver 127.0.0.53\n"), 0o644)
+	if c := CheckIsolatedDNS(stubResolv); !c.OK {
+		t.Fatalf("expected 127.0.0.53 stub DNS to pass CheckIsolatedDNS: %+v", c)
+	}
+	badResolv := filepath.Join(dir, "resolv-bad.conf")
+	_ = os.WriteFile(badResolv, []byte("nameserver 100.100.100.100\nnameserver 192.168.1.1\n"), 0o644)
+	if c := CheckIsolatedDNS(badResolv); c.OK || !strings.Contains(c.Detail, "100.100.100.100") {
+		t.Fatalf("expected MagicDNS-only resolv.conf to warn in CheckIsolatedDNS: %+v", c)
+	}
+}
+
 func BenchmarkBuildArgs(b *testing.B) {
 	dir := b.TempDir()
 	paths := ResolveVMPaths(filepath.Join(dir, "data"), filepath.Join(dir, "run"))

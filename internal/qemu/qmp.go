@@ -307,3 +307,34 @@ func (c *QMPClient) LoadVM(name string) error { return c.hmpExpectEmpty("loadvm 
 
 // DelVM deletes a snapshot from a running VM's qcow2 disk.
 func (c *QMPClient) DelVM(name string) error { return c.hmpExpectEmpty("delvm " + name) }
+
+// SnapshotDiskInternal creates an internal disk-only qcow2 snapshot on a running VM's
+// block device (e.g. "disk0") without dumping guest RAM.
+func (c *QMPClient) SnapshotDiskInternal(device, name string) error {
+	device = strings.TrimSpace(device)
+	name = strings.TrimSpace(name)
+	if device == "" || name == "" {
+		return errors.New("device and snapshot name are required")
+	}
+	_ = c.conn.SetDeadline(time.Now().Add(60 * time.Second))
+	_, err := c.Execute("blockdev-snapshot-internal-sync", map[string]string{
+		"device": device,
+		"name":   name,
+	})
+	return err
+}
+
+// DeleteDiskSnapshotInternal deletes an internal disk-only qcow2 snapshot on a running VM's block device.
+func (c *QMPClient) DeleteDiskSnapshotInternal(device, name string) error {
+	device = strings.TrimSpace(device)
+	name = strings.TrimSpace(name)
+	if device == "" || name == "" {
+		return errors.New("device and snapshot name are required")
+	}
+	_ = c.conn.SetDeadline(time.Now().Add(60 * time.Second))
+	_, err := c.Execute("blockdev-snapshot-delete-internal-sync", map[string]string{
+		"device": device,
+		"name":   name,
+	})
+	return err
+}

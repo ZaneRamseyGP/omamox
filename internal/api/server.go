@@ -162,6 +162,8 @@ type Backend interface {
 	LaunchGliff(name string, headless bool) (*model.GliffInfo, error)
 	ListSnapshots(name string) ([]model.Snapshot, error)
 	CreateSnapshot(name, snapName string) (model.Snapshot, error)
+	CreateSnapshotWithOptions(name, snapName string, diskOnly bool, keep int) (model.Snapshot, error)
+	PruneSnapshots(name string, keep int) ([]string, error)
 	RestoreSnapshot(name, snapName string) error
 	DeleteSnapshot(name, snapName string) error
 	ListImages() []*model.Image
@@ -608,6 +610,7 @@ func (s *Server) registerRoutes() {
 		writeResult(w, http.StatusOK, nonNilSlice(snaps), err)
 	})
 	s.mux.HandleFunc("POST /api/v1/vms/{name}/snapshots", s.handleCreateSnapshot)
+	s.mux.HandleFunc("POST /api/v1/vms/{name}/snapshots/prune", s.handlePruneSnapshots)
 	s.mux.HandleFunc("POST /api/v1/vms/{name}/snapshots/{snap}/restore", func(w http.ResponseWriter, r *http.Request) {
 		name, snap := r.PathValue("name"), r.PathValue("snap")
 		writeResult(w, http.StatusOK, map[string]any{"ok": true, "vm": name, "restored": snap}, s.mgr.RestoreSnapshot(name, snap))
@@ -997,14 +1000,43 @@ func (s *Server) handleVMLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		DiskOnly bool   `json:"disk_only"`
+		Keep     int    `json:"keep"`
 	}
 	if err := decodeOptionalJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	snap, err := s.mgr.CreateSnapshot(r.PathValue("name"), body.Name)
+	var (
+		snap model.Snapshot
+		err  error
+	)
+	if body.DiskOnly || body.Keep > 0 {
+		snap, err = s.mgr.CreateSnapshotWithOptions(r.PathValue("name"), body.Name, body.DiskOnly, body.Keep)
+	} else {
+		snap, err = s.mgr.CreateSnapshot(r.PathValue("name"), body.Name)
+	}
 	writeResult(w, http.StatusCreated, snap, err)
+}
+
+func (s *Server) handlePruneSnapshots(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Keep int `json:"keep"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	deleted, err := s.mgr.PruneSnapshots(r.PathValue("name"), body.Keep)
+	if err != nil {
+		writeBackendError(w, err)
+		return
+	}
+	if deleted == nil {
+		deleted = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }
 
 func (s *Server) handleScreenshotVM(w http.ResponseWriter, r *http.Request) {

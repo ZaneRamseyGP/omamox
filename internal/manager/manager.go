@@ -80,12 +80,17 @@ type backendOps struct {
 	guestFileWrite         func(sockPath, path string, data []byte, appendMode bool, timeout time.Duration) (int, error)
 	guestShutdown          func(sockPath, mode string, timeout time.Duration) error
 	guestSetTime           func(sockPath string, timeout time.Duration) error
+	guestFSFreezeStatus    func(sockPath string, timeout time.Duration) (string, error)
+	guestFSFreeze          func(sockPath string, timeout time.Duration) (int, error)
+	guestFSThaw            func(sockPath string, timeout time.Duration) (int, error)
 	guestTailscaleLogout   func(sockPath string, timeout time.Duration) error
 	probeSSH               func(addr string, timeout time.Duration) bool
 	mintTailscaleKey       func(clientID, clientSecret, tags string, ephemeral bool) (string, error)
 	tailscaleServeStatus   func(listenAddr string) (bool, string)
 	setTailscaleServe      func(enable bool, targetURL string) (string, error)
 	availableDiskBytes     func(dir string) (uint64, error)
+	hostMemTotalMB         func() uint64
+	cleanupIsolatedUser    func(runtimeName string)
 	pullDiskSpaceBuffer    *int64
 	manifestBaseURL        string
 	lookPathGliff          func() (string, error)
@@ -122,12 +127,17 @@ func defaultBackendOps() backendOps {
 		guestFileWrite:         qemu.GuestFileWrite,
 		guestShutdown:          qemu.GuestShutdown,
 		guestSetTime:           qemu.GuestSetTime,
+		guestFSFreezeStatus:    qemu.GuestFSFreezeStatus,
+		guestFSFreeze:          qemu.GuestFSFreeze,
+		guestFSThaw:            qemu.GuestFSThaw,
 		guestTailscaleLogout:   qemu.GuestTailscaleLogout,
 		probeSSH:               probeSSHReady,
 		mintTailscaleKey:       qemu.MintTailscaleOAuthKey,
 		tailscaleServeStatus:   qemu.TailscaleServeStatusForTarget,
 		setTailscaleServe:      qemu.SetTailscaleServe,
 		availableDiskBytes:     statfsAvailableBytes,
+		hostMemTotalMB:         func() uint64 { return qemu.HostStats("/", 0, 0, 0).MemTotalBytes / (1024 * 1024) },
+		cleanupIsolatedUser:    qemu.CleanupIsolatedVMUser,
 		lookPathGliff:          func() (string, error) { return exec.LookPath("gliff") },
 		lookPathFFmpeg:         func() (string, error) { return exec.LookPath("ffmpeg") },
 		spawnGliff:             spawnGliffDetached,
@@ -489,6 +499,28 @@ func (m *Manager) SetDefaults(req model.UpdateHostDefaultsRequest) (model.HostDe
 		normalizedCI = norm
 	}
 
+	if req.DefaultVCPUs != nil && *req.DefaultVCPUs < 0 {
+		return model.HostDefaults{}, fmt.Errorf("%w: default_vcpus must be >= 0", ErrInvalid)
+	}
+	if req.DefaultMemoryMB != nil && *req.DefaultMemoryMB != 0 && *req.DefaultMemoryMB < 512 {
+		return model.HostDefaults{}, fmt.Errorf("%w: default_memory_mb must be 0 or >= 512", ErrInvalid)
+	}
+	if req.DefaultDiskGB != nil && *req.DefaultDiskGB != 0 && *req.DefaultDiskGB < 4 {
+		return model.HostDefaults{}, fmt.Errorf("%w: default_disk_gb must be 0 or >= 4", ErrInvalid)
+	}
+	if req.HostMemReserveMB != nil && *req.HostMemReserveMB < 0 {
+		return model.HostDefaults{}, fmt.Errorf("%w: host_mem_reserve_mb must be >= 0", ErrInvalid)
+	}
+	if req.HostDiskReserveGB != nil && *req.HostDiskReserveGB < 0 {
+		return model.HostDefaults{}, fmt.Errorf("%w: host_disk_reserve_gb must be >= 0", ErrInvalid)
+	}
+	if req.MaxVMs != nil && *req.MaxVMs < 0 {
+		return model.HostDefaults{}, fmt.Errorf("%w: max_vms must be >= 0", ErrInvalid)
+	}
+	if req.SnapshotKeep != nil && *req.SnapshotKeep < 0 {
+		return model.HostDefaults{}, fmt.Errorf("%w: snapshot_keep must be >= 0", ErrInvalid)
+	}
+
 	m.defaultsMu.Lock()
 	next := m.hostDefaults
 	if req.IsolateNetwork != nil {
@@ -499,6 +531,33 @@ func (m *Manager) SetDefaults(req model.UpdateHostDefaultsRequest) (model.HostDe
 	}
 	if req.TailscaleAcceptRoutes != nil {
 		next.TailscaleAcceptRoutes = *req.TailscaleAcceptRoutes
+	}
+	if req.Headless != nil {
+		next.Headless = *req.Headless
+	}
+	if req.DefaultVCPUs != nil {
+		next.DefaultVCPUs = *req.DefaultVCPUs
+	}
+	if req.DefaultMemoryMB != nil {
+		next.DefaultMemoryMB = *req.DefaultMemoryMB
+	}
+	if req.DefaultDiskGB != nil {
+		next.DefaultDiskGB = *req.DefaultDiskGB
+	}
+	if req.DefaultAutoStart != nil {
+		next.DefaultAutoStart = *req.DefaultAutoStart
+	}
+	if req.HostMemReserveMB != nil {
+		next.HostMemReserveMB = *req.HostMemReserveMB
+	}
+	if req.HostDiskReserveGB != nil {
+		next.HostDiskReserveGB = *req.HostDiskReserveGB
+	}
+	if req.MaxVMs != nil {
+		next.MaxVMs = *req.MaxVMs
+	}
+	if req.SnapshotKeep != nil {
+		next.SnapshotKeep = *req.SnapshotKeep
 	}
 	if req.DefaultCloudInit != nil {
 		next.DefaultCloudInit = normalizedCI
@@ -1476,6 +1535,10 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 		m.catMu.Unlock()
 		return nil, fmt.Errorf("%w: vm %q already exists", ErrExists, name)
 	}
+	if err := m.checkCreateQuotasLocked(spec.memMB); err != nil {
+		m.catMu.Unlock()
+		return nil, err
+	}
 
 	var baseImg *model.Image
 	if spec.image != "" {
@@ -1586,8 +1649,9 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 		MemoryMB:          spec.memMB,
 		DiskGB:            diskGB,
 		TinyMode:          spec.tinyMode,
-		UEFI:              spec.uefi,
+		UEFI:                  spec.uefi,
 		Ephemeral:             spec.ephemeral,
+		Headless:              spec.headless,
 		GPUAccel:              spec.gpuAccel,
 		Windows:               spec.windows,
 		TPM:                   spec.tpm,
@@ -1736,7 +1800,7 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 
 	needsStopped := req.VCPUs != nil || req.MemoryMB != nil || req.DiskGB != nil ||
 		req.Mode != nil || req.TinyMode != nil || req.PasswordlessLogin != nil ||
-		req.ISO != nil || req.PortForwards != nil || req.Shares != nil || req.GPUAccel != nil ||
+		req.ISO != nil || req.PortForwards != nil || req.Shares != nil || req.Headless != nil || req.GPUAccel != nil ||
 		req.Windows != nil || req.TPM != nil || req.SecureBoot != nil ||
 		req.VirtIOWinISO != nil || req.PCIDevices != nil || req.LookingGlassMB != nil
 
@@ -1845,6 +1909,9 @@ func (m *Manager) UpdateVM(name string, req model.UpdateVMRequest) (*model.VM, e
 		if req.Ephemeral != nil {
 			v.Ephemeral = *req.Ephemeral
 		}
+		if req.Headless != nil {
+			v.Headless = *req.Headless
+		}
 		if req.GPUAccel != nil {
 			v.GPUAccel = *req.GPUAccel
 		}
@@ -1941,6 +2008,9 @@ func (m *Manager) DeleteVM(name string) error {
 	}
 	_ = os.RemoveAll(paths.DataDir)
 	_ = os.RemoveAll(paths.RunDir)
+	if vm.IsolateNetwork && m.ops.cleanupIsolatedUser != nil {
+		m.ops.cleanupIsolatedUser(vm.EffectiveRuntimeName())
+	}
 
 	if !isStandby {
 		_ = m.syncSSHConfig()
@@ -1968,6 +2038,9 @@ func (m *Manager) startVMLocked(name string) (*model.VM, error) {
 	if vm.State == model.StatePaused {
 		return nil, fmt.Errorf("%w: vm %q is paused (use resume)", ErrConflict, name)
 	}
+	if err := m.checkStartMemoryQuota(vm); err != nil {
+		return nil, err
+	}
 
 	paths := m.vmPathsFor(vm)
 	if _, err := os.Stat(paths.Disk); err != nil {
@@ -1982,7 +2055,10 @@ func (m *Manager) startVMLocked(name string) (*model.VM, error) {
 	}
 
 	boot := qemu.BootOptions{
-		CacheDir: m.cfg.CacheDir(),
+		CacheDir:   m.cfg.CacheDir(),
+		ImagesDir:  m.cfg.ImagesDir(),
+		KeysDir:    m.cfg.KeysDir(),
+		DaemonSock: m.cfg.SocketPath,
 	}
 	if vm.ISO != "" {
 		boot.ISOPath, err = m.resolveISOPath(vm.ISO)
@@ -3028,12 +3104,25 @@ func (m *Manager) diskHasSnapshot(diskPath, snapName string) bool {
 // CreateSnapshot takes a live RAM+disk snapshot via QMP if the VM is running/paused,
 // or a coordinated offline disk snapshot across all VM qcow2 images via qemu-img if stopped.
 func (m *Manager) CreateSnapshot(name, snapName string) (model.Snapshot, error) {
+	return m.CreateSnapshotWithOptions(name, snapName, false, 0)
+}
+
+// CreateSnapshotWithOptions creates a snapshot, optionally forcing a quiesced live disk-only
+// snapshot (using QGA fsfreeze + QMP blockdev-snapshot-internal-sync) and pruning older
+// snapshots when keep > 0.
+func (m *Manager) CreateSnapshotWithOptions(name, snapName string, diskOnly bool, keep int) (model.Snapshot, error) {
 	snapName = strings.TrimSpace(snapName)
 	if snapName == "" {
 		snapName = "snap-" + time.Now().UTC().Format("20060102-150405")
 	}
 	if !validSnapRe.MatchString(snapName) || strings.Contains(snapName, "..") {
 		return model.Snapshot{}, fmt.Errorf("%w: invalid snapshot name %q", ErrInvalid, snapName)
+	}
+	if keep < 0 {
+		return model.Snapshot{}, fmt.Errorf("%w: keep must be >= 0", ErrInvalid)
+	}
+	if err := m.checkHostDiskReserve(); err != nil {
+		return model.Snapshot{}, err
 	}
 
 	unlock := m.lockVM(name)
@@ -3056,17 +3145,31 @@ func (m *Manager) CreateSnapshot(name, snapName string) (model.Snapshot, error) 
 	}
 
 	live := vm.State == model.StateRunning || vm.State == model.StatePaused
+	hasRAM := live && !diskOnly
 	if live {
-		if len(vm.Shares) > 0 {
-			return model.Snapshot{}, fmt.Errorf("%w: cannot create live snapshot on VM %q while 9p shares are configured; stop VM first", ErrConflict, name)
+		if !diskOnly && len(vm.Shares) > 0 {
+			return model.Snapshot{}, fmt.Errorf("%w: cannot create live snapshot on VM %q while 9p shares are configured; stop VM first or pass --disk-only", ErrConflict, name)
 		}
 		qmp, err := qemu.DialQMP(paths.QMPSock, 3*time.Second)
 		if err != nil {
 			return model.Snapshot{}, fmt.Errorf("connect qmp for snapshot: %w", err)
 		}
-		defer qmp.Close()
-		if err := qmp.SaveVM(snapName); err != nil {
-			return model.Snapshot{}, err
+		if diskOnly {
+			froze := m.tryFreezeGuestFS(paths.QGASock)
+			snapErr := qmp.SnapshotDiskInternal(qemu.PrimaryDiskDeviceID, snapName)
+			if froze {
+				m.thawGuestFS(paths.QGASock)
+			}
+			_ = qmp.Close()
+			if snapErr != nil {
+				return model.Snapshot{}, snapErr
+			}
+		} else {
+			snapErr := qmp.SaveVM(snapName)
+			_ = qmp.Close()
+			if snapErr != nil {
+				return model.Snapshot{}, snapErr
+			}
 		}
 	} else {
 		disks := m.vmSnapshotDisks(paths)
@@ -3082,6 +3185,12 @@ func (m *Manager) CreateSnapshot(name, snapName string) (model.Snapshot, error) 
 		}
 	}
 
+	if keep > 0 {
+		if _, perr := m.pruneSnapshotsLocked(vm, paths, keep, snapName); perr != nil {
+			return model.Snapshot{}, fmt.Errorf("created snapshot %q, but prune failed: %w", snapName, perr)
+		}
+	}
+
 	m.emit("vm.updated", vm.Name, vm)
 	if snaps, err := m.listVMSnapshots(paths); err == nil {
 		for _, s := range snaps {
@@ -3090,7 +3199,186 @@ func (m *Manager) CreateSnapshot(name, snapName string) (model.Snapshot, error) 
 			}
 		}
 	}
-	return model.Snapshot{Name: snapName, HasRAM: live, CreatedAt: time.Now().UTC()}, nil
+	return model.Snapshot{Name: snapName, HasRAM: hasRAM, CreatedAt: time.Now().UTC()}, nil
+}
+
+// PruneSnapshots deletes the oldest snapshots on a VM so at most keep remain.
+func (m *Manager) PruneSnapshots(name string, keep int) ([]string, error) {
+	if keep < 1 {
+		return nil, fmt.Errorf("%w: keep must be >= 1", ErrInvalid)
+	}
+	unlock := m.lockVM(name)
+	defer unlock()
+
+	vm, err := m.store.GetVM(name)
+	if err != nil {
+		return nil, err
+	}
+	vm = m.reconcileAndPublishLocked(vm)
+	paths := m.vmPathsFor(vm)
+
+	deleted, err := m.pruneSnapshotsLocked(vm, paths, keep, "")
+	if err != nil {
+		return nil, err
+	}
+	if len(deleted) > 0 {
+		m.emit("vm.updated", vm.Name, vm)
+	}
+	return deleted, nil
+}
+
+func (m *Manager) pruneSnapshotsLocked(vm *model.VM, paths qemu.VMPaths, keep int, protect string) ([]string, error) {
+	snaps, err := m.listVMSnapshots(paths)
+	if err != nil {
+		return nil, err
+	}
+	if len(snaps) <= keep {
+		return []string{}, nil
+	}
+	// Sort newest first by CreatedAt (falling back to numeric ID / reverse order).
+	ordered := append([]model.Snapshot(nil), snaps...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if !ordered[i].CreatedAt.Equal(ordered[j].CreatedAt) {
+			return ordered[i].CreatedAt.After(ordered[j].CreatedAt)
+		}
+		return ordered[i].ID > ordered[j].ID
+	})
+
+	excess := len(ordered) - keep
+	var toDelete []model.Snapshot
+	for i := len(ordered) - 1; i >= 0 && len(toDelete) < excess; i-- {
+		if protect != "" && ordered[i].Name == protect {
+			continue
+		}
+		toDelete = append(toDelete, ordered[i])
+	}
+	if len(toDelete) == 0 {
+		return []string{}, nil
+	}
+
+	live := vm.State == model.StateRunning || vm.State == model.StatePaused
+	var qmp *qemu.QMPClient
+	if live {
+		qmp, err = qemu.DialQMP(paths.QMPSock, 3*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("connect qmp for snapshot prune: %w", err)
+		}
+		defer qmp.Close()
+	}
+
+	deleted := make([]string, 0, len(toDelete))
+	for _, s := range toDelete {
+		if live {
+			if !s.HasRAM {
+				if derr := qmp.DeleteDiskSnapshotInternal(qemu.PrimaryDiskDeviceID, s.Name); derr != nil {
+					if derr2 := qmp.DelVM(s.Name); derr2 != nil {
+						return deleted, derr
+					}
+				}
+			} else if derr := qmp.DelVM(s.Name); derr != nil {
+				return deleted, derr
+			}
+		} else {
+			for _, disk := range m.vmSnapshotDisks(paths) {
+				if !m.diskHasSnapshot(disk, s.Name) {
+					continue
+				}
+				if derr := m.ops.deleteOfflineSnapshot(disk, s.Name); derr != nil {
+					return deleted, derr
+				}
+			}
+		}
+		deleted = append(deleted, s.Name)
+	}
+	return deleted, nil
+}
+
+func (m *Manager) tryFreezeGuestFS(qgaSock string) bool {
+	if m.ops.guestFSFreeze == nil || qgaSock == "" {
+		return false
+	}
+	if m.ops.guestFSFreezeStatus != nil {
+		if st, err := m.ops.guestFSFreezeStatus(qgaSock, 3*time.Second); err == nil && st == "frozen" {
+			m.thawGuestFS(qgaSock)
+		}
+	}
+	_, err := m.ops.guestFSFreeze(qgaSock, 10*time.Second)
+	return err == nil
+}
+
+func (m *Manager) thawGuestFS(qgaSock string) {
+	if m.ops.guestFSThaw == nil || qgaSock == "" {
+		return
+	}
+	if _, err := m.ops.guestFSThaw(qgaSock, 10*time.Second); err != nil {
+		_, _ = m.ops.guestFSThaw(qgaSock, 10*time.Second)
+	}
+}
+
+func (m *Manager) checkHostDiskReserve() error {
+	defaults := m.GetDefaults()
+	if defaults.HostDiskReserveGB <= 0 || m.ops.availableDiskBytes == nil {
+		return nil
+	}
+	avail, err := m.ops.availableDiskBytes(m.cfg.DataDir)
+	if err != nil {
+		return nil
+	}
+	reserveBytes := uint64(defaults.HostDiskReserveGB) * (1 << 30)
+	if avail < reserveBytes {
+		return fmt.Errorf("%w: insufficient host disk space (%d GiB free is below configured %d GiB host_disk_reserve_gb)", ErrConflict, avail/(1<<30), defaults.HostDiskReserveGB)
+	}
+	return nil
+}
+
+func (m *Manager) checkCreateQuotasLocked(addMemMB int) error {
+	defaults := m.GetDefaults()
+	all := m.store.ListVMs()
+	var vmCount int
+	var allocatedMemMB int
+	for _, v := range all {
+		if v.PoolStandby {
+			continue
+		}
+		vmCount++
+		allocatedMemMB += v.MemoryMB
+	}
+	if defaults.MaxVMs > 0 && vmCount+len(m.pendingVMs) >= defaults.MaxVMs {
+		return fmt.Errorf("%w: host VM limit reached (%d/%d max_vms)", ErrConflict, vmCount+len(m.pendingVMs), defaults.MaxVMs)
+	}
+	if defaults.HostMemReserveMB > 0 && m.ops.hostMemTotalMB != nil {
+		hostMemMB := int(m.ops.hostMemTotalMB())
+		if hostMemMB > 0 && allocatedMemMB+addMemMB > hostMemMB-defaults.HostMemReserveMB {
+			return fmt.Errorf("%w: insufficient host memory (%d MiB allocated + %d MiB requested exceeds host %d MiB minus %d MiB reserve)",
+				ErrConflict, allocatedMemMB, addMemMB, hostMemMB, defaults.HostMemReserveMB)
+		}
+	}
+	return m.checkHostDiskReserve()
+}
+
+func (m *Manager) checkStartMemoryQuota(target *model.VM) error {
+	defaults := m.GetDefaults()
+	if defaults.HostMemReserveMB <= 0 || m.ops.hostMemTotalMB == nil {
+		return nil
+	}
+	hostMemMB := int(m.ops.hostMemTotalMB())
+	if hostMemMB <= 0 {
+		return nil
+	}
+	var activeMemMB int
+	for _, v := range m.store.ListVMs() {
+		if v.Name == target.Name || v.PoolStandby {
+			continue
+		}
+		if v.State == model.StateRunning || v.State == model.StateStarting || v.State == model.StatePaused {
+			activeMemMB += v.MemoryMB
+		}
+	}
+	if activeMemMB+target.MemoryMB > hostMemMB-defaults.HostMemReserveMB {
+		return fmt.Errorf("%w: insufficient host memory to start %q (%d MiB running + %d MiB requested exceeds host %d MiB minus %d MiB reserve)",
+			ErrConflict, target.Name, activeMemMB, target.MemoryMB, hostMemMB, defaults.HostMemReserveMB)
+	}
+	return nil
 }
 
 // RestoreSnapshot restores a snapshot via QMP (live, requiring HasRAM=true)
@@ -3177,12 +3465,27 @@ func (m *Manager) DeleteSnapshot(name, snapName string) error {
 
 	live := vm.State == model.StateRunning || vm.State == model.StatePaused
 	if live {
+		isDiskOnly := false
+		if snaps, err := m.listVMSnapshots(paths); err == nil {
+			for _, s := range snaps {
+				if s.Name == snapName {
+					isDiskOnly = !s.HasRAM
+					break
+				}
+			}
+		}
 		qmp, err := qemu.DialQMP(paths.QMPSock, 3*time.Second)
 		if err != nil {
 			return fmt.Errorf("connect qmp for snapshot delete: %w", err)
 		}
 		defer qmp.Close()
-		if err := qmp.DelVM(snapName); err != nil {
+		if isDiskOnly {
+			if err := qmp.DeleteDiskSnapshotInternal(qemu.PrimaryDiskDeviceID, snapName); err != nil {
+				if err2 := qmp.DelVM(snapName); err2 != nil {
+					return err
+				}
+			}
+		} else if err := qmp.DelVM(snapName); err != nil {
 			return err
 		}
 	} else {

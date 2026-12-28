@@ -55,28 +55,37 @@ Every `omamox` subcommand is also available natively as **`omarchy vm ...`** via
 Turn a bare-metal **Omarchy Tiny** server into a locked-down multi-VM DevBox host:
 
 ```bash
-# 1. Configure zero-secret Tailscale OAuth (mints single-use ephemeral keys) & Tailscale Serve HTTPS
+# 1. Install system units (omamox.service, omamox-shutdown.service, omamox-vms.slice, and optional daily snapshots)
+sudo omamox daemon install --system --snapshot-keep 6
+
+# 2. Configure zero-secret Tailscale OAuth (or pass per-VM one-shot --tailscale-key from ops) & Tailscale Serve HTTPS
 OMAMOX_TAILSCALE_OAUTH_SECRET=tskey-client-... \
   omamox tailscale set-oauth kClientId --tags tag:omamox --prefix devbox1
 omamox tailscale serve on
 
-# 2. Enforce host-wide isolation & Pure Tailscale SSH defaults for all new VMs
+# 3. Enforce host-wide isolation, headless display, Pure Tailscale SSH, sizing, and quotas for all new VMs
 omamox defaults set \
   --isolate-network \
   --pure-tailscale-ssh \
   --no-accept-routes \
+  --headless \
+  --vcpus 8 --mem 16384 --disk 150 \
+  --host-mem-reserve 16384 --host-disk-reserve 50 \
+  --snapshot-keep 6 \
   --cloud-init ./team-base.sh
 
-# 3. Register the remote hypervisor on your laptop
+# 4. Register the remote hypervisor on your ops workstation / laptop
 omamox host add devbox https://devbox1.<tailnet>.ts.net --token <api-token> --default
 omamox ls                      # Queries devbox over HTTPS
-omamox ssh dev1                # Connects directly via Tailscale SSH
-omamox control dev1            # Streams desktop via Gliff over Tailscale
+omamox ssh dev1                # Connects directly via tailscale ssh
+omamox console dev1            # Streams serial console remotely over HTTPS WebSocket
+omamox snap create dev1 --disk-only --keep 6  # Quiesced live disk-only snapshot + prune
 ```
 
-- **`--isolate-network`**: Blocks guest traffic to host RFC1918 and link-local networks via QEMU slirp guestfwd blackholes while keeping outbound internet and Tailscale working.
-- **`--pure-tailscale-ssh` / `--no-ssh-forward`**: Disables host loopback SSH forwarding (`SSHPort = 0`); access flows exclusively through Tailscale SSH ACLs.
+- **`--isolate-network`**: Launches each VM in a hardened transient system systemd service (`omamox-vms.slice`) under a dedicated per-VM unprivileged Linux user (`60100–60999`), QEMU seccomp `-sandbox`, strict filesystem/device/socket sandboxing, per-VM `MemoryMax`/`TasksMax`, and cgroup v2 BPF `IPAddressDeny` blocking loopback, RFC1918, CGNAT/Tailscale, link-local, and host subnets while keeping outbound internet and Tailscale working.
+- **`--pure-tailscale-ssh` / `--no-ssh-forward`**: Disables host loopback SSH forwarding (`SSHPort = 0`) and masks `sshd` inside the guest; access flows exclusively through Tailscale SSH ACLs.
 - **`--no-accept-routes`**: Passes `--accept-routes=false` to `tailscale up` so guests cannot reach advertised corporate/LAN subnets.
+- **`--headless`**: Runs QEMU with `-vga none -display none` (no `virtio-vga`, VNC, or USB tablet/kbd devices), requiring only `qemu-base` on headless servers.
 
 ## Agentic Driving, MCP & Video Recording
 
@@ -158,8 +167,11 @@ Requires `swtpm`, `edk2-ovmf`, and IOMMU + `vfio-pci` binding for secondary GPU 
 On Arch / Omarchy:
 
 ```bash
-# Headless server / CLI
-sudo pacman -S --needed qemu-base qemu-hw-display-virtio-vga edk2-ovmf openssh
+# Headless server / CLI (pure --headless VMs need only qemu-base + edk2-ovmf)
+sudo pacman -S --needed qemu-base edk2-ovmf openssh
+
+# Additional QEMU display modules for non-headless VNC/Screen VMs
+sudo pacman -S --needed qemu-hw-display-virtio-vga qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci
 
 # Native Qt6 desktop app (additional)
 sudo pacman -S --needed qt6-base qt6-declarative qt6-wayland libghostty-vt ffmpeg cmake

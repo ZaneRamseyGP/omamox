@@ -589,3 +589,100 @@ func TestHardeningLockingErrorStatesPortsMinMemImageRefAndQMPTimeout(t *testing.
 		t.Fatalf("expected StateStarting with PID=77777 on QMP timeout, got %+v err=%v", gotTimeout, err)
 	}
 }
+
+func TestHardeningHostQuotasDefaultsHeadlessAndSnapshotPrune(t *testing.T) {
+	m, _ := newTestManager(t)
+	m.ops.hostMemTotalMB = func() uint64 { return 32768 } // 32 GiB simulated host
+	availBytes := uint64(200) << 30                      // 200 GiB free
+	m.ops.availableDiskBytes = func(string) (uint64, error) { return availBytes, nil }
+
+	headlessOn := true
+	autoOn := true
+	vcpus := 8
+	memMB := 8192
+	diskGB := 100
+	memReserve := 16384 // leaves 16 GiB allocatable -> max 2 x 8 GiB VMs
+	diskReserve := 50
+	maxVMs := 3
+	snapKeep := 2
+
+	defs, err := m.SetDefaults(model.UpdateHostDefaultsRequest{
+		Headless:          &headlessOn,
+		DefaultVCPUs:      &vcpus,
+		DefaultMemoryMB:   &memMB,
+		DefaultDiskGB:     &diskGB,
+		DefaultAutoStart:  &autoOn,
+		HostMemReserveMB:  &memReserve,
+		HostDiskReserveGB: &diskReserve,
+		MaxVMs:            &maxVMs,
+		SnapshotKeep:      &snapKeep,
+	})
+	if err != nil {
+		t.Fatalf("SetDefaults: %v", err)
+	}
+	if !defs.Headless || defs.DefaultVCPUs != 8 || defs.DefaultMemoryMB != 8192 || defs.DefaultDiskGB != 100 || !defs.DefaultAutoStart || defs.HostMemReserveMB != 16384 || defs.SnapshotKeep != 2 {
+		t.Fatalf("unexpected defaults: %+v", defs)
+	}
+
+	// CreateVM inherits headless, default sizing, and auto_start
+	vm1, err := m.CreateVM(model.CreateVMRequest{Name: "quota-1"})
+	if err != nil {
+		t.Fatalf("CreateVM quota-1: %v", err)
+	}
+	if !vm1.Headless || vm1.VCPUs != 8 || vm1.MemoryMB != 8192 || vm1.DiskGB != 100 || !vm1.AutoStart {
+		t.Fatalf("quota-1 did not inherit defaults: %+v", vm1)
+	}
+
+	// Headless + Full mode rejected
+	if _, err := m.CreateVM(model.CreateVMRequest{Name: "bad-full", Mode: model.ModeFull}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for headless + full mode, got %v", err)
+	}
+
+	// Second 8 GiB VM fits (16 GiB <= 32 - 16)
+	if _, err := m.CreateVM(model.CreateVMRequest{Name: "quota-2"}); err != nil {
+		t.Fatalf("CreateVM quota-2: %v", err)
+	}
+
+	// Third 8 GiB VM rejected by HostMemReserveMB
+	if _, err := m.CreateVM(model.CreateVMRequest{Name: "quota-3"}); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "insufficient host memory") {
+		t.Fatalf("expected ErrConflict for host memory reserve, got %v", err)
+	}
+
+	// Lower memory reserve and verify MaxVMs limit still triggers
+	zeroReserve := 0
+	twoMax := 2
+	if _, err := m.SetDefaults(model.UpdateHostDefaultsRequest{HostMemReserveMB: &zeroReserve, MaxVMs: &twoMax}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateVM(model.CreateVMRequest{Name: "quota-3"}); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "max_vms") {
+		t.Fatalf("expected ErrConflict for max_vms, got %v", err)
+	}
+
+	// Disk reserve blocks new snapshots when free disk drops below reserve
+	availBytes = uint64(20) << 30
+	if _, err := m.CreateSnapshotWithOptions("quota-1", "s-blocked", true, 0); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "disk space") {
+		t.Fatalf("expected ErrConflict for host_disk_reserve_gb on snapshot, got %v", err)
+	}
+
+	// Restore disk space and verify snapshot creation + pruning keeps newest N
+	availBytes = uint64(200) << 30
+	for i, name := range []string{"s1", "s2", "s3"} {
+		if i > 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := m.CreateSnapshotWithOptions("quota-1", name, true, 0); err != nil {
+			t.Fatalf("CreateSnapshot %s: %v", name, err)
+		}
+	}
+	deleted, err := m.PruneSnapshots("quota-1", 2)
+	if err != nil {
+		t.Fatalf("PruneSnapshots: %v", err)
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("expected 1 pruned snapshot, got %v", deleted)
+	}
+	remaining, err := m.ListSnapshots("quota-1")
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("expected 2 remaining snapshots after prune, got %+v err=%v", remaining, err)
+	}
+}

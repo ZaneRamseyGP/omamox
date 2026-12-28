@@ -69,9 +69,12 @@ func NewClient(cfg config.Config, addrOverride string) *Client {
 			tok = strings.TrimSpace(string(raw))
 		}
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// Allow enough headroom for first-time Tailscale Serve Let's Encrypt ACME cert provisioning.
+	tr.TLSHandshakeTimeout = 30 * time.Second
 	return &Client{
-		httpClient: &http.Client{Timeout: shortTimeout},
-		longClient: &http.Client{Timeout: longTimeout},
+		httpClient: &http.Client{Transport: tr, Timeout: shortTimeout},
+		longClient: &http.Client{Transport: tr, Timeout: longTimeout},
 		baseURL:    base,
 		webURL:     base,
 		endpoint:   base,
@@ -106,6 +109,12 @@ func NewClientWithToken(cfg config.Config, addrOverride, tokenOverride string) *
 
 // SetToken overrides the bearer token sent on HTTP API requests.
 func (c *Client) SetToken(token string) { c.token = strings.TrimSpace(token) }
+
+// BaseURL returns the normalized HTTP/HTTPS daemon base URL.
+func (c *Client) BaseURL() string { return c.baseURL }
+
+// Token returns the configured bearer token, if any.
+func (c *Client) Token() string { return c.token }
 
 // WebURL returns the browser-accessible HTTP URL for the Omamox Web UI.
 func (c *Client) WebURL() string { return c.webURL }
@@ -513,7 +522,33 @@ func (c *Client) ListSnapshots(name string) ([]model.Snapshot, error) {
 }
 
 func (c *Client) CreateSnapshot(vmName, snapName string) (*model.Snapshot, error) {
-	return doPtr[model.Snapshot](c, true, http.MethodPost, vmPath(vmName, "/snapshots"), map[string]string{"name": snapName})
+	return c.CreateSnapshotWithOptions(vmName, snapName, false, 0)
+}
+
+func (c *Client) CreateSnapshotWithOptions(vmName, snapName string, diskOnly bool, keep int) (*model.Snapshot, error) {
+	body := struct {
+		Name     string `json:"name,omitempty"`
+		DiskOnly bool   `json:"disk_only,omitempty"`
+		Keep     int    `json:"keep,omitempty"`
+	}{
+		Name:     snapName,
+		DiskOnly: diskOnly,
+		Keep:     keep,
+	}
+	return doPtr[model.Snapshot](c, true, http.MethodPost, vmPath(vmName, "/snapshots"), body)
+}
+
+func (c *Client) PruneSnapshots(vmName string, keep int) ([]string, error) {
+	out, err := doVal[struct {
+		Deleted []string `json:"deleted"`
+	}](c, true, http.MethodPost, vmPath(vmName, "/snapshots/prune"), map[string]int{"keep": keep})
+	if err != nil {
+		return nil, err
+	}
+	if out.Deleted == nil {
+		return []string{}, nil
+	}
+	return out.Deleted, nil
 }
 
 func (c *Client) RestoreSnapshot(name, snapName string) error {

@@ -739,17 +739,46 @@ func (m *mockBackend) ListSnapshots(name string) ([]model.Snapshot, error) {
 }
 
 func (m *mockBackend) CreateSnapshot(name, snapName string) (model.Snapshot, error) {
+	return m.CreateSnapshotWithOptions(name, snapName, false, 0)
+}
+
+func (m *mockBackend) CreateSnapshotWithOptions(name, snapName string, diskOnly bool, keep int) (model.Snapshot, error) {
 	if _, err := m.GetVM(name); err != nil {
 		return model.Snapshot{}, err
 	}
 	if snapName == "" {
 		snapName = "snap-1"
 	}
-	snap := model.Snapshot{Name: snapName, ID: "1", HasRAM: true, CreatedAt: time.Now().UTC()}
+	snap := model.Snapshot{Name: snapName, ID: "1", HasRAM: !diskOnly, CreatedAt: time.Now().UTC()}
 	m.mu.Lock()
 	m.snaps[name] = append(m.snaps[name], snap)
+	if keep > 0 && len(m.snaps[name]) > keep {
+		m.snaps[name] = m.snaps[name][len(m.snaps[name])-keep:]
+	}
 	m.mu.Unlock()
 	return snap, nil
+}
+
+func (m *mockBackend) PruneSnapshots(name string, keep int) ([]string, error) {
+	if _, err := m.GetVM(name); err != nil {
+		return nil, err
+	}
+	if keep < 1 {
+		return nil, manager.ErrInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	snaps := m.snaps[name]
+	if len(snaps) <= keep {
+		return []string{}, nil
+	}
+	cut := len(snaps) - keep
+	deleted := make([]string, 0, cut)
+	for _, s := range snaps[:cut] {
+		deleted = append(deleted, s.Name)
+	}
+	m.snaps[name] = snaps[cut:]
+	return deleted, nil
 }
 
 func (m *mockBackend) RestoreSnapshot(name, snapName string) error {
@@ -1357,6 +1386,7 @@ func readRawServerFrame(t *testing.T, r *bufio.Reader) (byte, []byte) {
 }
 
 func TestServerWithRealManager(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	tmp := t.TempDir()
 	cfg := config.Config{
 		DataDir:    filepath.Join(tmp, "data"),

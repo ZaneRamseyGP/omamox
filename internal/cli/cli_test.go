@@ -471,11 +471,11 @@ func TestSSHRejectsRemoteAddr(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Web UI Terminal") {
 		t.Fatalf("expected remote addr rejection with hint, got: %v", err)
 	}
-	// --serial delegates to console (which also rejects remote addr)
+	// --serial delegates to remote console (which contacts the remote daemon over HTTP/WS)
 	for _, args := range [][]string{{"--serial", "dev1"}, {"dev1", "--serial"}} {
 		err := cmdSSH(cfg, "http://remote.example:8090", client, args)
-		if err == nil || !strings.Contains(err.Error(), "serial.sock") {
-			t.Fatalf("cmdSSH(%v) expected console delegation error, got: %v", args, err)
+		if err == nil || !strings.Contains(err.Error(), "cannot reach omamox daemon") {
+			t.Fatalf("cmdSSH(%v) expected remote daemon reachability error, got: %v", args, err)
 		}
 	}
 }

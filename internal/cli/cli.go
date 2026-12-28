@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -30,6 +31,7 @@ import (
 	"omamox/internal/qemu"
 	"omamox/internal/sshkeys"
 	"omamox/internal/web"
+	"omamox/internal/ws"
 )
 
 // Version is overridden at build time via -ldflags "-X omamox/internal/cli.Version=...".
@@ -281,7 +283,7 @@ func cmdDaemon(cfg config.Config, addrOverride, globalToken string, newClient fu
 	if len(args) > 0 {
 		switch args[0] {
 		case "install":
-			return cmdSystemd(cfg, []string{"install"})
+			return cmdSystemd(cfg, args)
 		case "doctor":
 			return cmdDoctor(cfg, addrOverride, newClient(), args[1:])
 		}
@@ -698,9 +700,12 @@ func cmdNew(client *api.Client, args []string) error {
 	if err != nil {
 		return err
 	}
-	presetVal, err := resolvePresetFlags(fs, *preset, *size)
-	if err != nil {
-		return err
+	presetVal := ""
+	if flagWasSet(fs, "preset", "size") {
+		presetVal, err = resolvePresetFlags(fs, *preset, *size)
+		if err != nil {
+			return err
+		}
 	}
 	if *tsEnable && *noTailscale {
 		return errors.New("cannot specify both --tailscale and --no-tailscale")
@@ -913,9 +918,12 @@ func cmdRunWithContext(ctx context.Context, addrOverride string, client *api.Cli
 	if err != nil {
 		return err
 	}
-	presetVal, err := resolvePresetFlags(fs, *preset, *size)
-	if err != nil {
-		return err
+	presetVal := ""
+	if flagWasSet(fs, "preset", "size") {
+		presetVal, err = resolvePresetFlags(fs, *preset, *size)
+		if err != nil {
+			return err
+		}
 	}
 	remote := isRemoteAddr(addrOverride)
 
@@ -1717,10 +1725,11 @@ func cmdConsole(cfg config.Config, addrOverride string, client *api.Client, args
 	if len(args) < 1 {
 		return errors.New("usage: omamox console <name>")
 	}
-	if isRemoteAddr(addrOverride) {
-		return errors.New("omamox console requires local access to QEMU's serial.sock; for remote daemons, use the Web UI Serial Console or 'omamox ssh'")
-	}
 	name := args[0]
+
+	if isRemoteAddr(addrOverride) {
+		return cmdRemoteConsole(client, name)
+	}
 
 	runtimeName := name
 	if vm, err := client.GetVM(name); err == nil {
@@ -1785,6 +1794,93 @@ func cmdConsole(cfg config.Config, addrOverride string, client *api.Client, args
 	return nil
 }
 
+func cmdRemoteConsole(client *api.Client, name string) error {
+	vm, err := client.GetVM(name)
+	if err != nil {
+		return err
+	}
+	if vm.State != model.StateRunning {
+		return fmt.Errorf("instance %q is %s (start it first with: omamox start %s)", name, vm.State, name)
+	}
+
+	base := strings.TrimRight(client.BaseURL(), "/")
+	var wsBase string
+	switch {
+	case strings.HasPrefix(base, "https://"):
+		wsBase = "wss://" + strings.TrimPrefix(base, "https://")
+	case strings.HasPrefix(base, "http://"):
+		wsBase = "ws://" + strings.TrimPrefix(base, "http://")
+	default:
+		wsBase = "ws://" + base
+	}
+	wsURL := fmt.Sprintf("%s/api/v1/vms/%s/ws/terminal?mode=serial", wsBase, url.PathEscape(name))
+
+	headers := http.Header{}
+	if tok := client.Token(); tok != "" {
+		headers.Set("Authorization", "Bearer "+tok)
+	}
+	wsConn, err := ws.Dial(wsURL, headers, 30*time.Second)
+	if err != nil {
+		return fmt.Errorf("connect remote serial console %s: %w", name, err)
+	}
+	defer wsConn.Close()
+
+	fmt.Fprintf(os.Stderr, "Connected to %s serial console (remote). Escape character is '^]' (Ctrl+]).\r\n", name)
+
+	if pty.IsTerminal(os.Stdin.Fd()) {
+		origState, err := pty.MakeRaw(os.Stdin.Fd())
+		if err != nil {
+			return fmt.Errorf("enable raw tty: %w", err)
+		}
+		defer func() {
+			_ = pty.Restore(os.Stdin.Fd(), origState)
+			fmt.Fprint(os.Stderr, "\r\nDisconnected.\n")
+		}()
+	}
+
+	remoteDone := make(chan struct{})
+	go func() {
+		defer close(remoteDone)
+		for {
+			_, data, rerr := wsConn.ReadMessage()
+			if len(data) > 0 {
+				_, _ = os.Stdout.Write(data)
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	stdinDone := make(chan struct{})
+	go func() {
+		defer close(stdinDone)
+		buf := make([]byte, 256)
+		for {
+			n, rerr := os.Stdin.Read(buf)
+			if n > 0 {
+				for i := range n {
+					if buf[i] == 0x1d { // Ctrl-]
+						return
+					}
+				}
+				if werr := wsConn.WriteBinary(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-remoteDone:
+	case <-stdinDone:
+	}
+	return nil
+}
+
 func cmdScreen(client *api.Client, args []string) error {
 	fs := flag.NewFlagSet("screen", flag.ContinueOnError)
 	printOnly := fs.Bool("print", false, "Print URL only without opening browser")
@@ -1814,7 +1910,7 @@ func cmdScreen(client *api.Client, args []string) error {
 
 func cmdSnap(client *api.Client, args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: omamox snap ls|create|restore|rm <vm> [snapshot]")
+		return errors.New("usage: omamox snap ls|create|restore|rm|prune|all <vm> [snapshot]")
 	}
 	sub, rest := args[0], args[1:]
 
@@ -1857,14 +1953,29 @@ func cmdSnap(client *api.Client, args []string) error {
 		return tw.Flush()
 
 	case "create", "new":
-		if len(rest) < 1 {
-			return errors.New("usage: omamox snap create <vm> [snapshot-name]")
+		fs := flag.NewFlagSet("snap create", flag.ContinueOnError)
+		diskOnly := fs.Bool("disk-only", false, "Take a quiesced disk-only snapshot on running VMs (no RAM dump)")
+		keep := fs.Int("keep", 0, "Prune older snapshots after creation, keeping at most N")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
 		}
-		snapName := "snap-" + time.Now().Format("20060102-150405")
-		if len(rest) >= 2 {
-			snapName = rest[1]
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox snap create <vm> [snapshot-name] [--disk-only] [--keep N]")
 		}
-		snap, err := client.CreateSnapshot(rest[0], snapName)
+		vmName := fs.Arg(0)
+		snapName := "snap-" + time.Now().UTC().Format("20060102-150405")
+		if fs.NArg() >= 2 {
+			snapName = fs.Arg(1)
+		}
+		var (
+			snap *model.Snapshot
+			err  error
+		)
+		if *diskOnly || *keep > 0 {
+			snap, err = client.CreateSnapshotWithOptions(vmName, snapName, *diskOnly, *keep)
+		} else {
+			snap, err = client.CreateSnapshot(vmName, snapName)
+		}
 		if err != nil {
 			return err
 		}
@@ -1872,7 +1983,78 @@ func cmdSnap(client *api.Client, args []string) error {
 		if snap.HasRAM {
 			kind = "RAM+disk"
 		}
-		fmt.Printf("Created %s snapshot %q for %s\n", kind, snap.Name, rest[0])
+		fmt.Printf("Created %s snapshot %q for %s\n", kind, snap.Name, vmName)
+		return nil
+
+	case "prune":
+		fs := flag.NewFlagSet("snap prune", flag.ContinueOnError)
+		keep := fs.Int("keep", 0, "Number of newest snapshots to keep (defaults to host snapshot_keep)")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: omamox snap prune <vm> [--keep N]")
+		}
+		n := *keep
+		if n <= 0 {
+			if defs, err := client.GetDefaults(); err == nil && defs != nil && defs.SnapshotKeep > 0 {
+				n = defs.SnapshotKeep
+			}
+		}
+		if n <= 0 {
+			return errors.New("specify --keep N or configure host default with 'omamox defaults set --snapshot-keep N'")
+		}
+		deleted, err := client.PruneSnapshots(fs.Arg(0), n)
+		if err != nil {
+			return err
+		}
+		if len(deleted) == 0 {
+			fmt.Printf("No snapshots pruned for %s (keeping %d).\n", fs.Arg(0), n)
+		} else {
+			fmt.Printf("Pruned %d snapshot(s) from %s: %s\n", len(deleted), fs.Arg(0), strings.Join(deleted, ", "))
+		}
+		return nil
+
+	case "all":
+		fs := flag.NewFlagSet("snap all", flag.ContinueOnError)
+		diskOnly := fs.Bool("disk-only", true, "Take quiesced disk-only snapshots on running VMs")
+		keep := fs.Int("keep", 0, "Prune older snapshots per VM to keep at most N (defaults to host snapshot_keep)")
+		prefix := fs.String("prefix", "auto-", "Snapshot name prefix")
+		if err := parseFlags(fs, rest); err != nil {
+			return err
+		}
+		n := *keep
+		if n <= 0 {
+			if defs, err := client.GetDefaults(); err == nil && defs != nil && defs.SnapshotKeep > 0 {
+				n = defs.SnapshotKeep
+			}
+		}
+		vms, err := client.ListVMs()
+		if err != nil {
+			return err
+		}
+		stamp := time.Now().UTC().Format("20060102-150405")
+		var failed []string
+		for _, v := range vms {
+			if v.State != model.StateRunning || v.Ephemeral {
+				continue
+			}
+			snapName := *prefix + stamp
+			snap, serr := client.CreateSnapshotWithOptions(v.Name, snapName, *diskOnly, n)
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, "snapshot failed for %s: %v\n", v.Name, serr)
+				failed = append(failed, v.Name)
+				continue
+			}
+			kind := "disk"
+			if snap.HasRAM {
+				kind = "RAM+disk"
+			}
+			fmt.Printf("Created %s snapshot %q for %s\n", kind, snap.Name, v.Name)
+		}
+		if len(failed) > 0 {
+			return fmt.Errorf("snapshot failed for %d VM(s): %s", len(failed), strings.Join(failed, ", "))
+		}
 		return nil
 
 	case "restore":
@@ -1896,7 +2078,7 @@ func cmdSnap(client *api.Client, args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown snap subcommand %q (expected ls, create, restore, rm)", sub)
+		return fmt.Errorf("unknown snap subcommand %q (expected ls, create, restore, rm, prune, all)", sub)
 	}
 }
 
@@ -2858,11 +3040,15 @@ func cmdDoctor(cfg config.Config, addrOverride string, client *api.Client, args 
 	for _, c := range checks {
 		icon := "✔"
 		if !c.OK {
-			icon, allOK = "✖", false
+			if c.Optional {
+				icon = "○"
+			} else {
+				icon, allOK = "✖", false
+			}
 		}
-		fmt.Printf("  %s  %-16s %s\n", icon, c.Name, c.Detail)
+		fmt.Printf("  %s  %-22s %s\n", icon, c.Name, c.Detail)
 		if !c.OK && c.FixHint != "" {
-			fmt.Printf("     %-16s Fix: %s\n", "", c.FixHint)
+			fmt.Printf("     %-22s Fix: %s\n", "", c.FixHint)
 		}
 	}
 	if allOK {
@@ -2881,8 +3067,18 @@ var systemdEnvKeys = []string{
 
 func cmdSystemd(cfg config.Config, args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: omamox systemd print|install")
+		return errors.New("usage: omamox systemd print|install [--system] [--slice-mem-max 112G] [--snapshot-keep N] [--snapshot-schedule daily]")
 	}
+	sub, rest := args[0], args[1:]
+	fs := flag.NewFlagSet("systemd "+sub, flag.ContinueOnError)
+	systemMode := fs.Bool("system", false, "Install/print root system units in /etc/systemd/system (required for --isolate-network)")
+	sliceMemMax := fs.String("slice-mem-max", "", "Override MemoryMax= for omamox-vms.slice in --system mode (e.g. 112G)")
+	snapKeep := fs.Int("snapshot-keep", 0, "Install omamox-snapshot.timer retaining N daily disk-only snapshots per VM (--system mode)")
+	snapSchedule := fs.String("snapshot-schedule", "daily", "systemd OnCalendar schedule for omamox-snapshot.timer")
+	if err := parseFlags(fs, rest); err != nil {
+		return err
+	}
+
 	exe, err := os.Executable()
 	if err != nil {
 		exe = "omamox"
@@ -2890,10 +3086,14 @@ func cmdSystemd(cfg config.Config, args []string) error {
 		exe = resolved
 	}
 
+	if *systemMode {
+		return cmdSystemdSystem(sub, exe, *sliceMemMax, *snapKeep, *snapSchedule)
+	}
+
 	unit := renderSystemdUnit(exe)
 	shutdownUnit := renderSystemdShutdownUnit(exe)
 
-	switch args[0] {
+	switch sub {
 	case "print":
 		fmt.Printf("# ~/.config/systemd/user/omamox.service\n%s\n# ~/.config/systemd/user/omamox-shutdown.service\n%s", unit, shutdownUnit)
 		return nil
@@ -2954,8 +3154,197 @@ func cmdSystemd(cfg config.Config, args []string) error {
 		warnIfLingerDisabled()
 		return nil
 	default:
-		return fmt.Errorf("unknown systemd subcommand %q (expected print or install)", args[0])
+		return fmt.Errorf("unknown systemd subcommand %q (expected print or install)", sub)
 	}
+}
+
+func defaultSystemSliceMemMax() string {
+	info := qemu.HostStats("/", 0, 0, 0)
+	totalGB := info.MemTotalBytes / (1 << 30)
+	if totalGB > 20 {
+		return fmt.Sprintf("%dG", totalGB-16)
+	}
+	if totalGB > 4 {
+		return fmt.Sprintf("%dG", totalGB-2)
+	}
+	return ""
+}
+
+func cmdSystemdSystem(sub, exe, sliceMemMax string, snapKeep int, snapSchedule string) error {
+	if snapKeep < 0 {
+		return errors.New("--snapshot-keep must be >= 0")
+	}
+	if strings.TrimSpace(sliceMemMax) == "" {
+		sliceMemMax = defaultSystemSliceMemMax()
+	}
+	dataDir := strings.TrimSpace(os.Getenv("OMAMOX_DATA_DIR"))
+	if dataDir == "" {
+		dataDir = "/var/lib/omamox"
+	}
+	runDir := strings.TrimSpace(os.Getenv("OMAMOX_RUNTIME_DIR"))
+	if runDir == "" {
+		runDir = "/run/omamox"
+	}
+	listen := strings.TrimSpace(os.Getenv("OMAMOX_LISTEN"))
+	if listen == "" {
+		listen = config.DefaultListenAddr
+	}
+
+	unit := renderSystemSystemdUnit(exe, dataDir, runDir, listen)
+	shutdownUnit := renderSystemSystemdShutdownUnit(exe, dataDir, runDir)
+	sliceUnit := renderSystemVMSliceUnit(sliceMemMax)
+	var snapSvc, snapTimer string
+	if snapKeep > 0 {
+		snapSvc = renderSystemSnapshotServiceUnit(exe, dataDir, runDir, snapKeep)
+		snapTimer = renderSystemSnapshotTimerUnit(snapSchedule)
+	}
+
+	switch sub {
+	case "print":
+		fmt.Printf("# /etc/systemd/system/omamox.service\n%s\n# /etc/systemd/system/omamox-shutdown.service\n%s\n# /etc/systemd/system/%s\n%s",
+			unit, shutdownUnit, qemu.DefaultIsolatedSlice, sliceUnit)
+		if snapKeep > 0 {
+			fmt.Printf("\n# /etc/systemd/system/omamox-snapshot.service\n%s\n# /etc/systemd/system/omamox-snapshot.timer\n%s", snapSvc, snapTimer)
+		}
+		return nil
+
+	case "install":
+		if os.Geteuid() != 0 {
+			return errors.New("omamox daemon install --system requires root privileges (run with sudo)")
+		}
+		const unitDir = "/etc/systemd/system"
+		files := [][2]string{
+			{filepath.Join(unitDir, "omamox.service"), unit},
+			{filepath.Join(unitDir, "omamox-shutdown.service"), shutdownUnit},
+			{filepath.Join(unitDir, qemu.DefaultIsolatedSlice), sliceUnit},
+		}
+		enableUnits := []string{"omamox.service", "omamox-shutdown.service"}
+		if snapKeep > 0 {
+			files = append(files,
+				[2]string{filepath.Join(unitDir, "omamox-snapshot.service"), snapSvc},
+				[2]string{filepath.Join(unitDir, "omamox-snapshot.timer"), snapTimer},
+			)
+			enableUnits = append(enableUnits, "omamox-snapshot.timer")
+		}
+		for _, f := range files {
+			if err := os.WriteFile(f[0], []byte(f[1]), 0o644); err != nil {
+				return fmt.Errorf("write %s: %w", f[0], err)
+			}
+			fmt.Printf("Wrote %s\n", f[0])
+		}
+
+		sc, err := exec.LookPath("systemctl")
+		if err != nil {
+			return errors.New("wrote system units to /etc/systemd/system, but systemctl was not found in PATH")
+		}
+		if out, err := exec.Command(sc, "daemon-reload").CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl daemon-reload failed: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
+		wasActive := exec.Command(sc, "is-active", "--quiet", "omamox.service").Run() == nil
+		enArgs := append([]string{"enable", "--now"}, enableUnits...)
+		if out, err := exec.Command(sc, enArgs...).CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl %s failed: %s (%w)", strings.Join(enArgs, " "), strings.TrimSpace(string(out)), err)
+		}
+		if wasActive {
+			if out, err := exec.Command(sc, "restart", "omamox.service").CombinedOutput(); err != nil {
+				return fmt.Errorf("systemctl restart omamox.service failed: %s (%w)", strings.TrimSpace(string(out)), err)
+			}
+			fmt.Printf("Updated and restarted omamox.service (running VMs preserved via KillMode=process) and enabled %s.\n", strings.Join(enableUnits, ", "))
+		} else {
+			fmt.Printf("Enabled and started system units: %s.\n", strings.Join(enableUnits, ", "))
+		}
+		waitForDaemonSocket(filepath.Join(runDir, "omamoxd.sock"), 5*time.Second)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown systemd subcommand %q (expected print or install)", sub)
+	}
+}
+
+func renderSystemSystemdUnit(exe, dataDir, runDir, listen string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Omamox QEMU Hypervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=OMAMOX_DATA_DIR=%s
+Environment=OMAMOX_RUNTIME_DIR=%s
+Environment=OMAMOX_LISTEN=%s
+EnvironmentFile=-/etc/omamox/daemon.env
+ExecStart=%s daemon
+KillMode=process
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+`, systemdEnvValue(dataDir), systemdEnvValue(runDir), systemdEnvValue(listen), systemdQuote(exe))
+}
+
+func renderSystemSystemdShutdownUnit(exe, dataDir, runDir string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Gracefully shut down running Omamox VMs on host reboot/poweroff
+After=omamox.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=OMAMOX_DATA_DIR=%s
+Environment=OMAMOX_RUNTIME_DIR=%s
+ExecStart=/bin/true
+ExecStop=%s shutdown
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
+`, systemdEnvValue(dataDir), systemdEnvValue(runDir), systemdQuote(exe))
+}
+
+func renderSystemVMSliceUnit(memMax string) string {
+	memLine := ""
+	if strings.TrimSpace(memMax) != "" {
+		memLine = "MemoryMax=" + strings.TrimSpace(memMax) + "\n"
+	}
+	return fmt.Sprintf(`[Unit]
+Description=Aggregate resource limits for isolated Omamox VMs
+
+[Slice]
+%sCPUWeight=50
+IOWeight=50
+`, memLine)
+}
+
+func renderSystemSnapshotServiceUnit(exe, dataDir, runDir string, keep int) string {
+	return fmt.Sprintf(`[Unit]
+Description=Scheduled disk-only snapshots for running Omamox VMs
+After=omamox.service
+
+[Service]
+Type=oneshot
+Environment=OMAMOX_DATA_DIR=%s
+Environment=OMAMOX_RUNTIME_DIR=%s
+ExecStart=%s snap all --disk-only --keep %d
+`, systemdEnvValue(dataDir), systemdEnvValue(runDir), systemdQuote(exe), keep)
+}
+
+func renderSystemSnapshotTimerUnit(schedule string) string {
+	schedule = strings.TrimSpace(schedule)
+	if schedule == "" {
+		schedule = "daily"
+	}
+	return fmt.Sprintf(`[Unit]
+Description=Scheduled Omamox VM snapshots
+
+[Timer]
+OnCalendar=%s
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`, schedule)
 }
 
 func renderSystemdEnvFile(getenv func(string) string) string {

@@ -559,3 +559,127 @@ func TestCLIWindowsAndVFIO(t *testing.T) {
 		}
 	}
 }
+
+func TestSystemdPrintSystemAndHeadlessQuotasSnapCLI(t *testing.T) {
+	// 1. systemd print --system renders daemon, shutdown, slice, and snapshot timer units
+	out, err := captureStdout(t, func() error {
+		return run([]string{"systemd", "print", "--system", "--slice-mem-max", "112G", "--snapshot-keep", "6", "--snapshot-schedule", "daily"})
+	})
+	if err != nil {
+		t.Fatalf("systemd print --system: %v", err)
+	}
+	for _, want := range []string{
+		"/etc/systemd/system/omamox.service",
+		"OMAMOX_DATA_DIR=/var/lib/omamox",
+		"/etc/systemd/system/omamox-shutdown.service",
+		"/etc/systemd/system/omamox-vms.slice",
+		"MemoryMax=112G",
+		"/etc/systemd/system/omamox-snapshot.service",
+		"snap all --disk-only --keep 6",
+		"/etc/systemd/system/omamox-snapshot.timer",
+		"OnCalendar=daily",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("systemd print --system missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2. defaults set + snap create --disk-only --keep + snap prune + snap all
+	var mu sync.Mutex
+	var lastDefs model.UpdateHostDefaultsRequest
+	var lastSnapBody struct {
+		Name     string `json:"name"`
+		DiskOnly bool   `json:"disk_only"`
+		Keep     int    `json:"keep"`
+	}
+	var lastPruneKeep int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/defaults":
+			_ = json.NewDecoder(r.Body).Decode(&lastDefs)
+			_ = json.NewEncoder(w).Encode(model.HostDefaults{
+				IsolateNetwork:    true,
+				Headless:          true,
+				DefaultVCPUs:      8,
+				DefaultMemoryMB:   16384,
+				DefaultDiskGB:     150,
+				DefaultAutoStart:  true,
+				HostMemReserveMB:  16384,
+				HostDiskReserveGB: 50,
+				MaxVMs:            10,
+				SnapshotKeep:      6,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/defaults":
+			_ = json.NewEncoder(w).Encode(model.HostDefaults{SnapshotKeep: 6})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+			_ = json.NewEncoder(w).Encode([]*model.VM{
+				{Name: "box-a", State: model.StateRunning},
+				{Name: "box-b", State: model.StateStopped},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/snapshots"):
+			mu.Lock()
+			_ = json.NewDecoder(r.Body).Decode(&lastSnapBody)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(model.Snapshot{Name: lastSnapBody.Name, HasRAM: !lastSnapBody.DiskOnly})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/snapshots/prune"):
+			var body struct {
+				Keep int `json:"keep"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastPruneKeep = body.Keep
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": []string{"old-1"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	defOut, err := captureStdout(t, func() error {
+		return run([]string{
+			"--addr", srv.URL, "defaults", "set",
+			"--isolate-network", "--headless",
+			"--vcpus", "8", "--mem", "16384", "--disk", "150", "--auto-start",
+			"--host-mem-reserve", "16384", "--host-disk-reserve", "50",
+			"--max-vms", "10", "--snapshot-keep", "6",
+		})
+	})
+	if err != nil {
+		t.Fatalf("defaults set: %v", err)
+	}
+	if lastDefs.Headless == nil || !*lastDefs.Headless || lastDefs.HostMemReserveMB == nil || *lastDefs.HostMemReserveMB != 16384 || !strings.Contains(defOut, "Headless Display:        true") {
+		t.Fatalf("unexpected defaults set result: req=%+v out=%s", lastDefs, defOut)
+	}
+
+	if _, err := captureStdout(t, func() error {
+		return run([]string{"--addr", srv.URL, "snap", "create", "box-a", "daily-1", "--disk-only", "--keep", "6"})
+	}); err != nil {
+		t.Fatalf("snap create --disk-only: %v", err)
+	}
+	if !lastSnapBody.DiskOnly || lastSnapBody.Keep != 6 || lastSnapBody.Name != "daily-1" {
+		t.Fatalf("unexpected snap create payload: %+v", lastSnapBody)
+	}
+
+	if _, err := captureStdout(t, func() error {
+		return run([]string{"--addr", srv.URL, "snap", "prune", "box-a"})
+	}); err != nil {
+		t.Fatalf("snap prune: %v", err)
+	}
+	if lastPruneKeep != 6 {
+		t.Fatalf("expected snap prune to inherit default snapshot_keep=6, got %d", lastPruneKeep)
+	}
+
+	allOut, err := captureStdout(t, func() error {
+		return run([]string{"--addr", srv.URL, "snap", "all", "--disk-only"})
+	})
+	if err != nil {
+		t.Fatalf("snap all: %v", err)
+	}
+	if !strings.Contains(allOut, "box-a") || strings.Contains(allOut, "box-b") {
+		t.Fatalf("expected snap all to snapshot running box-a only:\n%s", allOut)
+	}
+}

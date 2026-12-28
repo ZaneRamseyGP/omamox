@@ -84,19 +84,26 @@ type devBoxCreateFlags struct {
 	pureTailscaleSSH *bool
 	noSSHForward     *bool
 	noAcceptRoutes   *bool
+	headless         *bool
+	noDisplay        *bool
 	cloudInitPath    *string
 	recipeSpec       *string
 }
 
 func addDevBoxCreateFlags(fs *flag.FlagSet) *devBoxCreateFlags {
-	return &devBoxCreateFlags{
+	f := &devBoxCreateFlags{
 		isolateNetwork:   fs.Bool("isolate-network", false, "Isolate guest network from host LAN (RFC1918/link-local blocked)"),
 		pureTailscaleSSH: fs.Bool("pure-tailscale-ssh", false, "Disable host SSH forwarding and rely purely on Tailscale SSH"),
 		noSSHForward:     fs.Bool("no-ssh-forward", false, "Do not forward a host loopback SSH port to the guest"),
 		noAcceptRoutes:   fs.Bool("no-accept-routes", false, "Pass --accept-routes=false to tailscale up inside the guest"),
+		noDisplay:        fs.Bool("no-display", false, "Run without virtual display/VNC/USB devices (-vga none)"),
 		cloudInitPath:    fs.String("cloud-init", "", "Path to custom #cloud-config YAML or #!/bin/bash setup script"),
 		recipeSpec:       fs.String("recipe", "", "Recipe name or path to a local Markdown recipe (.md)"),
 	}
+	if fs.Lookup("headless") == nil {
+		f.headless = fs.Bool("headless", false, "Run without virtual display/VNC/USB devices (-vga none; ideal for headless servers)")
+	}
+	return f
 }
 
 func applyDevBoxCreateFlags(fs *flag.FlagSet, f *devBoxCreateFlags, req *model.CreateVMRequest) (hasRecipe bool, err error) {
@@ -118,6 +125,13 @@ func applyDevBoxCreateFlags(fs *flag.FlagSet, f *devBoxCreateFlags, req *model.C
 	if set["no-accept-routes"] {
 		v := !*f.noAcceptRoutes
 		req.TailscaleAcceptRoutes = &v
+	}
+	if f.headless != nil && set["headless"] {
+		v := *f.headless
+		req.Headless = &v
+	} else if set["no-display"] {
+		v := *f.noDisplay
+		req.Headless = &v
 	}
 
 	if ciPath := strings.TrimSpace(*f.cloudInitPath); ciPath != "" {
@@ -343,9 +357,28 @@ func tailscaleTarget(vm *model.VM, remote bool) (target string, wantDirect bool)
 }
 
 func runDirectTailscaleSSH(ctx context.Context, target string, extra []string) error {
+	// Prefer `tailscale ssh` when available so Pure Tailscale SSH VMs authenticate
+	// via the Tailnet control plane without interactive OpenSSH known_hosts prompts.
+	if tsBin, err := exec.LookPath("tailscale"); err == nil {
+		tsArgs := []string{"ssh", target}
+		if len(extra) > 0 {
+			tsArgs = append(tsArgs, "--")
+			tsArgs = append(tsArgs, extra...)
+		}
+		cmd := exec.CommandContext(ctx, tsBin, tsArgs...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				return exitCodeError{code: exitErr.ExitCode()}
+			}
+			return err
+		}
+		return nil
+	}
 	sshBin, err := exec.LookPath("ssh")
 	if err != nil {
-		return errors.New("ssh binary not found (install with: sudo pacman -S openssh)")
+		return errors.New("tailscale or ssh binary not found (install with: sudo pacman -S tailscale openssh)")
 	}
 	sshArgs := append([]string{target}, extra...)
 	cmd := exec.CommandContext(ctx, sshBin, sshArgs...)
@@ -706,6 +739,15 @@ func cmdDefaults(client *api.Client, args []string) error {
 		pureTS := fs.Bool("pure-tailscale-ssh", false, "Use pure Tailscale SSH (no host SSH port forward) by default")
 		acceptRoutes := fs.Bool("accept-routes", true, "Accept Tailscale subnet routes inside new VMs by default")
 		noAcceptRoutes := fs.Bool("no-accept-routes", false, "Disable Tailscale --accept-routes by default")
+		headless := fs.Bool("headless", false, "Run new VMs in headless mode (-vga none) by default")
+		defVCPUs := fs.Int("vcpus", 0, "Default vCPU count for new VMs (0 = use preset)")
+		defMemMB := fs.Int("mem", 0, "Default RAM in MB for new VMs (0 = use preset)")
+		defDiskGB := fs.Int("disk", 0, "Default disk size in GB for new VMs (0 = use preset)")
+		defAutoStart := fs.Bool("auto-start", false, "Enable auto-start on daemon boot for new non-ephemeral VMs by default")
+		hostMemReserve := fs.Int("host-mem-reserve", 0, "Host RAM reserve in MB for admission control (0 = disabled)")
+		hostDiskReserve := fs.Int("host-disk-reserve", 0, "Minimum free host disk space in GB for VM creation/snapshots (0 = disabled)")
+		maxVMs := fs.Int("max-vms", 0, "Maximum number of VMs allowed on this host (0 = unlimited)")
+		snapKeep := fs.Int("snapshot-keep", 0, "Default number of snapshots to retain when pruning (0 = unlimited)")
 		cloudInitFile := fs.String("cloud-init", "", "Path to default cloud-init YAML or #!/bin/bash script")
 		clearCloudInit := fs.Bool("clear-cloud-init", false, "Clear default cloud-init script")
 		asJSON := fs.Bool("json", false, "Print JSON output")
@@ -737,6 +779,42 @@ func cmdDefaults(client *api.Client, args []string) error {
 		} else if set["no-accept-routes"] {
 			v := !*noAcceptRoutes
 			req.TailscaleAcceptRoutes = &v
+		}
+		if set["headless"] {
+			v := *headless
+			req.Headless = &v
+		}
+		if set["vcpus"] {
+			v := *defVCPUs
+			req.DefaultVCPUs = &v
+		}
+		if set["mem"] {
+			v := *defMemMB
+			req.DefaultMemoryMB = &v
+		}
+		if set["disk"] {
+			v := *defDiskGB
+			req.DefaultDiskGB = &v
+		}
+		if set["auto-start"] {
+			v := *defAutoStart
+			req.DefaultAutoStart = &v
+		}
+		if set["host-mem-reserve"] {
+			v := *hostMemReserve
+			req.HostMemReserveMB = &v
+		}
+		if set["host-disk-reserve"] {
+			v := *hostDiskReserve
+			req.HostDiskReserveGB = &v
+		}
+		if set["max-vms"] {
+			v := *maxVMs
+			req.MaxVMs = &v
+		}
+		if set["snapshot-keep"] {
+			v := *snapKeep
+			req.SnapshotKeep = &v
 		}
 		if set["cloud-init"] {
 			raw, err := readFileOrStdin(*cloudInitFile, 256*1024)
@@ -772,6 +850,25 @@ func printHostDefaults(d *model.HostDefaults) {
 	fmt.Printf("Isolate Network:         %v\n", d.IsolateNetwork)
 	fmt.Printf("Pure Tailscale SSH:      %v\n", d.PureTailscaleSSH)
 	fmt.Printf("Tailscale Accept Routes: %v\n", d.TailscaleAcceptRoutes)
+	fmt.Printf("Headless Display:        %v\n", d.Headless)
+	if d.DefaultVCPUs > 0 || d.DefaultMemoryMB > 0 || d.DefaultDiskGB > 0 {
+		fmt.Printf("Default Sizing:          %d vCPU / %d MB RAM / %d GB disk\n", d.DefaultVCPUs, d.DefaultMemoryMB, d.DefaultDiskGB)
+	}
+	if d.DefaultAutoStart {
+		fmt.Printf("Default Auto-Start:      %v\n", d.DefaultAutoStart)
+	}
+	if d.HostMemReserveMB > 0 {
+		fmt.Printf("Host Memory Reserve:     %d MB\n", d.HostMemReserveMB)
+	}
+	if d.HostDiskReserveGB > 0 {
+		fmt.Printf("Host Disk Reserve:       %d GB\n", d.HostDiskReserveGB)
+	}
+	if d.MaxVMs > 0 {
+		fmt.Printf("Max VMs:                 %d\n", d.MaxVMs)
+	}
+	if d.SnapshotKeep > 0 {
+		fmt.Printf("Snapshot Retention:      keep %d\n", d.SnapshotKeep)
+	}
 	if strings.TrimSpace(d.DefaultCloudInit) == "" {
 		fmt.Printf("Default Cloud-Init:      (none)\n")
 	} else {

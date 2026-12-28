@@ -853,6 +853,7 @@ type validatedCreateSpec struct {
 	autoStart        bool
 	startNow         bool
 	ephemeral        bool
+	headless         bool
 	gpuAccel         bool
 	windows          bool
 	tpm              bool
@@ -925,6 +926,10 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 	if req.PureTailscaleSSH != nil {
 		pureTailscaleSSH = *req.PureTailscaleSSH
 	}
+	headless := defaults.Headless
+	if req.Headless != nil {
+		headless = *req.Headless
+	}
 	tsAcceptRoutesVal := defaults.TailscaleAcceptRoutes
 	if isolateNetwork {
 		tsAcceptRoutesVal = false
@@ -985,6 +990,17 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 		}
 		presetName = p.Name
 		vcpus, memMB, diskGB = p.VCPUs, p.MemoryMB, p.DiskGB
+		if strings.TrimSpace(req.Preset) == "" {
+			if defaults.DefaultVCPUs > 0 {
+				vcpus = defaults.DefaultVCPUs
+			}
+			if defaults.DefaultMemoryMB > 0 {
+				memMB = defaults.DefaultMemoryMB
+			}
+			if defaults.DefaultDiskGB > 0 {
+				diskGB = defaults.DefaultDiskGB
+			}
+		}
 	}
 	if req.VCPUs > 0 {
 		vcpus = req.VCPUs
@@ -1010,6 +1026,17 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 		if req.Tailscale == nil {
 			f := false
 			req.Tailscale = &f
+		}
+	}
+	if headless {
+		if mode == model.ModeFull {
+			return validatedCreateSpec{}, fmt.Errorf("%w: headless mode cannot be combined with --full desktop mode", ErrInvalid)
+		}
+		if req.GPUAccel {
+			return validatedCreateSpec{}, fmt.Errorf("%w: headless mode cannot be combined with 3D GPU acceleration", ErrInvalid)
+		}
+		if windows {
+			return validatedCreateSpec{}, fmt.Errorf("%w: headless mode cannot be combined with Windows VMs", ErrInvalid)
 		}
 	}
 	if secureBoot && !uefi {
@@ -1075,9 +1102,11 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 	}
 
 	gpuAccel := req.GPUAccel
-	if !gpuAccel && !windows && mode == model.ModeFull && m.ops.detect != nil && m.ops.detect().GPUAccelAvailable {
+	if !gpuAccel && !headless && !windows && mode == model.ModeFull && m.ops.detect != nil && m.ops.detect().GPUAccelAvailable {
 		gpuAccel = true
 	}
+
+	autoStart := req.AutoStart || (!req.Ephemeral && defaults.DefaultAutoStart)
 
 	tsAcceptRoutes := tsAcceptRoutesVal
 	return validatedCreateSpec{
@@ -1109,9 +1138,10 @@ func (m *Manager) validateCreateRequest(req model.CreateVMRequest) (validatedCre
 		storedPubKey:     storedPubKey,
 		portForwards:     append([]model.PortForward(nil), req.PortForwards...),
 		shares:           append([]model.ShareMount(nil), req.Shares...),
-		autoStart:        req.AutoStart,
+		autoStart:        autoStart,
 		startNow:         req.StartNow,
 		ephemeral:        req.Ephemeral,
+		headless:         headless,
 		gpuAccel:         gpuAccel,
 		windows:          windows,
 		tpm:              tpm,
@@ -1133,6 +1163,7 @@ func (s validatedCreateSpec) canClaimFromPool() bool {
 		s.lookingGlassMB == 0 &&
 		s.virtIOWinISO == "" &&
 		!s.gpuAccel &&
+		!s.headless &&
 		!s.isolateNetwork &&
 		!s.pureTailscaleSSH &&
 		!s.noSSHForward &&

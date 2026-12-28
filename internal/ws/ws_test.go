@@ -374,3 +374,46 @@ func TestWriteFrameEnforcesDeadline(t *testing.T) {
 		t.Fatalf("write took %v, expected bounded writeTimeout", elapsed)
 	}
 }
+
+func TestClientDialRoundTrip(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		conn, err := Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WritePing([]byte("hi"))
+		op, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		if op == OpBinary {
+			_ = conn.WriteBinary(append([]byte("echo:"), data...))
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	hdr := http.Header{"Authorization": []string{"Bearer secret-tok"}}
+	cc, err := Dial(wsURL, hdr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("ws.Dial: %v", err)
+	}
+	defer cc.Close()
+
+	if err := cc.WriteBinary([]byte("hello-serial")); err != nil {
+		t.Fatalf("WriteBinary: %v", err)
+	}
+	op, data, err := cc.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if op != OpBinary || string(data) != "echo:hello-serial" {
+		t.Fatalf("unexpected echo: op=%d data=%q", op, string(data))
+	}
+	if gotAuth != "Bearer secret-tok" {
+		t.Fatalf("server did not receive Authorization header: %q", gotAuth)
+	}
+}

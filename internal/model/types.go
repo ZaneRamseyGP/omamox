@@ -116,6 +116,7 @@ type VM struct {
 	CloudInit             string        `json:"cloud_init,omitempty"`
 	Notes                 string        `json:"notes,omitempty"`
 	Ephemeral             bool          `json:"ephemeral,omitempty"`
+	Headless              bool          `json:"headless,omitempty"`
 	GPUAccel              bool          `json:"gpu_accel,omitempty"`
 	Windows               bool          `json:"windows,omitempty"`
 	TPM                   bool          `json:"tpm,omitempty"`
@@ -190,11 +191,20 @@ type UpdatePoolRequest struct {
 	Preset *string `json:"preset,omitempty"`
 }
 
-// HostDefaults persists host-wide default VM isolation, Tailscale, and cloud-init settings in defaults.json.
+// HostDefaults persists host-wide default VM isolation, Tailscale, sizing, quota, and cloud-init settings in defaults.json.
 type HostDefaults struct {
 	IsolateNetwork        bool   `json:"isolate_network"`
 	PureTailscaleSSH      bool   `json:"pure_tailscale_ssh"`
 	TailscaleAcceptRoutes bool   `json:"tailscale_accept_routes"`
+	Headless              bool   `json:"headless,omitempty"`
+	DefaultVCPUs          int    `json:"default_vcpus,omitempty"`
+	DefaultMemoryMB       int    `json:"default_memory_mb,omitempty"`
+	DefaultDiskGB         int    `json:"default_disk_gb,omitempty"`
+	DefaultAutoStart      bool   `json:"default_auto_start,omitempty"`
+	HostMemReserveMB      int    `json:"host_mem_reserve_mb,omitempty"`
+	HostDiskReserveGB     int    `json:"host_disk_reserve_gb,omitempty"`
+	MaxVMs                int    `json:"max_vms,omitempty"`
+	SnapshotKeep          int    `json:"snapshot_keep,omitempty"`
 	DefaultCloudInit      string `json:"default_cloud_init,omitempty"`
 }
 
@@ -203,6 +213,15 @@ type UpdateHostDefaultsRequest struct {
 	IsolateNetwork        *bool   `json:"isolate_network,omitempty"`
 	PureTailscaleSSH      *bool   `json:"pure_tailscale_ssh,omitempty"`
 	TailscaleAcceptRoutes *bool   `json:"tailscale_accept_routes,omitempty"`
+	Headless              *bool   `json:"headless,omitempty"`
+	DefaultVCPUs          *int    `json:"default_vcpus,omitempty"`
+	DefaultMemoryMB       *int    `json:"default_memory_mb,omitempty"`
+	DefaultDiskGB         *int    `json:"default_disk_gb,omitempty"`
+	DefaultAutoStart      *bool   `json:"default_auto_start,omitempty"`
+	HostMemReserveMB      *int    `json:"host_mem_reserve_mb,omitempty"`
+	HostDiskReserveGB     *int    `json:"host_disk_reserve_gb,omitempty"`
+	MaxVMs                *int    `json:"max_vms,omitempty"`
+	SnapshotKeep          *int    `json:"snapshot_keep,omitempty"`
 	DefaultCloudInit      *string `json:"default_cloud_init,omitempty"`
 }
 
@@ -248,10 +267,11 @@ type HostGPU struct {
 
 // DoctorCheck represents a single readiness check for the host.
 type DoctorCheck struct {
-	Name    string `json:"name"`
-	OK      bool   `json:"ok"`
-	Detail  string `json:"detail"`
-	FixHint string `json:"fix_hint,omitempty"`
+	Name     string `json:"name"`
+	OK       bool   `json:"ok"`
+	Optional bool   `json:"optional,omitempty"`
+	Detail   string `json:"detail"`
+	FixHint  string `json:"fix_hint,omitempty"`
 }
 
 // CreateVMRequest is the payload for creating a new Omarchy Tiny or Full instance.
@@ -288,6 +308,7 @@ type CreateVMRequest struct {
 	CloudInit             string        `json:"cloud_init,omitempty"`
 	Notes                 string        `json:"notes,omitempty"`
 	Ephemeral             bool          `json:"ephemeral,omitempty"`
+	Headless              *bool         `json:"headless,omitempty"`
 	GPUAccel              bool          `json:"gpu_accel,omitempty"`
 	Windows               bool          `json:"windows,omitempty"`
 	TPM                   bool          `json:"tpm,omitempty"`
@@ -307,6 +328,7 @@ type UpdateVMRequest struct {
 	PasswordlessLogin *bool         `json:"passwordless_login,omitempty"`
 	AutoStart         *bool         `json:"auto_start,omitempty"`
 	Ephemeral         *bool         `json:"ephemeral,omitempty"`
+	Headless          *bool         `json:"headless,omitempty"`
 	GPUAccel          *bool         `json:"gpu_accel,omitempty"`
 	Windows           *bool         `json:"windows,omitempty"`
 	TPM               *bool         `json:"tpm,omitempty"`
