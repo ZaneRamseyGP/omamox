@@ -1,5 +1,8 @@
 #include "desktop_item.h"
 
+#include <QClipboard>
+#include <QFocusEvent>
+#include <QGuiApplication>
 #include <QHoverEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -100,13 +103,32 @@ DesktopItem::DesktopItem(QQuickItem* parent) : QQuickPaintedItem(parent) {
         }
     });
 
+    m_reconnectTimer.setSingleShot(true);
+    connect(&m_reconnectTimer, &QTimer::timeout, this, [this]() {
+        if (m_spec.isEmpty()) return;
+        if (m_pinnedBackend == QLatin1String("gliff") && gliffAvailable()) {
+            startGliff();
+        } else if (m_pinnedBackend == QLatin1String("vnc") && vncAvailable()) {
+            startVnc();
+        } else if (!m_preferVnc && gliffAvailable()) {
+            startGliff();
+        } else if (vncAvailable()) {
+            startVnc();
+        } else if (gliffAvailable()) {
+            startGliff();
+        }
+    });
+
     connect(&m_gliff, &GliffClient::connected, this, [this](const QString& info) {
+        m_reconnectTimer.stop();
+        m_reconnectAttempts = 0;
         setState(QStringLiteral("gliff"), info);
     });
     connect(&m_gliff, &GliffClient::frameReady, this, [this](const QImage& img) {
+        const bool had = !m_frame.isNull();
         m_frame = img;
         update();
-        if (!m_frame.isNull()) emit stateChanged();
+        if (had != !m_frame.isNull()) emit stateChanged();
     });
     connect(&m_gliff, &GliffClient::cursorChanged, this,
             [this](const QImage& shape, const QPoint& hotspot, double x, double y, bool visible) {
@@ -118,23 +140,28 @@ DesktopItem::DesktopItem(QQuickItem* parent) : QQuickPaintedItem(parent) {
         update();
     });
     connect(&m_gliff, &GliffClient::failed, this, [this](const QString& reason) {
+        m_pressedGliffKeys.clear();
         if (m_allowFallback && vncAvailable()) {
             startVnc(reason);
         } else {
-            setState(QStringLiteral("error"), reason);
+            scheduleReconnect(reason);
         }
     });
 
     connect(&m_vnc, &VncClient::connected, this, [this](const QString& info) {
+        m_reconnectTimer.stop();
+        m_reconnectAttempts = 0;
         setState(QStringLiteral("vnc"), info);
     });
     connect(&m_vnc, &VncClient::frameReady, this, [this](const QImage& img) {
+        const bool had = !m_frame.isNull();
         m_frame = img;
         update();
-        emit stateChanged();
+        if (had != !m_frame.isNull()) emit stateChanged();
     });
     connect(&m_vnc, &VncClient::failed, this, [this](const QString& reason) {
-        setState(QStringLiteral("error"), reason);
+        m_pressedVncKeys.clear();
+        scheduleReconnect(reason);
     });
 }
 
@@ -168,6 +195,8 @@ void DesktopItem::start(const QVariantMap& spec) {
     m_vncToken = spec.value(QStringLiteral("vncToken")).toString();
     m_preferVnc = spec.value(QStringLiteral("preferVnc")).toBool();
     m_allowFallback = true;
+    m_pinnedBackend.clear();
+    m_reconnectAttempts = 0;
 
     const QString err = spec.value(QStringLiteral("error")).toString();
     if (!err.isEmpty()) {
@@ -188,6 +217,9 @@ void DesktopItem::start(const QVariantMap& spec) {
 
 void DesktopItem::stop() {
     m_resizeTimer.stop();
+    m_reconnectTimer.stop();
+    m_reconnectAttempts = 0;
+    releasePressedKeys();
     m_gliff.stop();
     m_vnc.stop();
     m_frame = QImage();
@@ -203,22 +235,78 @@ void DesktopItem::reconnect() {
 }
 
 void DesktopItem::switchBackend(const QString& mode) {
+    m_reconnectTimer.stop();
+    m_reconnectAttempts = 0;
+    releasePressedKeys();
     if (mode == QLatin1String("gliff") && gliffAvailable()) {
         m_gliff.stop();
         m_vnc.stop();
         m_frame = QImage();
         m_allowFallback = false;
+        m_pinnedBackend = QStringLiteral("gliff");
         startGliff();
     } else if (mode == QLatin1String("vnc") && vncAvailable()) {
         m_gliff.stop();
         m_vnc.stop();
         m_frame = QImage();
         m_allowFallback = false;
+        m_pinnedBackend = QStringLiteral("vnc");
         startVnc();
     } else {
         m_allowFallback = true;
+        m_pinnedBackend.clear();
         reconnect();
     }
+}
+
+void DesktopItem::pasteClipboard() {
+    auto* cb = QGuiApplication::clipboard();
+    if (!cb) return;
+    const QString text = cb->text();
+    if (text.isEmpty()) return;
+
+    if (m_backend == QLatin1String("vnc") && m_vnc.isConnected()) {
+        m_vnc.sendClientCutText(text);
+        m_vnc.sendTextAsKeys(text);
+    }
+}
+
+void DesktopItem::scheduleReconnect(const QString& reason) {
+    constexpr int kMaxAutoRetries = 5;
+    static constexpr int kBackoffMs[kMaxAutoRetries] = {1200, 2000, 3000, 4000, 5000};
+
+    if (!m_spec.isEmpty() && (gliffAvailable() || vncAvailable()) && m_reconnectAttempts < kMaxAutoRetries) {
+        const int delayMs = kBackoffMs[m_reconnectAttempts];
+        ++m_reconnectAttempts;
+        m_frame = QImage();
+        m_cursorVisible = false;
+        update();
+        setState(QStringLiteral("connecting"),
+                 QStringLiteral("Reconnecting to screen (%1/%2)…").arg(m_reconnectAttempts).arg(kMaxAutoRetries));
+        m_reconnectTimer.start(delayMs);
+        return;
+    }
+
+    m_frame = QImage();
+    m_cursorVisible = false;
+    update();
+    setState(QStringLiteral("error"), reason);
+}
+
+void DesktopItem::releasePressedKeys() {
+    if (m_gliff.isConnected()) {
+        for (const uint32_t code : m_pressedGliffKeys) {
+            m_gliff.sendKey(code, false);
+        }
+    }
+    m_pressedGliffKeys.clear();
+
+    if (m_vnc.isConnected()) {
+        for (const uint32_t sym : m_pressedVncKeys) {
+            m_vnc.sendKeyEvent(sym, false);
+        }
+    }
+    m_pressedVncKeys.clear();
 }
 
 void DesktopItem::startGliff() {
@@ -381,14 +469,42 @@ void DesktopItem::wheelEvent(QWheelEvent* ev) {
     ev->accept();
 }
 
+bool DesktopItem::event(QEvent* ev) {
+    // Intercept Tab/Backtab before Qt Quick focus traversal steals it from the VM screen
+    if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
+        (m_backend == QLatin1String("gliff") || m_backend == QLatin1String("vnc"))) {
+        auto* ke = static_cast<QKeyEvent*>(ev);
+        if (ke->key() == Qt::Key_Tab || ke->key() == Qt::Key_Backtab) {
+            if (ev->type() == QEvent::KeyPress) keyPressEvent(ke);
+            else keyReleaseEvent(ke);
+            return ke->isAccepted();
+        }
+    }
+    return QQuickPaintedItem::event(ev);
+}
+
 void DesktopItem::keyPressEvent(QKeyEvent* ev) {
     if (m_backend == QLatin1String("gliff")) {
         const uint32_t code = qtKeyToEvdev(ev);
-        if (code != 0) m_gliff.sendKey(code, true);
+        if (code != 0) {
+            m_pressedGliffKeys.insert(code);
+            m_gliff.sendKey(code, true);
+        }
         ev->accept();
     } else if (m_backend == QLatin1String("vnc")) {
+        const Qt::KeyboardModifiers mods = ev->modifiers();
+        if ((mods & Qt::ControlModifier) && (mods & Qt::ShiftModifier) && !(mods & Qt::AltModifier) &&
+            ev->key() == Qt::Key_V) {
+            releasePressedKeys();
+            pasteClipboard();
+            ev->accept();
+            return;
+        }
         const uint32_t sym = qtKeyToX11Keysym(ev);
-        if (sym != 0) m_vnc.sendKeyEvent(sym, true);
+        if (sym != 0) {
+            m_pressedVncKeys.insert(sym);
+            m_vnc.sendKeyEvent(sym, true);
+        }
         ev->accept();
     }
 }
@@ -396,13 +512,24 @@ void DesktopItem::keyPressEvent(QKeyEvent* ev) {
 void DesktopItem::keyReleaseEvent(QKeyEvent* ev) {
     if (m_backend == QLatin1String("gliff")) {
         const uint32_t code = qtKeyToEvdev(ev);
-        if (code != 0) m_gliff.sendKey(code, false);
+        if (code != 0) {
+            m_pressedGliffKeys.remove(code);
+            m_gliff.sendKey(code, false);
+        }
         ev->accept();
     } else if (m_backend == QLatin1String("vnc")) {
         const uint32_t sym = qtKeyToX11Keysym(ev);
-        if (sym != 0) m_vnc.sendKeyEvent(sym, false);
+        if (sym != 0) {
+            m_pressedVncKeys.remove(sym);
+            m_vnc.sendKeyEvent(sym, false);
+        }
         ev->accept();
     }
+}
+
+void DesktopItem::focusOutEvent(QFocusEvent* ev) {
+    releasePressedKeys();
+    QQuickPaintedItem::focusOutEvent(ev);
 }
 
 } // namespace omamox

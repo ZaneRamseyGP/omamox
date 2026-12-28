@@ -8,6 +8,7 @@
 #include <QPoint>
 #include <QQuickPaintedItem>
 #include <QRectF>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QVariantMap>
@@ -40,6 +41,7 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void switchBackend(const QString& mode);
+    Q_INVOKABLE void pasteClipboard();
 
     void paint(QPainter* painter) override;
 
@@ -48,6 +50,7 @@ signals:
     void stateChanged();
 
 protected:
+    bool event(QEvent* ev) override;
     void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
     void hoverMoveEvent(QHoverEvent* ev) override;
     void mouseMoveEvent(QMouseEvent* ev) override;
@@ -56,10 +59,13 @@ protected:
     void wheelEvent(QWheelEvent* ev) override;
     void keyPressEvent(QKeyEvent* ev) override;
     void keyReleaseEvent(QKeyEvent* ev) override;
+    void focusOutEvent(QFocusEvent* ev) override;
 
 private:
     void startGliff();
     void startVnc(const QString& fallbackReason = QString());
+    void scheduleReconnect(const QString& reason);
+    void releasePressedKeys();
     void setState(const QString& backend, const QString& status);
     QRectF targetRect() const;
     bool mapPoint(const QPointF& itemPos, double* outX, double* outY) const;
@@ -68,6 +74,7 @@ private:
     GliffClient m_gliff;
     VncClient m_vnc;
     QTimer m_resizeTimer;
+    QTimer m_reconnectTimer;
 
     QColor m_bg{QStringLiteral("#1a1b26")};
     QImage m_frame;
@@ -85,6 +92,10 @@ private:
     QString m_vncToken;
     bool m_preferVnc = false;
     bool m_allowFallback = true;
+    int m_reconnectAttempts = 0;
+    QString m_pinnedBackend;
+    QSet<uint32_t> m_pressedGliffKeys;
+    QSet<uint32_t> m_pressedVncKeys;
 
     QString m_backend = QStringLiteral("idle");
     QString m_statusText;

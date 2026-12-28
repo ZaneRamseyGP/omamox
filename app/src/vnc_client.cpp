@@ -382,8 +382,9 @@ void VncClient::processRfb() {
                             const int dy = ry + y;
                             if (dy >= 0 && dy < m_fb.height() && rx < m_fb.width()) {
                                 const int copyW = std::min<int>(rw, m_fb.width() - rx);
-                                std::memcpy(m_fb.scanLine(dy) + rx * 4, src + static_cast<qsizetype>(y) * rw * 4,
-                                            static_cast<size_t>(copyW) * 4);
+                                copyRawBgrxToRgb32(src + static_cast<qsizetype>(y) * rw * 4,
+                                                   m_fb.scanLine(dy) + rx * 4,
+                                                   copyW);
                             }
                         }
                         m_rfbBuf.remove(0, 12 + bytes);
@@ -501,6 +502,54 @@ void VncClient::sendKeyEvent(uint32_t keysym, bool pressed) {
     p[1] = pressed ? 1 : 0;
     writeBe32(p + 4, keysym);
     writeRfb(msg);
+}
+
+void VncClient::sendClientCutText(const QString& text) {
+    if (m_state != State::Running || text.isEmpty()) return;
+    const QByteArray latin1 = text.toLatin1();
+    QByteArray msg(8 + latin1.size(), '\0');
+    auto* p = reinterpret_cast<uchar*>(msg.data());
+    p[0] = 6; // ClientCutText
+    writeBe32(p + 4, static_cast<uint32_t>(latin1.size()));
+    std::memcpy(p + 8, latin1.constData(), static_cast<size_t>(latin1.size()));
+    writeRfb(msg);
+}
+
+uint32_t VncClient::unicodeToX11Keysym(char32_t cp) {
+    if (cp == '\n' || cp == '\r') return 0xff0d; // Return
+    if (cp == '\t') return 0xff09;               // Tab
+    if (cp >= 0x20 && cp <= 0x7e) return static_cast<uint32_t>(cp);
+    if (cp >= 0xa0 && cp <= 0xff) return static_cast<uint32_t>(cp);
+    if (cp >= 0x100 && cp <= 0x10ffff) return 0x01000000u | static_cast<uint32_t>(cp);
+    return 0;
+}
+
+void VncClient::sendTextAsKeys(const QString& text) {
+    if (m_state != State::Running || text.isEmpty()) return;
+    const QList<uint> ucs4 = text.toUcs4();
+    bool prevWasCr = false;
+    for (const uint cp : ucs4) {
+        if (cp == '\n' && prevWasCr) {
+            prevWasCr = false;
+            continue;
+        }
+        prevWasCr = (cp == '\r');
+        const uint32_t sym = unicodeToX11Keysym(cp);
+        if (sym == 0) continue;
+        sendKeyEvent(sym, true);
+        sendKeyEvent(sym, false);
+    }
+}
+
+void VncClient::copyRawBgrxToRgb32(const uchar* src, uchar* dst, int pixelCount) {
+    // QEMU VNC sends 32bpp BGRX with X=0x00, while QImage::Format_RGB32 requires
+    // the top byte to be 0xFF (0xFFRRGGBB) so QPainter/QtQuick blits stay opaque.
+    for (int i = 0; i < pixelCount; ++i) {
+        uint32_t px = 0;
+        std::memcpy(&px, src + i * 4, sizeof(px));
+        px |= 0xFF000000u;
+        std::memcpy(dst + i * 4, &px, sizeof(px));
+    }
 }
 
 } // namespace omamox

@@ -316,7 +316,17 @@ OmPage {
             compact: true
             enabled: App.connected
             onClicked: {
-                var img = App.pool.image || (App.baseTemplates.length > 0 ? App.baseTemplates[0].name : "")
+                var img = ""
+                var configured = App.pool.image || ""
+                for (var i = 0; i < App.baseTemplates.length; ++i) {
+                    if (App.baseTemplates[i].name === configured) {
+                        img = configured
+                        break
+                    }
+                }
+                if (img === "" && App.baseTemplates.length > 0) {
+                    img = App.baseTemplates[0].name
+                }
                 App.setPoolTarget(root.poolTarget > 0 ? 0 : 1, img)
             }
         }

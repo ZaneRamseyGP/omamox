@@ -31,6 +31,12 @@ public:
 
     void sendPointerEvent(int x, int y, uint8_t buttonMask);
     void sendKeyEvent(uint32_t keysym, bool pressed);
+    void sendClientCutText(const QString& text);
+    void sendTextAsKeys(const QString& text);
+
+    // Pure helpers exposed for unit testing
+    static void copyRawBgrxToRgb32(const uchar* src, uchar* dst, int pixelCount);
+    static uint32_t unicodeToX11Keysym(char32_t cp);
 
 signals:
     void connected(const QString& info);

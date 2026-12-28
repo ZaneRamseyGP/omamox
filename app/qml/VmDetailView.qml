@@ -15,6 +15,9 @@ Item {
     property var autoOpenedVms: ({})
     property string lastHostId: App.activeHostId
     property string connectedDesktopVm: ""
+    property string lastVmName: ""
+    property string lastVmState: ""
+    property string lastVmInstanceRun: ""
 
     signal requestSaveAsTemplate(string vmName)
     signal requestDeleteVm(string vmName, bool running)
@@ -39,9 +42,9 @@ Item {
         return termRepeater.itemAt(currentTermIdx)
     }
 
-    function syncDesktopConnection() {
+    function syncDesktopConnection(forceReconnect) {
         if (activeTab === 1 && vm && vm.name && isRunning) {
-            if (connectedDesktopVm !== vm.name || desktopView.backend === "idle") {
+            if (forceReconnect || connectedDesktopVm !== vm.name || desktopView.backend === "idle") {
                 connectedDesktopVm = vm.name
                 desktopView.start(App.desktopSpec(vm.name))
             }
@@ -52,7 +55,13 @@ Item {
         }
     }
 
-    onActiveTabChanged: syncDesktopConnection()
+    onActiveTabChanged: {
+        syncDesktopConnection(false)
+        if (activeTab === 0) {
+            var t = currentTerm()
+            if (t) t.forceActiveFocus()
+        }
+    }
 
     function refreshActiveVmTabCount() {
         var name = (vm && vm.name) ? vm.name : ""
@@ -149,20 +158,36 @@ Item {
     Connections {
         target: App
         function onSelectedVmChanged() {
+            var name = (vm && vm.name) ? vm.name : ""
+            var state = (vm && vm.state) ? vm.state : ""
+            var runKey = (vm && vm.started_at) ? String(vm.started_at) : ((vm && vm.pid) ? String(vm.pid) : "")
+            var sameVm = (name.length > 0 && name === lastVmName)
+            var becameRunning = sameVm && state === "running" && lastVmState !== "running"
+            var restarted = sameVm && state === "running" && runKey.length > 0 && lastVmInstanceRun.length > 0 && runKey !== lastVmInstanceRun
+            lastVmName = name
+            lastVmState = state
+            lastVmInstanceRun = runKey
+
             syncAgentVm()
             applyStartupTab()
             refreshActiveVmTabCount()
             if (vm && vm.name && vm.state === "running" && activeVmTabCount === 0 && !autoOpenedVms[vm.name]) {
                 autoOpenedVms[vm.name] = true
                 addTerminalTab("ssh")
+            } else if ((becameRunning || restarted) && activeVmTabCount > 0) {
+                var t = currentTerm()
+                if (t && !t.running) {
+                    t.reconnect()
+                }
             }
-            syncDesktopConnection()
+            syncDesktopConnection(becameRunning || restarted)
         }
         function onStartupOptionsChanged() {
             applyStartupTab()
         }
         function onVmDeleted(name) {
             closeTabsForVm(name)
+            AgentChat.clearSessionForVm(name)
         }
         function onHostsChanged() {
             syncAgentVm()
@@ -260,16 +285,16 @@ Item {
 
         OmMenuItem {
             text: "Copy"
-            onTriggered: root.currentTerm().copySelection()
+            onTriggered: if (root.currentTerm()) root.currentTerm().copySelection()
         }
         OmMenuItem {
             text: "Paste"
-            onTriggered: root.currentTerm().pasteClipboard()
+            onTriggered: if (root.currentTerm()) root.currentTerm().pasteClipboard()
         }
         OmMenuSeparator {}
         OmMenuItem {
             text: "Reconnect"
-            onTriggered: root.currentTerm().reconnect()
+            onTriggered: if (root.currentTerm()) root.currentTerm().reconnect()
         }
     }
 
@@ -579,7 +604,7 @@ Item {
                             muted: true
                             compact: true
                             enabled: root.activeVmTabCount > 0
-                            onClicked: root.currentTerm().reconnect()
+                            onClicked: if (root.currentTerm()) root.currentTerm().reconnect()
                         }
 
                         OmButton {
@@ -590,7 +615,7 @@ Item {
                             compact: true
                             enabled: root.activeVmTabCount > 0
                             tip: "Smaller text"
-                            onClicked: root.currentTerm().zoomOut()
+                            onClicked: if (root.currentTerm()) root.currentTerm().zoomOut()
                         }
 
                         OmButton {
@@ -601,7 +626,7 @@ Item {
                             compact: true
                             enabled: root.activeVmTabCount > 0
                             tip: "Larger text"
-                            onClicked: root.currentTerm().zoomIn()
+                            onClicked: if (root.currentTerm()) root.currentTerm().zoomIn()
                         }
                     }
                 }
@@ -643,12 +668,15 @@ Item {
                                         return
                                     }
                                     start(spec.program, spec.args)
-                                    forceActiveFocus()
+                                    if (root.activeTab === 0 && visible) {
+                                        forceActiveFocus()
+                                    }
                                 }
 
                                 Component.onCompleted: reconnect()
+                                onReconnectRequested: reconnect()
                                 onSessionExited: function(code) {
-                                    writeStatusLine("\r\n\x1b[2m[Session exited with status " + code + " — click Reconnect to restart]\x1b[0m")
+                                    writeStatusLine("\r\n\x1b[2m[Session exited with status " + code + " — press Enter or click Reconnect]\x1b[0m")
                                 }
 
                                 TapHandler {
@@ -751,6 +779,20 @@ Item {
                             muted: true
                             compact: true
                             onClicked: desktopView.switchBackend("vnc")
+                        }
+
+                        OmButton {
+                            implicitHeight: 22
+                            visible: root.isRunning && desktopView.backend === "vnc"
+                            text: "Paste"
+                            variant: "ghost"
+                            muted: true
+                            compact: true
+                            tip: "Type host clipboard into VM (Ctrl+Shift+V)"
+                            onClicked: {
+                                desktopView.pasteClipboard()
+                                desktopView.forceActiveFocus()
+                            }
                         }
 
                         OmButton {

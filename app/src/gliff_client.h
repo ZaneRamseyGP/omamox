@@ -81,6 +81,8 @@ private:
     int m_codec = 1; // 0=RawBgra, 1=H264
     int m_streamWidth = 0;
     int m_streamHeight = 0;
+    int m_reportedWidth = 0;
+    int m_reportedHeight = 0;
     uint32_t m_scaleMilli = 1000;
     QString m_outputName;
     QByteArray m_pendingExtradata;

@@ -48,13 +48,15 @@ void GliffClient::start(const QString& program, const QStringList& args, int wid
     stop();
     destroyDecoder();
 
-    m_reqWidth = std::max(320, width);
-    m_reqHeight = std::max(240, height);
+    m_reqWidth = std::max(320, width & ~1);
+    m_reqHeight = std::max(240, height & ~1);
     m_reqScale = std::max(1.0f, scale);
     m_readBuf.clear();
     m_connected = false;
     m_stopping = false;
     m_gotFirstFrame = false;
+    m_reportedWidth = 0;
+    m_reportedHeight = 0;
     m_cursors.clear();
     m_cursorVisible = false;
     m_outputName.clear();
@@ -157,8 +159,8 @@ void GliffClient::sendHello() {
 }
 
 void GliffClient::sendResize(int width, int height, float scale) {
-    m_reqWidth = std::max(320, width);
-    m_reqHeight = std::max(240, height);
+    m_reqWidth = std::max(320, width & ~1);
+    m_reqHeight = std::max(240, height & ~1);
     m_reqScale = std::max(1.0f, scale);
     if (!m_connected) return;
 
@@ -507,10 +509,20 @@ void GliffClient::handleVideoFrame(const QCborArray& fields, const QByteArray& p
     QImage img;
 
     if (m_codec == 0 && m_streamWidth > 0 && m_streamHeight > 0) {
-        // RawBgra
+        // RawBgra (force opaque top byte for QImage::Format_RGB32)
         if (mainData.size() >= m_streamWidth * m_streamHeight * 4) {
-            img = QImage(reinterpret_cast<const uchar*>(mainData.constData()),
-                         m_streamWidth, m_streamHeight, m_streamWidth * 4, QImage::Format_RGB32).copy();
+            img = QImage(m_streamWidth, m_streamHeight, QImage::Format_RGB32);
+            const auto* src = reinterpret_cast<const uchar*>(mainData.constData());
+            for (int y = 0; y < m_streamHeight; ++y) {
+                const uchar* srcRow = src + static_cast<qsizetype>(y) * m_streamWidth * 4;
+                uchar* dstRow = img.scanLine(y);
+                for (int x = 0; x < m_streamWidth; ++x) {
+                    uint32_t px = 0;
+                    std::memcpy(&px, srcRow + x * 4, sizeof(px));
+                    px |= 0xFF000000u;
+                    std::memcpy(dstRow + x * 4, &px, sizeof(px));
+                }
+            }
         }
     } else if (m_codec == 1) {
         decodeH264Frame(mainData, &img);
@@ -519,9 +531,12 @@ void GliffClient::handleVideoFrame(const QCborArray& fields, const QByteArray& p
     sendFrameAck(frameId);
 
     if (!img.isNull()) {
-        if (!m_gotFirstFrame) {
+        const bool sizeChanged = (img.width() != m_reportedWidth || img.height() != m_reportedHeight);
+        if (!m_gotFirstFrame || sizeChanged) {
             m_gotFirstFrame = true;
             m_connectTimer.stop();
+            m_reportedWidth = img.width();
+            m_reportedHeight = img.height();
             const QString info = m_outputName.isEmpty()
                 ? QStringLiteral("Gliff · %1×%2").arg(img.width()).arg(img.height())
                 : QStringLiteral("Gliff (%1) · %2×%3").arg(m_outputName).arg(img.width()).arg(img.height());

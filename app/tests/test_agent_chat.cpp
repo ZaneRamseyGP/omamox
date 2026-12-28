@@ -97,6 +97,7 @@ private slots:
         QCOMPARE(codex1.extraEnv.value(QStringLiteral("CODEX_HOME")), QStringLiteral("/tmp/codex-home"));
         QVERIFY(codex1.args.contains(QStringLiteral("exec")));
         QVERIFY(codex1.args.contains(QStringLiteral("--dangerously-bypass-approvals-and-sandbox")));
+        QVERIFY(codex1.args.contains(QStringLiteral("--skip-git-repo-check")));
         QVERIFY(codex1.args.contains(QStringLiteral("--json")));
         QVERIFY(std::any_of(codex1.args.begin(), codex1.args.end(), [](const QString& arg) {
             return arg.startsWith(QStringLiteral("mcp_servers.omamox.command=\"")) && arg.endsWith(QStringLiteral("omamox\""));
@@ -199,9 +200,12 @@ private slots:
             QStringLiteral(R"({"type":"item.updated","item":{"id":"msg1","type":"agent_message","text":"Screen"}})"), st);
         AgentChatController::parseNdjsonLine(QStringLiteral("codex"),
             QStringLiteral(R"({"type":"item.completed","item":{"id":"msg1","type":"agent_message","text":"Screen looks crisp."}})"), st);
+        // Second distinct agent_message item (e.g. final_answer after commentary) must get a paragraph break
+        AgentChatController::parseNdjsonLine(QStringLiteral("codex"),
+            QStringLiteral(R"({"type":"item.completed","item":{"id":"msg2","type":"agent_message","text":"Done."}})"), st);
 
         QCOMPARE(st.sessionId, QStringLiteral("thr_7"));
-        QCOMPARE(st.text, QStringLiteral("Screen looks crisp."));
+        QCOMPARE(st.text, QStringLiteral("Screen looks crisp.\n\nDone."));
     }
 
     void parseNdjsonAgyOpencodePi() {
@@ -280,6 +284,16 @@ private slots:
         QVariantMap vmA{{QStringLiteral("name"), QStringLiteral("vm-a")}};
         chat.setActiveVm(vmA, host);
         QCOMPARE(chat.messages().size(), 2);
+
+        // clearSessionForVm removes only the deleted VM's transcript
+        chat.seedPreviewConversation(QStringLiteral("vm-b"));
+        QCOMPARE(chat.messages().size(), 2);
+        chat.clearSessionForVm(QStringLiteral("vm-a"));
+        QCOMPARE(chat.messages().size(), 2); // vm-b untouched
+        chat.setActiveVm(vmA, host);
+        QCOMPARE(chat.messages().size(), 0); // vm-a cleared
+
+        chat.setActiveVm(vmB, host);
         chat.clearSession();
         QCOMPARE(chat.messages().size(), 0);
     }

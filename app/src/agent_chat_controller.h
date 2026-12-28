@@ -60,6 +60,7 @@ class AgentChatController : public QObject {
     Q_PROPERTY(QString selectedModel READ selectedModel NOTIFY selectedModelChanged)
     Q_PROPERTY(QVariantList messages READ messages NOTIFY messagesChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(QString busyVmName READ busyVmName NOTIFY busyChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
     Q_PROPERTY(QString activeVmName READ activeVmName NOTIFY activeVmChanged)
 
@@ -73,7 +74,8 @@ public:
     QString selectedModel() const { return m_selectedModel; }
     QVariantList messages() const;
     bool busy() const { return m_busy; }
-    QString statusText() const { return m_statusText; }
+    QString busyVmName() const { return m_busy ? m_activeRunVmName : QString(); }
+    QString statusText() const;
     QString activeVmName() const { return m_activeVm.value(QStringLiteral("name")).toString(); }
 
     Q_INVOKABLE void setActiveVm(const QVariantMap& vmMap, const QVariantMap& hostMap);
@@ -82,6 +84,7 @@ public:
     Q_INVOKABLE void sendMessage(const QString& text);
     Q_INVOKABLE void stop();
     Q_INVOKABLE void clearSession();
+    Q_INVOKABLE void clearSessionForVm(const QString& vmName);
 
     // Pure helpers exposed for unit testing
     static bool isValidModelId(const QString& model);
@@ -174,6 +177,7 @@ private:
 
     QProcess* m_process = nullptr;
     QString m_activeRunVmKey;
+    QString m_activeRunVmName;
     QString m_activeRunFormat;
     int m_activeAssistantIndex = -1;
     StreamParseState m_streamState;

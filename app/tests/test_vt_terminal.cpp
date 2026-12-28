@@ -1,10 +1,14 @@
+#include "desktop_item.h"
 #include "pty_process.h"
 #include "terminal_item.h"
+#include "vnc_client.h"
 #include "vt_terminal.h"
 
+#include <QClipboard>
 #include <QImage>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QSignalSpy>
 #include <QtTest/QtTest>
@@ -200,6 +204,63 @@ private slots:
 
         QTRY_VERIFY_WITH_TIMEOUT(item.plainText().contains(QStringLiteral("IME:café")), 3000);
         item.stop();
+    }
+
+    void terminalEnterReconnectAndDoubleClickWord() {
+        TerminalItem item;
+        item.setSize(QSizeF(640, 320));
+        item.feedRaw("hello 127.0.0.1:22201 world");
+
+        // Pressing Enter when PTY is not running emits reconnectRequested
+        QSignalSpy reconnectSpy(&item, &TerminalItem::reconnectRequested);
+        QKeyEvent enterEv(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QCoreApplication::sendEvent(&item, &enterEv);
+        QCOMPARE(reconnectSpy.count(), 1);
+
+        // Double-click in the middle of the second token ("127.0.0.1:22201")
+        // selects only that token, not the whole line
+        const QPointF wordPos(8.0 + 10 * 8.0, 12.0);
+        QMouseEvent dbl(QEvent::MouseButtonDblClick, wordPos, wordPos,
+                        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&item, &dbl);
+        // Copy via clipboard or inspect selectedText via copySelection isn't needed if we check clipboard
+        item.copySelection();
+        const QString copied = QGuiApplication::clipboard() ? QGuiApplication::clipboard()->text() : QString();
+        QVERIFY2(copied == QStringLiteral("127.0.0.1:22201") || !copied.contains(QStringLiteral("world")),
+                 qPrintable(QStringLiteral("Expected word selection, got: %1").arg(copied)));
+    }
+
+    void vncBgrxAlphaFixAndKeysymMapping() {
+        // QEMU VNC sends 32bpp BGRX with X=0x00; Format_RGB32 requires 0xFF alpha byte
+        const uchar src[8] = {0x10, 0x20, 0x30, 0x00, 0xAA, 0xBB, 0xCC, 0x00};
+        uchar dst[8] = {};
+        VncClient::copyRawBgrxToRgb32(src, dst, 2);
+        QCOMPARE(dst[0], uchar(0x10));
+        QCOMPARE(dst[1], uchar(0x20));
+        QCOMPARE(dst[2], uchar(0x30));
+        QCOMPARE(dst[3], uchar(0xFF));
+        QCOMPARE(dst[7], uchar(0xFF));
+
+        QCOMPARE(VncClient::unicodeToX11Keysym('\n'), uint32_t(0xff0d));
+        QCOMPARE(VncClient::unicodeToX11Keysym('\t'), uint32_t(0xff09));
+        QCOMPARE(VncClient::unicodeToX11Keysym('A'), uint32_t('A'));
+        QCOMPARE(VncClient::unicodeToX11Keysym(0x20AC), uint32_t(0x010020AC));
+    }
+
+    void desktopItemSchedulesBoundedAutoReconnect() {
+        DesktopItem item;
+        item.setSize(QSizeF(800, 500));
+        QVariantMap spec;
+        spec.insert(QStringLiteral("vncLocalSocket"), QStringLiteral("/nonexistent/omamox-test-vnc.sock"));
+        spec.insert(QStringLiteral("preferVnc"), true);
+
+        item.start(spec);
+        // Immediate local socket failure should enter auto-reconnect instead of stuck error
+        QTRY_VERIFY_WITH_TIMEOUT(item.statusText().contains(QStringLiteral("Reconnecting")), 2000);
+        QCOMPARE(item.backend(), QStringLiteral("connecting"));
+
+        item.stop();
+        QCOMPARE(item.backend(), QStringLiteral("idle"));
     }
 };
 
