@@ -58,6 +58,8 @@ type mockBackend struct {
 	guestFiles       map[string][]byte
 	screenshotBytes  []byte
 	hostGPUs         []model.HostGPU
+	imageUpdate      *model.ImageUpdateInfo
+	updateRefreshCnt int
 }
 
 func newMockBackend(tmpDir string) *mockBackend {
@@ -584,6 +586,34 @@ func (m *mockBackend) CancelPullJob(id string) error {
 	j.Error = "canceled by user"
 	j.FinishedAt = &now
 	return nil
+}
+
+func (m *mockBackend) CheckImageUpdate(refresh bool) (*model.ImageUpdateInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if refresh {
+		m.updateRefreshCnt++
+	}
+	if m.imageUpdate != nil {
+		cp := *m.imageUpdate
+		return &cp, nil
+	}
+	return &model.ImageUpdateInfo{
+		Available:     true,
+		CurrentName:   "omarchy-cloud-2026.12.27.558",
+		LatestVersion: "2026.12.28.559",
+		LatestName:    "omarchy-cloud-2026.12.28.559",
+		SizeBytes:     2575237120,
+		URL:           "https://nightly.omarchy.org/cloud-edge/2026.12.28.559/omarchy-cloud.qcow2",
+	}, nil
+}
+
+func (m *mockBackend) StartImageUpdate() (*model.PullJob, error) {
+	return m.StartImagePull(model.PullImageRequest{
+		URL:  "https://nightly.omarchy.org/cloud-edge/2026.12.28.559/omarchy-cloud.qcow2",
+		Name: "omarchy-cloud-2026.12.28.559",
+		Kind: model.ImageKindBase,
+	})
 }
 
 func (m *mockBackend) SealVM(name string, req model.SealVMRequest) (*model.Image, error) {
@@ -2488,5 +2518,41 @@ func TestAgenticMouseWaitFilesAndLogsAPI(t *testing.T) {
 	logs, err := client.GetLogs("demo", 50)
 	if err != nil || logs != "boot log (50 lines)" {
 		t.Fatalf("GetLogs: got %q err=%v", logs, err)
+	}
+}
+
+func TestImageUpdatesEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	mb := newMockBackend(tmp)
+	srv := NewServer(mb, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := NewClientWithToken(mb.cfg, ts.URL, srv.Token())
+
+	info, err := client.CheckImageUpdate(false)
+	if err != nil {
+		t.Fatalf("CheckImageUpdate(false): %v", err)
+	}
+	if !info.Available || info.LatestName != "omarchy-cloud-2026.12.28.559" || info.SizeBytes != 2575237120 {
+		t.Fatalf("unexpected update info: %+v", info)
+	}
+	if mb.updateRefreshCnt != 0 {
+		t.Fatalf("expected refresh count 0, got %d", mb.updateRefreshCnt)
+	}
+
+	if _, err := client.CheckImageUpdate(true); err != nil {
+		t.Fatalf("CheckImageUpdate(true): %v", err)
+	}
+	if mb.updateRefreshCnt != 1 {
+		t.Fatalf("expected refresh count 1 after ?refresh=1, got %d", mb.updateRefreshCnt)
+	}
+
+	job, err := client.StartImageUpdate()
+	if err != nil {
+		t.Fatalf("StartImageUpdate: %v", err)
+	}
+	if job.Name != "omarchy-cloud-2026.12.28.559" || job.ID == "" {
+		t.Fatalf("unexpected StartImageUpdate job: %+v", job)
 	}
 }

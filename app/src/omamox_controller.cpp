@@ -14,6 +14,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
+#include <memory>
 
 namespace omamox {
 
@@ -136,6 +137,7 @@ void OmamoxController::selectHost(const QString& id) {
     m_selectedVmName.clear();
     m_snapshots.clear();
     m_images.clear();
+    m_imageUpdate.clear();
     m_pullActive = false;
     m_pullJobId.clear();
     m_pullName.clear();
@@ -157,6 +159,7 @@ void OmamoxController::selectHost(const QString& id) {
     emit selectedVmChanged();
     emit snapshotsChanged();
     emit imagesChanged();
+    emit imageUpdateChanged();
     emit pullChanged();
     emit recipesChanged();
     emit poolChanged();
@@ -232,6 +235,7 @@ void OmamoxController::refreshAll() {
     fetchHostInfo(gen);
     fetchVms(gen);
     fetchImages(gen);
+    fetchImageUpdate(gen, false);
     fetchPulls(gen);
     fetchPresets(gen);
     fetchRecipes(gen);
@@ -267,7 +271,16 @@ void OmamoxController::fetchHostInfo(quint64 gen) {
         setLoading(false);
 
         if (!resp.ok() || !resp.json.isObject()) {
-            const QString err = resp.error.isEmpty() ? QStringLiteral("Unable to reach daemon") : resp.error;
+            const bool shouldAutoStart = resp.status == 0
+                && m_hostStore.activeHost().isLocal
+                && !m_localDaemonStartAttempted
+                && !m_localDaemonStartInFlight;
+            if (shouldAutoStart) {
+                tryAutoStartLocalDaemon(gen);
+            }
+            const QString err = m_localDaemonStartInFlight
+                ? QStringLiteral("Starting local omamox daemon…")
+                : (resp.error.isEmpty() ? QStringLiteral("Unable to reach daemon") : resp.error);
             const bool changed = m_connected || m_connectionError != err;
             m_connected = false;
             m_connectionError = err;
@@ -352,13 +365,53 @@ void OmamoxController::applyVmList(const QVariantList& list) {
     }
 }
 
-void OmamoxController::setStartupOptions(bool openNew, const QString& vmName, const QString& tab) {
+void OmamoxController::setLocalDaemonAutoStartCommand(const QString& program, const QStringList& args) {
+    m_daemonStartProgram = program;
+    m_daemonStartArgs = args;
+}
+
+void OmamoxController::tryAutoStartLocalDaemon(quint64 gen) {
+    m_localDaemonStartAttempted = true;
+    m_localDaemonStartInFlight = true;
+
+    auto* proc = new QProcess(this);
+    auto handled = std::make_shared<bool>(false);
+    auto finish = [this, proc, gen, handled](bool ok) {
+        if (*handled) return;
+        *handled = true;
+        m_localDaemonStartInFlight = false;
+        proc->deleteLater();
+        if (gen != m_generation || !m_hostStore.activeHost().isLocal) {
+            return;
+        }
+        if (ok) {
+            QTimer::singleShot(300, this, [this, gen]() {
+                if (gen == m_generation && m_hostStore.activeHost().isLocal) {
+                    refreshAll();
+                }
+            });
+        } else {
+            refreshAll();
+        }
+    };
+
+    connect(proc, &QProcess::finished, this, [finish](int exitCode, QProcess::ExitStatus exitStatus) {
+        finish(exitStatus == QProcess::NormalExit && exitCode == 0);
+    });
+    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError) {
+        finish(false);
+    });
+    proc->start(m_daemonStartProgram, m_daemonStartArgs);
+}
+
+void OmamoxController::setStartupOptions(bool openNew, const QString& vmName, const QString& tab, bool openTemplates) {
     const QString cleanVm = vmName.trimmed();
     QString cleanTab = tab.trimmed().toLower();
     if (cleanTab != QLatin1String("terminal") && cleanTab != QLatin1String("screen")) {
         cleanTab.clear();
     }
     m_startupOpenNew = openNew;
+    m_startupOpenTemplates = openTemplates;
     m_startupVmName = cleanVm;
     m_startupTab = cleanTab;
     emit startupOptionsChanged();
@@ -374,6 +427,12 @@ void OmamoxController::setStartupOptions(bool openNew, const QString& vmName, co
 void OmamoxController::consumeStartupOpenNew() {
     if (!m_startupOpenNew) return;
     m_startupOpenNew = false;
+    emit startupOptionsChanged();
+}
+
+void OmamoxController::consumeStartupOpenTemplates() {
+    if (!m_startupOpenTemplates) return;
+    m_startupOpenTemplates = false;
     emit startupOptionsChanged();
 }
 
@@ -463,19 +522,19 @@ void OmamoxController::fetchPulls(quint64 gen) {
                 m_pullError.clear();
                 showToast(QStringLiteral("Pulled %1").arg(name.isEmpty() ? QStringLiteral("base image") : name));
                 fetchImages(gen);
+                fetchImageUpdate(gen, false);
             }
             emit pullChanged();
         }
     });
 }
 
-void OmamoxController::pullImage(const QString& url) {
-    const QString target = url.trimmed().isEmpty() ? QStringLiteral("omarchy-cloud") : url.trimmed();
-    QJsonObject body;
-    body.insert(QStringLiteral("url"), target);
-
+void OmamoxController::startImagePullRequest(const QString& endpoint,
+                                             const QJsonObject& body,
+                                             const QString& initialName,
+                                             const QString& errorPrefix) {
     m_pullActive = true;
-    m_pullName = target;
+    m_pullName = initialName;
     m_pullPercent = 0.0;
     m_pullBytesDone = 0.0;
     m_pullBytesTotal = 0.0;
@@ -483,13 +542,13 @@ void OmamoxController::pullImage(const QString& url) {
     emit pullChanged();
 
     const quint64 gen = m_generation;
-    m_api.postJson(QStringLiteral("/api/v1/images/pull"), body, [this, gen, target](const ApiResponse& resp) {
+    m_api.postJson(endpoint, body, [this, gen, errorPrefix](const ApiResponse& resp) {
         if (gen != m_generation) return;
         if (!resp.ok()) {
             m_pullActive = false;
             m_pullError = resp.error;
             emit pullChanged();
-            showToast(QStringLiteral("Pull %1 failed: %2").arg(target, resp.error), true);
+            showToast(QStringLiteral("%1: %2").arg(errorPrefix, resp.error), true);
             return;
         }
         const QJsonObject obj = resp.json.object();
@@ -501,6 +560,48 @@ void OmamoxController::pullImage(const QString& url) {
         emit pullChanged();
         fetchPulls(gen);
     }, 30000);
+}
+
+void OmamoxController::pullImage(const QString& url) {
+    const QString target = url.trimmed().isEmpty() ? QStringLiteral("omarchy-cloud") : url.trimmed();
+    QJsonObject body;
+    body.insert(QStringLiteral("url"), target);
+    startImagePullRequest(QStringLiteral("/api/v1/images/pull"),
+                          body,
+                          target,
+                          QStringLiteral("Pull %1 failed").arg(target));
+}
+
+void OmamoxController::fetchImageUpdate(quint64 gen, bool refresh) {
+    const QString path = refresh ? QStringLiteral("/api/v1/images/updates?refresh=1")
+                                 : QStringLiteral("/api/v1/images/updates");
+    m_api.get(path, [this, gen](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        if (!resp.ok() || !resp.json.isObject()) {
+            if (resp.status == 404 && !m_imageUpdate.isEmpty()) {
+                m_imageUpdate.clear();
+                emit imageUpdateChanged();
+            }
+            return;
+        }
+        const QVariantMap next = resp.json.object().toVariantMap();
+        if (next != m_imageUpdate) {
+            m_imageUpdate = next;
+            emit imageUpdateChanged();
+        }
+    });
+}
+
+void OmamoxController::checkImageUpdate(bool refresh) {
+    fetchImageUpdate(m_generation, refresh);
+}
+
+void OmamoxController::pullImageUpdate() {
+    const QString target = m_imageUpdate.value(QStringLiteral("latest_name")).toString();
+    startImagePullRequest(QStringLiteral("/api/v1/images/update"),
+                          {},
+                          target.isEmpty() ? QStringLiteral("omarchy-cloud") : target,
+                          QStringLiteral("Image update failed"));
 }
 
 void OmamoxController::fetchPresets(quint64 gen) {
@@ -1065,6 +1166,7 @@ void OmamoxController::deleteImage(const QString& name) {
         }
         showToast(QStringLiteral("Deleted template %1").arg(name));
         fetchImages(gen);
+        fetchImageUpdate(gen, false);
     });
 }
 

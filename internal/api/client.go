@@ -571,6 +571,18 @@ func (c *Client) StartImagePull(req model.PullImageRequest) (*model.PullJob, err
 	return doPtr[model.PullJob](c, false, http.MethodPost, "/api/v1/images/pull", req)
 }
 
+func (c *Client) CheckImageUpdate(refresh bool) (*model.ImageUpdateInfo, error) {
+	p := "/api/v1/images/updates"
+	if refresh {
+		p += "?refresh=1"
+	}
+	return doPtr[model.ImageUpdateInfo](c, false, http.MethodGet, p, nil)
+}
+
+func (c *Client) StartImageUpdate() (*model.PullJob, error) {
+	return doPtr[model.PullJob](c, false, http.MethodPost, "/api/v1/images/update", nil)
+}
+
 func (c *Client) ListPullJobs() ([]*model.PullJob, error) {
 	return doVal[[]*model.PullJob](c, false, http.MethodGet, "/api/v1/images/pulls", nil)
 }

@@ -37,29 +37,35 @@ const (
 )
 
 type omarchyManifest struct {
-	Version string              `json:"version"`
-	Channel string              `json:"channel"`
-	URL     string              `json:"url"`
-	SHA256  string              `json:"sha256"`
-	VM      *omarchyImageEntry  `json:"vm,omitempty"`
-	Cloud   *omarchyCloudEntry  `json:"cloud,omitempty"`
+	Version   string             `json:"version"`
+	Channel   string             `json:"channel"`
+	URL       string             `json:"url"`
+	SHA256    string             `json:"sha256"`
+	Size      int64              `json:"size,omitempty"`
+	SizeBytes int64              `json:"size_bytes,omitempty"`
+	VM        *omarchyImageEntry `json:"vm,omitempty"`
+	Cloud     *omarchyCloudEntry `json:"cloud,omitempty"`
 }
 
 type omarchyImageEntry struct {
-	URL      string `json:"url"`
-	QCOW2URL string `json:"qcow2_url,omitempty"`
-	SHA256   string `json:"sha256,omitempty"`
-	Version  string `json:"version,omitempty"`
+	URL       string `json:"url"`
+	QCOW2URL  string `json:"qcow2_url,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
 }
 
 type omarchyCloudEntry struct {
-	URL      string                        `json:"url,omitempty"`
-	QCOW2URL string                        `json:"qcow2_url,omitempty"`
-	SHA256   string                        `json:"sha256,omitempty"`
-	Version  string                        `json:"version,omitempty"`
-	X8664    *omarchyImageEntry            `json:"x86_64,omitempty"`
-	AArch64  *omarchyImageEntry            `json:"aarch64,omitempty"`
-	Arches   map[string]*omarchyImageEntry `json:"arches,omitempty"`
+	URL       string                        `json:"url,omitempty"`
+	QCOW2URL  string                        `json:"qcow2_url,omitempty"`
+	SHA256    string                        `json:"sha256,omitempty"`
+	Version   string                        `json:"version,omitempty"`
+	Size      int64                         `json:"size,omitempty"`
+	SizeBytes int64                         `json:"size_bytes,omitempty"`
+	X8664     *omarchyImageEntry            `json:"x86_64,omitempty"`
+	AArch64   *omarchyImageEntry            `json:"aarch64,omitempty"`
+	Arches    map[string]*omarchyImageEntry `json:"arches,omitempty"`
 }
 
 func isOmarchyCloudImageName(names ...string) bool {
@@ -144,9 +150,9 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func pickCloudEntry(c *omarchyCloudEntry, arch string) (urlStr, sha, ver string) {
+func pickCloudEntry(c *omarchyCloudEntry, arch string) (urlStr, sha, ver string, size int64) {
 	if c == nil {
-		return "", "", ""
+		return "", "", "", 0
 	}
 	var entry *omarchyImageEntry
 	if arch == "aarch64" {
@@ -161,11 +167,13 @@ func pickCloudEntry(c *omarchyCloudEntry, arch string) (urlStr, sha, ver string)
 		urlStr = firstNonEmpty(entry.QCOW2URL, entry.URL)
 		sha = strings.TrimSpace(entry.SHA256)
 		ver = strings.TrimSpace(entry.Version)
+		size = firstPositiveInt64(entry.Size, entry.SizeBytes)
 	}
 	urlStr = firstNonEmpty(urlStr, c.QCOW2URL, c.URL)
 	sha = firstNonEmpty(sha, c.SHA256)
 	ver = firstNonEmpty(ver, c.Version)
-	return urlStr, sha, ver
+	size = firstPositiveInt64(size, c.Size, c.SizeBytes)
+	return urlStr, sha, ver, size
 }
 
 func (m *Manager) resolvePullShortcut(spec pullSpec) (pullSpec, error) {
@@ -210,7 +218,7 @@ func (m *Manager) resolvePullShortcut(spec pullSpec) (pullSpec, error) {
 				continue
 			}
 			sawManifest = true
-			if u, s, v := pickCloudEntry(candMF.Cloud, arch); u != "" {
+			if u, s, v, _ := pickCloudEntry(candMF.Cloud, arch); u != "" {
 				mf, imgURL, imgSHA, imgVer = candMF, u, s, v
 				break
 			}

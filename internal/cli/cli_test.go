@@ -1333,3 +1333,154 @@ func TestRunRejectsMissingBaseImageAndWaitsForLocalSSH(t *testing.T) {
 		t.Fatal("expected waitForDaemonSocket to succeed once unix socket binds")
 	}
 }
+
+func TestAutoStartLocalDaemonPolicyAndFlow(t *testing.T) {
+	// Verify skip vs auto-start commands
+	for _, skip := range []string{"daemon", "serve", "systemd", "panel-status", "stop", "shutdown", "version", "help", "unknown-cmd"} {
+		if shouldAutoStartDaemon(skip, nil) {
+			t.Fatalf("expected shouldAutoStartDaemon(%q) == false", skip)
+		}
+	}
+	for _, want := range []string{"ls", "new", "run", "start", "image", "pool", "defaults", "open"} {
+		if !shouldAutoStartDaemon(want, nil) {
+			t.Fatalf("expected shouldAutoStartDaemon(%q) == true", want)
+		}
+		if shouldAutoStartDaemon(want, []string{"--help"}) {
+			t.Fatalf("expected shouldAutoStartDaemon(%q, --help) == false", want)
+		}
+	}
+
+	// Verify ensureLocalDaemonRunning runs systemctl enable --now when loaded and waits for socket
+	tmp := t.TempDir()
+	sockPath := filepath.Join(tmp, "omamoxd.sock")
+	cfg := config.Config{DataDir: filepath.Join(tmp, "data"), RuntimeDir: tmp, SocketPath: sockPath}
+
+	origRunner := runSystemctlUser
+	origTimeout := daemonStartTimeout
+	t.Cleanup(func() {
+		runSystemctlUser = origRunner
+		daemonStartTimeout = origTimeout
+	})
+	daemonStartTimeout = 2 * time.Second
+
+	var calls [][]string
+	var uln net.Listener
+	t.Cleanup(func() {
+		if uln != nil {
+			_ = uln.Close()
+		}
+	})
+	runSystemctlUser = func(args ...string) (string, string, error) {
+		calls = append(calls, append([]string(nil), args...))
+		if len(args) >= 4 && args[0] == "show" {
+			return "loaded\n", "", nil
+		}
+		if len(args) >= 3 && args[0] == "enable" && args[1] == "--now" {
+			go func() {
+				time.Sleep(80 * time.Millisecond)
+				uln, _ = net.Listen("unix", sockPath)
+			}()
+			return "", "", nil
+		}
+		return "", "", nil
+	}
+
+	if err := ensureLocalDaemonRunning(cfg); err != nil {
+		t.Fatalf("ensureLocalDaemonRunning: %v", err)
+	}
+	if len(calls) != 2 || calls[0][0] != "show" || calls[1][0] != "enable" {
+		t.Fatalf("unexpected systemctl calls: %+v", calls)
+	}
+
+	// Subsequent call returns immediately on socket check without calling systemctl again.
+	if err := ensureLocalDaemonRunning(cfg); err != nil {
+		t.Fatalf("ensureLocalDaemonRunning (already up): %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected no extra systemctl calls when socket ready, got %d", len(calls))
+	}
+}
+
+func TestImageUpdateCheckPullAndPruneOld(t *testing.T) {
+	var deleted []string
+	var pulled atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/images/updates", func(w http.ResponseWriter, r *http.Request) {
+		info := model.ImageUpdateInfo{
+			Available:     !pulled.Load(),
+			CurrentName:   "omarchy-cloud-2026.12.27.558",
+			LatestVersion: "2026.12.28.559",
+			LatestName:    "omarchy-cloud-2026.12.28.559",
+			SizeBytes:     2575237120,
+			URL:           "https://nightly.omarchy.org/cloud-edge/2026.12.28.559/omarchy-cloud.qcow2",
+		}
+		if pulled.Load() {
+			info.CurrentName = info.LatestName
+		}
+		_ = json.NewEncoder(w).Encode(info)
+	})
+	mux.HandleFunc("POST /api/v1/images/update", func(w http.ResponseWriter, _ *http.Request) {
+		pulled.Store(true)
+		now := time.Now().UTC()
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(&model.PullJob{
+			ID:         "pull-upd1",
+			Name:       "omarchy-cloud-2026.12.28.559",
+			Status:     "done",
+			BytesDone:  2575237120,
+			BytesTotal: 2575237120,
+			Percent:    100,
+			StartedAt:  now,
+			FinishedAt: &now,
+		})
+	})
+	mux.HandleFunc("GET /api/v1/images", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]*model.Image{
+			{Name: "omarchy-cloud-2026.12.26.550", Kind: model.ImageKindBase},
+			{Name: "omarchy-cloud-2026.12.27.558", Kind: model.ImageKindBase},
+			{Name: "omarchy-cloud-2026.12.28.559", Kind: model.ImageKindBase},
+			{Name: "custom-template", Kind: model.ImageKindBase},
+		})
+	})
+	mux.HandleFunc("GET /api/v1/vms", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]*model.VM{
+			{Name: "tiny-1", Image: "omarchy-cloud-2026.12.27.558"},
+		})
+	})
+	mux.HandleFunc("DELETE /api/v1/images/{name}", func(w http.ResponseWriter, r *http.Request) {
+		deleted = append(deleted, r.PathValue("name"))
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	// 1. --check reports update available without pulling.
+	out, err := captureStdout(t, func() error {
+		return run([]string{"--addr", ts.URL, "image", "update", "--check"})
+	})
+	if err != nil {
+		t.Fatalf("image update --check: %v", err)
+	}
+	if !strings.Contains(out, "Update available: omarchy-cloud-2026.12.27.558 -> omarchy-cloud-2026.12.28.559") {
+		t.Fatalf("unexpected --check output: %q", out)
+	}
+	if pulled.Load() {
+		t.Fatal("--check must not trigger a pull")
+	}
+
+	// 2. image update --prune-old pulls latest and prunes only unused superseded omarchy-cloud-* images.
+	out, err = captureStdout(t, func() error {
+		return run([]string{"--addr", ts.URL, "image", "update", "--prune-old"})
+	})
+	if err != nil {
+		t.Fatalf("image update --prune-old: %v", err)
+	}
+	if !pulled.Load() || !strings.Contains(out, "omarchy-cloud-2026.12.28.559") {
+		t.Fatalf("unexpected update output: %q", out)
+	}
+	if !reflect.DeepEqual(deleted, []string{"omarchy-cloud-2026.12.26.550"}) {
+		t.Fatalf("expected only unused omarchy-cloud-2026.12.26.550 pruned (keeping in-use .558, latest .559, and custom-template), got %v", deleted)
+	}
+}

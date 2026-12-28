@@ -455,6 +455,16 @@ type PullJob struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
+// ImageUpdateInfo reports whether a newer Omarchy Cloud base image is available upstream.
+type ImageUpdateInfo struct {
+	Available     bool   `json:"available"`
+	CurrentName   string `json:"current_name"`
+	LatestVersion string `json:"latest_version"`
+	LatestName    string `json:"latest_name"`
+	SizeBytes     int64  `json:"size_bytes"`
+	URL           string `json:"url"`
+}
+
 // ExecRequest asks qemu-guest-agent to execute a command inside a running VM.
 type ExecRequest struct {
 	Command    []string `json:"command"`

@@ -31,18 +31,22 @@ ApplicationWindow {
             }
         }
         function onStartupOptionsChanged() {
-            win.applyStartupOpenNew()
+            win.applyStartupOptions()
         }
     }
 
-    function applyStartupOpenNew() {
+    function applyStartupOptions() {
+        if (App.startupOpenTemplates) {
+            App.consumeStartupOpenTemplates()
+            win.currentSection = "templates"
+        }
         if (App.startupOpenNew) {
             App.consumeStartupOpenNew()
             newVmDialog.openWithDefaults("", "base")
         }
     }
 
-    Component.onCompleted: applyStartupOpenNew()
+    Component.onCompleted: applyStartupOptions()
 
     RowLayout {
         anchors.fill: parent

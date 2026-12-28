@@ -188,6 +188,9 @@ type Manager struct {
 	pullCancels map[string]context.CancelFunc
 	pullClosed  bool
 
+	updateMu    sync.Mutex // guards cached upstream cloud image manifest
+	updateCache *cachedCloudManifest
+
 	poolMu           sync.Mutex // serializes pool config, error, backoff, and warm trackers
 	poolCfg          model.PoolConfig
 	poolLastErr      string

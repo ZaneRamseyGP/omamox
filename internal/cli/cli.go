@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -120,6 +121,12 @@ func run(args []string) error {
 	effectiveAddr, effectiveToken, isRemote, err := resolveTargetHost(hostOverride, addrOverride, tokenOverride)
 	if err != nil {
 		return err
+	}
+
+	if !isRemote && !isRemoteAddr(effectiveAddr) && shouldAutoStartDaemon(cmd, rest) {
+		if err := ensureLocalDaemonRunning(cfg); err != nil && !errors.Is(err, errDaemonUnitNotLoaded) {
+			return err
+		}
 	}
 
 	newClient := func() *api.Client {
@@ -255,7 +262,7 @@ Templates, Recipes, Fleet & Hypervisor:
   host ls|add|update|use|rm ...           Manage saved remote Omamox hosts
   fleet ls|exec|update [--all]            List, run commands, or update across hosts
   defaults [set ...]                      Inspect or set host-wide isolation & cloud-init defaults
-  image ls|pull|import|seal|rm ...        Manage base templates & ISOs
+  image ls|pull|update|import|seal|rm ... Manage base templates, updates & ISOs
   tailscale [status|set-oauth|set-key|set-prefix|serve]
                                           Configure Tailnet enrollment & Tailscale Serve HTTPS
   daemon [install|doctor|flags...]        Run the daemon, install systemd units, or check readiness
@@ -425,27 +432,71 @@ func waitForDaemonSocket(sockPath string, timeout time.Duration) bool {
 	return dialUnixSocketReady(sockPath)
 }
 
+var (
+	errDaemonUnitNotLoaded = errors.New("omamox.service unit not loaded")
+	daemonStartTimeout     = 4 * time.Second
+	runSystemctlUser       = func(args ...string) (string, string, error) {
+		sc, err := exec.LookPath("systemctl")
+		if err != nil {
+			return "", "", err
+		}
+		var stdout, stderr bytes.Buffer
+		cmd := exec.Command(sc, append([]string{"--user"}, args...)...)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err = cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+)
+
+func shouldAutoStartDaemon(cmd string, args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "-h" || a == "--help" {
+			return false
+		}
+	}
+	switch cmd {
+	case "daemon", "serve", "systemd", "panel-status", "stop", "shutdown",
+		"version", "-v", "--version", "help", "-h", "--help",
+		"host", "hosts", "token":
+		return false
+	case "open", "new", "create", "run", "ls", "list", "inspect", "show", "info",
+		"start", "kill", "restart", "reboot", "pause", "resume", "rm", "delete",
+		"ssh", "exec", "cp", "control", "gliff", "console", "screen", "vnc", "desktop",
+		"screenshot", "send-key", "send-keys", "type", "click", "mouse", "wait",
+		"file", "record", "snap", "snapshot", "clone", "export", "import",
+		"image", "images", "template", "templates", "recipe", "recipes",
+		"defaults", "key", "ssh-key", "keys", "ssh-keys",
+		"tailscale", "tailnet", "pool", "logs", "gpu", "gpus", "doctor":
+		return true
+	default:
+		return false
+	}
+}
+
 func ensureLocalDaemonRunning(cfg config.Config) error {
 	if dialUnixSocketReady(cfg.SocketPath) {
 		return nil
 	}
-	if sc, err := exec.LookPath("systemctl"); err == nil {
-		out, err := exec.Command(sc, "--user", "show", "-p", "LoadState", "--value", "omamox.service").Output()
-		if err == nil && strings.TrimSpace(string(out)) == "loaded" {
-			if startOut, startErr := exec.Command(sc, "--user", "start", "omamox.service").CombinedOutput(); startErr != nil {
-				return fmt.Errorf("failed to start omamox.service: %s (%w)\nHint: start it manually with 'omamox daemon'", strings.TrimSpace(string(startOut)), startErr)
-			}
-			deadline := time.Now().Add(4 * time.Second)
-			for time.Now().Before(deadline) {
-				if dialUnixSocketReady(cfg.SocketPath) {
-					return nil
+	if out, _, err := runSystemctlUser("show", "-p", "LoadState", "--value", "omamox.service"); err == nil && strings.TrimSpace(out) == "loaded" {
+		if _, startErrOut, startErr := runSystemctlUser("enable", "--now", "omamox.service"); startErr != nil {
+			if _, fbErrOut, fbErr := runSystemctlUser("start", "omamox.service"); fbErr != nil {
+				msg := strings.TrimSpace(fbErrOut)
+				if msg == "" {
+					msg = strings.TrimSpace(startErrOut)
 				}
-				time.Sleep(100 * time.Millisecond)
+				return fmt.Errorf("failed to start omamox.service: %s (%w)\nHint: start it manually with 'omamox daemon'", msg, fbErr)
 			}
-			return fmt.Errorf("started omamox.service, but daemon socket %s did not appear\nHint: run 'omamox daemon' or check 'systemctl --user status omamox.service'", cfg.SocketPath)
 		}
+		if waitForDaemonSocket(cfg.SocketPath, daemonStartTimeout) {
+			return nil
+		}
+		return fmt.Errorf("started omamox.service, but daemon socket %s did not appear\nHint: run 'omamox daemon' or check 'systemctl --user status omamox.service'", cfg.SocketPath)
 	}
-	return fmt.Errorf("omamox daemon is not running (socket %s unreachable)\nHint: start it with 'omamox daemon' or install the service with 'omamox daemon install'", cfg.SocketPath)
+	return fmt.Errorf("%w: omamox daemon is not running (socket %s unreachable)\nHint: start it with 'omamox daemon' or install the service with 'omamox daemon install'", errDaemonUnitNotLoaded, cfg.SocketPath)
 }
 
 func cmdOpen(cfg config.Config, addrOverride, globalToken string, newClient func() *api.Client, args []string) error {
@@ -2216,13 +2267,16 @@ func cmdShutdown(client *api.Client, args []string) error {
 
 func cmdImage(cfg config.Config, addrOverride string, client *api.Client, args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: omamox image ls|pull|import|seal|rm|prep-script ...")
+		return errors.New("usage: omamox image ls|pull|update|import|seal|rm|prep-script ...")
 	}
 	sub, rest := args[0], args[1:]
 
 	switch sub {
 	case "pull":
 		return cmdImagePull(client, rest)
+
+	case "update":
+		return cmdImageUpdate(client, rest)
 
 	case "ls", "list":
 		fs := flag.NewFlagSet("image ls", flag.ContinueOnError)
@@ -2341,43 +2395,15 @@ func cmdImage(cfg config.Config, addrOverride string, client *api.Client, args [
 		return nil
 
 	default:
-		return fmt.Errorf("unknown image subcommand %q (expected ls, pull, import, seal, rm, prep-script)", sub)
+		return fmt.Errorf("unknown image subcommand %q (expected ls, pull, update, import, seal, rm, prep-script)", sub)
 	}
 }
 
-func cmdImagePull(client *api.Client, args []string) error {
-	fs := flag.NewFlagSet("image pull", flag.ContinueOnError)
-	name := fs.String("name", "", "Target image name (auto-derived if omitted)")
-	kind := fs.String("kind", "", "Image kind: base or iso (auto-detected if omitted)")
-	sha := fs.String("sha256", "", "Optional expected SHA-256 hex digest")
-	tinyReady := fs.Bool("tiny-ready", false, "Mark pulled image as Omarchy Tiny ready")
-	desc := fs.String("desc", "", "Image description")
-	asJSON := fs.Bool("json", false, "Print JSON output")
-	if err := parseFlags(fs, args); err != nil {
-		return err
-	}
-
-	rawURL := "omarchy-cloud"
-	if fs.NArg() >= 1 {
-		rawURL = strings.TrimSpace(fs.Arg(0))
-	}
-
-	job, err := client.StartImagePull(model.PullImageRequest{
-		URL:         rawURL,
-		Name:        strings.TrimSpace(*name),
-		Kind:        model.ImageKind(strings.TrimSpace(*kind)),
-		Description: strings.TrimSpace(*desc),
-		TinyReady:   *tinyReady,
-		SHA256:      strings.TrimSpace(*sha),
-	})
-	if err != nil {
-		return err
-	}
-
-	isTTY := !*asJSON && pty.IsTerminal(os.Stdout.Fd())
+func waitForImagePull(client *api.Client, job *model.PullJob, asJSON bool) (*model.PullJob, error) {
+	isTTY := !asJSON && pty.IsTerminal(os.Stdout.Fd())
 	lastBucket := -1
 	printProgress := func(j *model.PullJob) {
-		if *asJSON {
+		if asJSON {
 			return
 		}
 		if isTTY {
@@ -2416,7 +2442,7 @@ func cmdImagePull(client *api.Client, args []string) error {
 				fmt.Fprint(os.Stdout, "\r\x1b[2K")
 			}
 			fmt.Fprintf(os.Stderr, "Canceled image pull %q\n", cur.Name)
-			return exitCodeError{code: 130}
+			return nil, exitCodeError{code: 130}
 		case <-timer.C:
 		}
 		next, err := client.GetPullJob(cur.ID)
@@ -2424,7 +2450,7 @@ func cmdImagePull(client *api.Client, args []string) error {
 			if isTTY {
 				fmt.Fprintln(os.Stdout)
 			}
-			return err
+			return nil, err
 		}
 		cur = next
 	}
@@ -2433,20 +2459,187 @@ func cmdImagePull(client *api.Client, args []string) error {
 		fmt.Fprint(os.Stdout, "\r\x1b[2K")
 	}
 	if cur.Status == "canceled" {
-		return fmt.Errorf("pull image %q was canceled", cur.Name)
+		return nil, fmt.Errorf("pull image %q was canceled", cur.Name)
 	}
 	if cur.Status != "done" {
 		msg := cur.Error
 		if msg == "" {
 			msg = "unknown error"
 		}
-		return fmt.Errorf("pull image %q failed: %s", cur.Name, msg)
+		return nil, fmt.Errorf("pull image %q failed: %s", cur.Name, msg)
+	}
+	return cur, nil
+}
+
+func cmdImagePull(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("image pull", flag.ContinueOnError)
+	name := fs.String("name", "", "Target image name (auto-derived if omitted)")
+	kind := fs.String("kind", "", "Image kind: base or iso (auto-detected if omitted)")
+	sha := fs.String("sha256", "", "Optional expected SHA-256 hex digest")
+	tinyReady := fs.Bool("tiny-ready", false, "Mark pulled image as Omarchy Tiny ready")
+	desc := fs.String("desc", "", "Image description")
+	asJSON := fs.Bool("json", false, "Print JSON output")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	rawURL := "omarchy-cloud"
+	if fs.NArg() >= 1 {
+		rawURL = strings.TrimSpace(fs.Arg(0))
+	}
+
+	job, err := client.StartImagePull(model.PullImageRequest{
+		URL:         rawURL,
+		Name:        strings.TrimSpace(*name),
+		Kind:        model.ImageKind(strings.TrimSpace(*kind)),
+		Description: strings.TrimSpace(*desc),
+		TinyReady:   *tinyReady,
+		SHA256:      strings.TrimSpace(*sha),
+	})
+	if err != nil {
+		return err
+	}
+
+	cur, err := waitForImagePull(client, job, *asJSON)
+	if err != nil {
+		return err
 	}
 	if *asJSON {
 		return printJSON(cur)
 	}
 	sizeStr := formatBytes(uint64(max(cur.BytesDone, 0)))
 	fmt.Printf("Pulled image %q (%s)\n", cur.Name, sizeStr)
+	return nil
+}
+
+func pruneOldCloudImages(client *api.Client, keepName string) ([]string, error) {
+	imgs, err := client.ListImages()
+	if err != nil {
+		return nil, err
+	}
+	vms, err := client.ListVMs()
+	if err != nil {
+		return nil, err
+	}
+	inUse := make(map[string]bool, len(vms))
+	for _, vm := range vms {
+		if vm == nil {
+			continue
+		}
+		if vm.Image != "" {
+			inUse[vm.Image] = true
+		}
+		if vm.ISO != "" {
+			inUse[vm.ISO] = true
+		}
+		if vm.VirtIOWinISO != "" {
+			inUse[vm.VirtIOWinISO] = true
+		}
+	}
+
+	var pruned []string
+	for _, img := range imgs {
+		if img == nil || img.Kind != model.ImageKindBase {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(img.Name), "omarchy-cloud-") {
+			continue
+		}
+		if img.Name == keepName || inUse[img.Name] {
+			continue
+		}
+		if err := client.DeleteImage(img.Name); err != nil {
+			fmt.Fprintf(os.Stderr, "omamox: skipped pruning %q: %v\n", img.Name, err)
+			continue
+		}
+		pruned = append(pruned, img.Name)
+	}
+	return pruned, nil
+}
+
+func cmdImageUpdate(client *api.Client, args []string) error {
+	fs := flag.NewFlagSet("image update", flag.ContinueOnError)
+	checkOnly := fs.Bool("check", false, "Check for an Omarchy Cloud image update without pulling")
+	pruneOld := fs.Bool("prune-old", false, "Remove superseded unused omarchy-cloud-* base images")
+	asJSON := fs.Bool("json", false, "Print JSON output")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	info, err := client.CheckImageUpdate(true)
+	if err != nil {
+		return err
+	}
+
+	if *checkOnly {
+		if *asJSON {
+			return printJSON(info)
+		}
+		switch {
+		case info.Available:
+			fmt.Printf("Update available: %s -> %s (%s)\n",
+				info.CurrentName, info.LatestName, formatBytes(uint64(max(info.SizeBytes, 0))))
+			fmt.Println("Run 'omamox image update' to pull the latest base image.")
+		case info.CurrentName != "":
+			fmt.Printf("Up to date: %s\n", info.CurrentName)
+		default:
+			fmt.Printf("No Omarchy Cloud base image installed (latest: %s, %s).\n",
+				info.LatestName, formatBytes(uint64(max(info.SizeBytes, 0))))
+			fmt.Println("Run 'omamox image update' or 'omamox image pull omarchy-cloud' to pull it.")
+		}
+		return nil
+	}
+
+	var job *model.PullJob
+	alreadyCurrent := info.LatestName != "" && info.CurrentName == info.LatestName
+	if !alreadyCurrent {
+		started, err := client.StartImageUpdate()
+		if err != nil {
+			return err
+		}
+		cur, err := waitForImagePull(client, started, *asJSON)
+		if err != nil {
+			return err
+		}
+		job = cur
+	}
+
+	keepName := info.LatestName
+	if job != nil && job.Name != "" {
+		keepName = job.Name
+	}
+
+	var pruned []string
+	if *pruneOld && keepName != "" {
+		pruned, err = pruneOldCloudImages(client, keepName)
+		if err != nil {
+			return err
+		}
+	}
+
+	if *asJSON {
+		out := struct {
+			Updated bool           `json:"updated"`
+			Latest  string         `json:"latest_name"`
+			Job     *model.PullJob `json:"job,omitempty"`
+			Pruned  []string       `json:"pruned,omitempty"`
+		}{
+			Updated: !alreadyCurrent,
+			Latest:  keepName,
+			Job:     job,
+			Pruned:  pruned,
+		}
+		return printJSON(out)
+	}
+
+	if alreadyCurrent {
+		fmt.Printf("Already up to date (%s)\n", info.CurrentName)
+	} else {
+		fmt.Printf("Updated base image to %q (%s)\n", job.Name, formatBytes(uint64(max(job.BytesDone, 0))))
+	}
+	if len(pruned) > 0 {
+		fmt.Printf("Pruned %d old image(s): %s\n", len(pruned), strings.Join(pruned, ", "))
+	}
 	return nil
 }
 

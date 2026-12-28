@@ -90,7 +90,66 @@ OmPage {
         OmButton {
             text: "Refresh"
             glyph: "refresh"
-            onClicked: App.refreshAll()
+            onClicked: {
+                App.refreshAll()
+                App.checkImageUpdate(true)
+            }
+        }
+    }
+
+    Rectangle {
+        Layout.fillWidth: true
+        Layout.topMargin: 16
+        visible: App.imageUpdate.available === true && !App.pullActive
+        implicitHeight: updateRow.implicitHeight + 24
+        radius: 8
+        color: Qt.alpha(Theme.accent, 0.08)
+        border.width: 1
+        border.color: Qt.alpha(Theme.accent, 0.25)
+
+        RowLayout {
+            id: updateRow
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 12
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                Text {
+                    Layout.fillWidth: true
+                    text: "Update available: " + (App.imageUpdate.latest_name || ("omarchy-cloud-" + (App.imageUpdate.latest_version || "")))
+                    font.family: Theme.uiFont
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                    color: Theme.foreground
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: {
+                        var parts = []
+                        if (App.imageUpdate.current_name) parts.push("Installed: " + App.imageUpdate.current_name)
+                        if (App.imageUpdate.size_bytes > 0) parts.push(App.formatBytes(App.imageUpdate.size_bytes))
+                        return parts.join(" · ")
+                    }
+                    visible: text.length > 0
+                    font.family: Theme.uiFont
+                    font.pixelSize: 12
+                    color: Theme.muted
+                    elide: Text.ElideRight
+                }
+            }
+
+            OmButton {
+                text: "Update"
+                variant: "primary"
+                compact: true
+                enabled: !App.pullActive
+                onClicked: App.pullImageUpdate()
+            }
         }
     }
 

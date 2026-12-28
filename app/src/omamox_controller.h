@@ -30,6 +30,7 @@ class OmamoxController : public QObject {
     Q_PROPERTY(QVariantList images READ images NOTIFY imagesChanged)
     Q_PROPERTY(QVariantList baseTemplates READ baseTemplates NOTIFY imagesChanged)
     Q_PROPERTY(QVariantList installerIsos READ installerIsos NOTIFY imagesChanged)
+    Q_PROPERTY(QVariantMap imageUpdate READ imageUpdate NOTIFY imageUpdateChanged)
     Q_PROPERTY(bool pullActive READ pullActive NOTIFY pullChanged)
     Q_PROPERTY(QString pullName READ pullName NOTIFY pullChanged)
     Q_PROPERTY(double pullPercent READ pullPercent NOTIFY pullChanged)
@@ -50,6 +51,7 @@ class OmamoxController : public QObject {
     Q_PROPERTY(bool altHeld READ altHeld NOTIFY altHeldChanged)
 
     Q_PROPERTY(bool startupOpenNew READ startupOpenNew NOTIFY startupOptionsChanged)
+    Q_PROPERTY(bool startupOpenTemplates READ startupOpenTemplates NOTIFY startupOptionsChanged)
     Q_PROPERTY(QString startupVmName READ startupVmName NOTIFY startupOptionsChanged)
     Q_PROPERTY(QString startupTab READ startupTab NOTIFY startupOptionsChanged)
 
@@ -74,6 +76,7 @@ public:
     QVariantList images() const { return m_images; }
     QVariantList baseTemplates() const;
     QVariantList installerIsos() const;
+    QVariantMap imageUpdate() const { return m_imageUpdate; }
     bool pullActive() const { return m_pullActive; }
     QString pullName() const { return m_pullName; }
     double pullPercent() const { return m_pullPercent; }
@@ -93,9 +96,11 @@ public:
     bool toastIsError() const { return m_toastIsError; }
     bool altHeld() const { return m_altHeld; }
     bool startupOpenNew() const { return m_startupOpenNew; }
+    bool startupOpenTemplates() const { return m_startupOpenTemplates; }
     QString startupVmName() const { return m_startupVmName; }
     QString startupTab() const { return m_startupTab; }
-    void setStartupOptions(bool openNew, const QString& vmName, const QString& tab);
+    void setStartupOptions(bool openNew, const QString& vmName, const QString& tab, bool openTemplates = false);
+    void setLocalDaemonAutoStartCommand(const QString& program, const QStringList& args);
     void seedPreviewState(const QVariantMap& hostInfo, const QVariantList& vms, const QString& selectedVmName = QString());
     bool eventFilter(QObject* watched, QEvent* event) override;
 
@@ -135,6 +140,8 @@ public:
 
     // Images / Templates
     Q_INVOKABLE void pullImage(const QString& url = QStringLiteral("omarchy-cloud"));
+    Q_INVOKABLE void checkImageUpdate(bool refresh = false);
+    Q_INVOKABLE void pullImageUpdate();
     Q_INVOKABLE void deleteImage(const QString& name);
 
     // Defaults & Pool
@@ -145,6 +152,7 @@ public:
     Q_INVOKABLE void copyToClipboard(const QString& text);
     Q_INVOKABLE void clearToast();
     Q_INVOKABLE void consumeStartupOpenNew();
+    Q_INVOKABLE void consumeStartupOpenTemplates();
     Q_INVOKABLE void consumeStartupTab();
     Q_INVOKABLE QString sshCommandForVm(const QVariantMap& vm) const;
     Q_INVOKABLE QString gliffCommandForVm(const QVariantMap& vm) const;
@@ -162,6 +170,7 @@ signals:
     void selectedVmChanged();
     void snapshotsChanged();
     void imagesChanged();
+    void imageUpdateChanged();
     void pullChanged();
     void presetsChanged();
     void recipesChanged();
@@ -179,7 +188,13 @@ private:
     void fetchHostInfo(quint64 gen);
     void fetchVms(quint64 gen);
     void fetchImages(quint64 gen);
+    void fetchImageUpdate(quint64 gen, bool refresh);
     void fetchPulls(quint64 gen);
+    void startImagePullRequest(const QString& endpoint,
+                               const QJsonObject& body,
+                               const QString& initialName,
+                               const QString& errorPrefix);
+    void tryAutoStartLocalDaemon(quint64 gen);
     void fetchPresets(quint64 gen);
     void fetchRecipes(quint64 gen);
     void fetchPool(quint64 gen);
@@ -225,6 +240,7 @@ private:
     QString m_selectedVmName;
     QVariantList m_snapshots;
     QVariantList m_images;
+    QVariantMap m_imageUpdate;
     bool m_pullActive = false;
     QString m_pullJobId;
     QString m_pullName;
@@ -245,8 +261,19 @@ private:
     bool m_toastIsError = false;
     bool m_altHeld = false;
     bool m_startupOpenNew = false;
+    bool m_startupOpenTemplates = false;
     QString m_startupVmName;
     QString m_startupTab;
+
+    bool m_localDaemonStartAttempted = false;
+    bool m_localDaemonStartInFlight = false;
+    QString m_daemonStartProgram = QStringLiteral("systemctl");
+    QStringList m_daemonStartArgs = {
+        QStringLiteral("--user"),
+        QStringLiteral("enable"),
+        QStringLiteral("--now"),
+        QStringLiteral("omamox.service"),
+    };
 
     // Must be last so in-flight requests are aborted before controller state is destroyed.
     ApiClient m_api;

@@ -1,8 +1,10 @@
 #include "api_client.h"
 #include "host_store.h"
+#include "omamox_controller.h"
 #include "theme_manager.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -243,6 +245,99 @@ private slots:
         }
         QCoreApplication::processEvents();
         QVERIFY(!callbackFired);
+    }
+
+    void controllerAutoStartsLocalDaemonOnceAndChecksImageUpdates() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString runDir = tmp.filePath(QStringLiteral("run"));
+        QVERIFY(QDir().mkpath(runDir));
+        const QString sockPath = QDir(runDir).filePath(QStringLiteral("omamoxd.sock"));
+        const QString markerPath = tmp.filePath(QStringLiteral("started.log"));
+
+        qputenv("OMAMOX_RUNTIME_DIR", runDir.toUtf8());
+        qputenv("OMAMOX_LISTEN", QByteArrayLiteral("127.0.0.1:1"));
+        auto restoreEnv = qScopeGuard([]() {
+            qunsetenv("OMAMOX_RUNTIME_DIR");
+            qunsetenv("OMAMOX_LISTEN");
+        });
+
+        // Write a tiny fake systemctl script that records invocations
+        const QString fakeScript = tmp.filePath(QStringLiteral("fake-systemctl.sh"));
+        {
+            QFile f(fakeScript);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("#!/bin/sh\necho started >> \"$1\"\nexit 0\n");
+            f.close();
+            QVERIFY(QFile::setPermissions(fakeScript, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+
+        OmamoxController controller(tmp.filePath(QStringLiteral("hosts.json")), /*autoStartPolling=*/false);
+        controller.setLocalDaemonAutoStartCommand(fakeScript, {markerPath});
+
+        // 1. First refresh fails to reach local daemon -> triggers async auto-start script once
+        controller.refreshAll();
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(markerPath), 3000);
+
+        // Start a mock local Unix socket daemon responding to /api/v1/host, /api/v1/images/updates, and POST /api/v1/images/update
+        QLocalServer server;
+        QVERIFY(server.listen(sockPath));
+        bool sawUpdatePost = false;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            QLocalSocket* conn = server.nextPendingConnection();
+            auto buf = std::make_shared<QByteArray>();
+            QObject::connect(conn, &QLocalSocket::readyRead, conn, [conn, buf, &sawUpdatePost]() {
+                buf->append(conn->readAll());
+                const qsizetype hdrEnd = buf->indexOf("\r\n\r\n");
+                if (hdrEnd < 0) return;
+                const QByteArray firstLine = buf->left(buf->indexOf("\r\n"));
+                QByteArray body = "{}";
+                int code = 200;
+                if (firstLine.startsWith("GET /api/v1/host ")) {
+                    body = "{\"hostname\":\"local-auto\",\"cpu_cores\":4}";
+                } else if (firstLine.startsWith("GET /api/v1/images/pulls")) {
+                    body = sawUpdatePost
+                        ? "[{\"id\":\"pull-1\",\"name\":\"omarchy-cloud-2026.12.28.559\",\"status\":\"running\",\"percent\":15}]"
+                        : "[]";
+                } else if (firstLine.startsWith("GET /api/v1/images/updates")) {
+                    body = "{\"available\":true,\"current_name\":\"omarchy-cloud-2026.12.27.558\",\"latest_version\":\"2026.12.28.559\",\"latest_name\":\"omarchy-cloud-2026.12.28.559\",\"size_bytes\":2575237120,\"url\":\"https://nightly.omarchy.org/cloud-edge/latest.qcow2\"}";
+                } else if (firstLine.startsWith("POST /api/v1/images/update ")) {
+                    sawUpdatePost = true;
+                    code = 202;
+                    body = "{\"id\":\"pull-1\",\"name\":\"omarchy-cloud-2026.12.28.559\",\"status\":\"running\",\"percent\":10}";
+                } else if (firstLine.startsWith("GET /api/v1/vms") || firstLine.startsWith("GET /api/v1/images") || firstLine.startsWith("GET /api/v1/presets") || firstLine.startsWith("GET /api/v1/recipes")) {
+                    body = "[]";
+                }
+                const QByteArray resp =
+                    "HTTP/1.1 " + QByteArray::number(code) + " OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                    "Connection: close\r\n\r\n" + body;
+                conn->write(resp);
+                conn->flush();
+                conn->disconnectFromServer();
+            });
+        });
+
+        // 2. Controller re-polls automatically once fake-systemctl exits and becomes connected + loads imageUpdate
+        QTRY_VERIFY_WITH_TIMEOUT(controller.connected(), 4000);
+        QCOMPARE(controller.hostInfo().value(QStringLiteral("hostname")).toString(), QStringLiteral("local-auto"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.imageUpdate().value(QStringLiteral("available")).toBool(), 3000);
+        QCOMPARE(controller.imageUpdate().value(QStringLiteral("latest_name")).toString(), QStringLiteral("omarchy-cloud-2026.12.28.559"));
+
+        // Verify auto-start was only invoked once
+        {
+            QFile f(markerPath);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(f.readAll().trimmed().split('\n').size(), 1);
+        }
+
+        // 3. pullImageUpdate posts to /api/v1/images/update and enters active pull state
+        controller.pullImageUpdate();
+        QTRY_VERIFY_WITH_TIMEOUT(sawUpdatePost, 3000);
+        QVERIFY(controller.pullActive());
+        QCOMPARE(controller.pullName(), QStringLiteral("omarchy-cloud-2026.12.28.559"));
     }
 };
 

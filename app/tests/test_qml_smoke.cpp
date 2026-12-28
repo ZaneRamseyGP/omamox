@@ -83,6 +83,13 @@ private slots:
         QVERIFY(detailView->setProperty("agentDrawerOpen", true));
         QCoreApplication::processEvents();
         QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings after opening AgentChatDrawer");
+
+        // Verify --templates startup option navigates to TemplatesView cleanly
+        controller.setStartupOptions(false, QString(), QString(), /*openTemplates=*/true);
+        QCoreApplication::processEvents();
+        QCOMPARE(win->property("currentSection").toString(), QStringLiteral("templates"));
+        QVERIFY(!controller.startupOpenTemplates());
+        QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings in TemplatesView");
     }
 };
 
