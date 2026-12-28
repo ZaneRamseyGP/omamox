@@ -73,6 +73,7 @@ signals:
     void appearanceChanged();
     void runningChanged();
     void sessionExited(int exitCode);
+    void reconnectRequested();
 
 protected:
     bool event(QEvent* ev) override;
@@ -90,6 +91,7 @@ protected:
 private:
     void updateMetricsAndResize();
     void syncThemeToVt();
+    void writeClipboardText(const QString& text);
     QPoint pixelToCell(const QPointF& pos) const;
 
     VtTerminal m_vt;

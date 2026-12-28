@@ -216,17 +216,19 @@ void TerminalItem::copySelection() {
     }
 }
 
-void TerminalItem::pasteClipboard() {
-    if (!m_pty.isRunning()) return;
-    auto* cb = QGuiApplication::clipboard();
-    if (!cb) return;
-    const QString text = cb->text();
-    if (text.isEmpty()) return;
+void TerminalItem::writeClipboardText(const QString& text) {
+    if (!m_pty.isRunning() || text.isEmpty()) return;
     const QByteArray encoded = m_vt.encodePaste(text);
     if (!encoded.isEmpty()) {
         m_vt.scrollToBottom();
         m_pty.write(encoded);
     }
+}
+
+void TerminalItem::pasteClipboard() {
+    auto* cb = QGuiApplication::clipboard();
+    if (!cb) return;
+    writeClipboardText(cb->text());
 }
 
 void TerminalItem::zoomIn() {
@@ -285,6 +287,16 @@ void TerminalItem::keyPressEvent(QKeyEvent* ev) {
             return;
         }
     }
+    if (ctrl && !shift && !alt && ev->key() == Qt::Key_Insert) {
+        copySelection();
+        ev->accept();
+        return;
+    }
+    if (shift && !ctrl && !alt && ev->key() == Qt::Key_Insert) {
+        pasteClipboard();
+        ev->accept();
+        return;
+    }
 
     if (ctrl && !alt) {
         if (ev->key() == Qt::Key_Plus || ev->key() == Qt::Key_Equal) {
@@ -320,6 +332,11 @@ void TerminalItem::keyPressEvent(QKeyEvent* ev) {
     }
 
     if (!m_pty.isRunning()) {
+        if (!ctrl && !alt && !shift && (ev->key() == Qt::Key_Return || ev->key() == Qt::Key_Enter)) {
+            emit reconnectRequested();
+            ev->accept();
+            return;
+        }
         ev->ignore();
         return;
     }
@@ -384,7 +401,11 @@ void TerminalItem::mousePressEvent(QMouseEvent* ev) {
         return;
     }
     if (ev->button() == Qt::MiddleButton) {
-        pasteClipboard();
+        if (auto* cb = QGuiApplication::clipboard()) {
+            QString text = cb->supportsSelection() ? cb->text(QClipboard::Selection) : QString();
+            if (text.isEmpty()) text = cb->text(QClipboard::Clipboard);
+            writeClipboardText(text);
+        }
         ev->accept();
         return;
     }
@@ -417,11 +438,56 @@ void TerminalItem::mouseDoubleClickEvent(QMouseEvent* ev) {
     if (ev->button() == Qt::LeftButton) {
         forceActiveFocus();
         const QPoint cell = pixelToCell(ev->position());
-        // Select whole row segment on double click cleanly via viewport coordinates
+        const int maxCol = std::max(0, static_cast<int>(m_vt.cols()) - 1);
+        int startCol = cell.x();
+        int endCol = cell.x();
+
+        // Extract visible row cells to select the word under cursor cleanly
+        if (m_vt.updateRenderState()) {
+            GhosttyRenderStateRowIterator rowIter = m_vt.rowIterator();
+            GhosttyRenderStateRowCells cells = m_vt.rowCells();
+            if (ghostty_render_state_get(m_vt.renderState(), GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &rowIter) == GHOSTTY_SUCCESS) {
+                int r = 0;
+                while (ghostty_render_state_row_iterator_next(rowIter)) {
+                    if (r == cell.y()) {
+                        if (ghostty_render_state_row_get(rowIter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) == GHOSTTY_SUCCESS) {
+                            QVector<QChar> rowChars(maxCol + 1, QLatin1Char(' '));
+                            int c = 0;
+                            uint8_t utf8Buf[32];
+                            while (ghostty_render_state_row_cells_next(cells) && c <= maxCol) {
+                                GhosttyBuffer gBuf{utf8Buf, sizeof(utf8Buf), 0};
+                                if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &gBuf) == GHOSTTY_SUCCESS && gBuf.len > 0) {
+                                    const QString g = QString::fromUtf8(reinterpret_cast<const char*>(utf8Buf), static_cast<qsizetype>(gBuf.len));
+                                    if (!g.isEmpty()) rowChars[c] = g.at(0);
+                                }
+                                ++c;
+                            }
+                            auto isWordChar = [](QChar ch) {
+                                return ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('-') ||
+                                       ch == QLatin1Char('.') || ch == QLatin1Char('/') || ch == QLatin1Char(':') ||
+                                       ch == QLatin1Char('~') || ch == QLatin1Char('@');
+                            };
+                            const bool targetWord = isWordChar(rowChars[cell.x()]);
+                            const bool targetSpace = rowChars[cell.x()].isSpace();
+                            auto matches = [&](QChar ch) {
+                                if (targetWord) return isWordChar(ch);
+                                if (targetSpace) return ch.isSpace();
+                                return !ch.isSpace() && !isWordChar(ch);
+                            };
+                            while (startCol > 0 && matches(rowChars[startCol - 1])) --startCol;
+                            while (endCol < maxCol && matches(rowChars[endCol + 1])) ++endCol;
+                        }
+                        break;
+                    }
+                    ++r;
+                }
+            }
+            m_vt.cleanRenderState();
+        }
+
         m_vt.setViewportSelection(
-            0, static_cast<uint32_t>(cell.y()),
-            static_cast<uint16_t>(std::max(0, static_cast<int>(m_vt.cols()) - 1)),
-            static_cast<uint32_t>(cell.y()));
+            static_cast<uint16_t>(startCol), static_cast<uint32_t>(cell.y()),
+            static_cast<uint16_t>(endCol), static_cast<uint32_t>(cell.y()));
         update();
         ev->accept();
         return;

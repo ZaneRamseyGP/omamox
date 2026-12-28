@@ -82,7 +82,11 @@ private slots:
         QVERIFY(detailView != nullptr);
         QVERIFY(detailView->setProperty("agentDrawerOpen", true));
         QCoreApplication::processEvents();
-        QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings after opening AgentChatDrawer");
+        QVERIFY(detailView->setProperty("activeTab", 1));
+        QCoreApplication::processEvents();
+        QVERIFY(detailView->setProperty("activeTab", 0));
+        QCoreApplication::processEvents();
+        QVERIFY2(warnings.isEmpty(), "Expected zero QML warnings after opening AgentChatDrawer and switching tabs");
     }
 };
 

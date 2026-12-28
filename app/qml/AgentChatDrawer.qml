@@ -6,9 +6,22 @@ Rectangle {
     id: drawer
 
     property string vmName: ""
+    property var expandedThinkingIds: ({})
     signal closeRequested()
 
     readonly property string displayVmName: vmName.length > 0 ? vmName : (AgentChat.activeVmName || "VM")
+    readonly property bool busyOnOtherVm: AgentChat.busy && AgentChat.busyVmName.length > 0 && AgentChat.busyVmName !== displayVmName
+    readonly property string footerStatusText: busyOnOtherVm
+        ? ("Running on " + AgentChat.busyVmName + "…")
+        : AgentChat.statusText
+
+    onVmNameChanged: expandedThinkingIds = ({})
+
+    function toggleThinking(msgId) {
+        var next = Object.assign({}, expandedThinkingIds)
+        next[msgId] = !next[msgId]
+        expandedThinkingIds = next
+    }
 
     readonly property var starterPrompts: [
         {
@@ -108,9 +121,12 @@ Rectangle {
                     variant: "ghost"
                     muted: true
                     compact: true
-                    enabled: AgentChat.messages.length > 0 && !AgentChat.busy
+                    enabled: AgentChat.messages.length > 0 && (!AgentChat.busy || drawer.busyOnOtherVm)
                     tip: "Clear conversation"
-                    onClicked: AgentChat.clearSession()
+                    onClicked: {
+                        drawer.expandedThinkingIds = ({})
+                        AgentChat.clearSession()
+                    }
                 }
 
                 OmButton {
@@ -269,7 +285,7 @@ Rectangle {
                     readonly property string thinkingText: modelData.thinking || ""
                     readonly property var activities: modelData.activities || []
                     readonly property bool isStreaming: modelData.streaming === true
-                    property bool thinkingExpanded: false
+                    readonly property bool thinkingExpanded: drawer.expandedThinkingIds[modelData.id] === true
 
                     width: msgList.width - msgList.leftMargin - msgList.rightMargin
                     implicitHeight: msgCol.implicitHeight
@@ -359,7 +375,7 @@ Rectangle {
                                     Layout.preferredWidth: thinkToggleRow.implicitWidth
                                     Layout.preferredHeight: 20
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: msgDelegate.thinkingExpanded = !msgDelegate.thinkingExpanded
+                                    onClicked: drawer.toggleThinking(msgDelegate.modelData.id)
 
                                     RowLayout {
                                         id: thinkToggleRow
@@ -521,7 +537,7 @@ Rectangle {
             spacing: 6
 
             RowLayout {
-                visible: AgentChat.busy && AgentChat.statusText.length > 0
+                visible: AgentChat.busy && drawer.footerStatusText.length > 0
                 Layout.fillWidth: true
                 Layout.leftMargin: 2
                 spacing: 6
@@ -538,7 +554,7 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    text: AgentChat.statusText
+                    text: drawer.footerStatusText
                     font.family: Theme.monoFont
                     font.pixelSize: 11
                     color: Theme.muted
@@ -628,7 +644,7 @@ Rectangle {
                             text: "Stop"
                             destructive: true
                             compact: true
-                            tip: "Stop agent"
+                            tip: drawer.busyOnOtherVm ? ("Stop agent on " + AgentChat.busyVmName) : "Stop agent"
                             onClicked: AgentChat.stop()
                         }
                     }

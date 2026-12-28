@@ -178,6 +178,7 @@ QString buildVmContextPrompt(const QVariantMap& vmMap, const QVariantMap& hostMa
             "- %2 screenshot %1\n"
             "- %2 click %1 <x> <y> / %2 mouse %1 ...\n"
             "- %2 type %1 <text> / %2 send-key %1 <keys...>\n"
+            "- %2 file read|write %1 <guest-path>\n"
             "- %2 wait %1 [--for agent|running|ssh]\n"
             "- %2 snap create|restore|ls %1 [name]\n"
             "- %2 record start|stop|status %1\n"
@@ -286,7 +287,14 @@ void emitSnapshotText(StreamParseState& state, const QString& kind, const QStrin
     const QString key = kind + QLatin1Char(':') + id;
     const QString prev = state.snapshots.value(key);
     QString delta;
-    if (fullText.startsWith(prev)) {
+    if (prev.isEmpty()) {
+        if (kind == QLatin1String("thinking")) {
+            state.needThinkingBreak = !state.thinking.isEmpty();
+        } else {
+            state.needTextBreak = !state.text.isEmpty();
+        }
+        delta = fullText;
+    } else if (fullText.startsWith(prev)) {
         delta = fullText.mid(prev.size());
     } else if (fullText != prev) {
         if (kind == QLatin1String("thinking")) {
@@ -352,16 +360,17 @@ AgentChatController::AgentChatController(bool autoDiscover, QObject* parent)
 }
 
 AgentChatController::~AgentChatController() {
-    if (m_process) {
-        m_process->disconnect(this);
-        if (m_process->state() != QProcess::NotRunning) {
-            m_process->terminate();
-            if (!m_process->waitForFinished(500)) {
-                m_process->kill();
-                m_process->waitForFinished(500);
+    m_process = nullptr;
+    const QList<QProcess*> procs = findChildren<QProcess*>();
+    for (QProcess* proc : procs) {
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->terminate();
+            if (!proc->waitForFinished(300)) {
+                proc->kill();
+                proc->waitForFinished(300);
             }
         }
-        m_process = nullptr;
     }
     cleanupTempMcpConfig();
 }
@@ -884,6 +893,13 @@ QVariantList AgentChatController::messages() const {
     return it == m_sessions.constEnd() ? QVariantList{} : it->messages;
 }
 
+QString AgentChatController::statusText() const {
+    if (m_busy && !m_activeRunVmKey.isEmpty() && m_activeRunVmKey != m_activeVmKey) {
+        return QString();
+    }
+    return m_statusText;
+}
+
 void AgentChatController::setActiveVm(const QVariantMap& vmMap, const QVariantMap& hostMap) {
     const QString nextKey = vmKeyFor(vmMap, hostMap);
     const QString prevName = activeVmName();
@@ -892,6 +908,7 @@ void AgentChatController::setActiveVm(const QVariantMap& vmMap, const QVariantMa
     if (nextKey != m_activeVmKey) {
         m_activeVmKey = nextKey;
         emit messagesChanged();
+        emit statusTextChanged();
         emit activeVmChanged();
     } else if (activeVmName() != prevName) {
         emit activeVmChanged();
@@ -923,8 +940,27 @@ void AgentChatController::clearSession() {
         stop();
     }
     m_sessions.remove(m_activeVmKey);
-    setStatusText(QString());
+    if (!m_busy || m_activeRunVmKey == m_activeVmKey) {
+        setStatusText(QString());
+    }
     emit messagesChanged();
+}
+
+void AgentChatController::clearSessionForVm(const QString& vmName) {
+    const QString clean = vmName.trimmed();
+    if (clean.isEmpty()) return;
+    QVariantMap vm;
+    vm.insert(QStringLiteral("name"), clean);
+    const QString key = vmKeyFor(vm, m_activeHost);
+    if (key.isEmpty()) return;
+    if (m_busy && m_activeRunVmKey == key) {
+        stop();
+    }
+    const bool removed = m_sessions.remove(key) > 0;
+    if (key == m_activeVmKey && removed) {
+        setStatusText(QString());
+        emit messagesChanged();
+    }
 }
 
 void AgentChatController::setStatusText(const QString& status) {
@@ -1010,6 +1046,7 @@ AgentCommandSpec AgentChatController::buildCommand(const QString& agentId,
         const QStringList mcpArgs = omamoxMcpArgs(vmName, hostMap);
         spec.args << QStringLiteral("exec")
                   << QStringLiteral("--dangerously-bypass-approvals-and-sandbox")
+                  << QStringLiteral("--skip-git-repo-check")
                   << QStringLiteral("--json")
                   << QStringLiteral("-c") << QStringLiteral("mcp_servers.omamox.command=%1").arg(tomlEscapeString(omamoxBin))
                   << QStringLiteral("-c") << QStringLiteral("mcp_servers.omamox.args=%1").arg(tomlStringArray(mcpArgs));
@@ -1129,6 +1166,7 @@ void AgentChatController::sendMessage(const QString& text) {
     session.messages.append(assistantMsg);
 
     m_activeRunVmKey = m_activeVmKey;
+    m_activeRunVmName = activeVmName();
     m_activeAssistantIndex = session.messages.size() - 1;
     m_streamState = StreamParseState{};
     m_streamState.sessionId = session.sessionId;
@@ -1274,6 +1312,7 @@ void AgentChatController::stop() {
     ++m_runGeneration;
     m_stopping = true;
     if (m_process && m_process->state() != QProcess::NotRunning) {
+        setStatusText(QStringLiteral("Stopping…"));
         QProcess* proc = m_process;
         proc->terminate();
         QTimer::singleShot(1500, proc, [proc]() {
@@ -1366,7 +1405,9 @@ void AgentChatController::syncStreamStateToMessage() {
 
 void AgentChatController::finishActiveRun(bool failed, const QString& errorMessage) {
     cleanupTempMcpConfig();
-    finishRunningActivities(m_streamState, failed ? QStringLiteral("error") : QStringLiteral("done"));
+    const bool cancelled = m_stopping && !failed;
+    finishRunningActivities(m_streamState, (failed || cancelled) ? QStringLiteral("error") : QStringLiteral("done"));
+    m_activeRunVmName.clear();
     setBusy(false);
 
     auto it = m_sessions.find(m_activeRunVmKey);
@@ -1380,7 +1421,10 @@ void AgentChatController::finishActiveRun(bool failed, const QString& errorMessa
         msg.insert(QStringLiteral("activities"), activitiesToVariant(m_streamState.activities));
         msg.insert(QStringLiteral("streaming"), false);
 
-        if (failed && m_streamState.text.trimmed().isEmpty() && m_streamState.activities.isEmpty()) {
+        if (cancelled && m_streamState.text.trimmed().isEmpty() &&
+            m_streamState.thinking.trimmed().isEmpty() && m_streamState.activities.isEmpty()) {
+            it->messages.removeAt(m_activeAssistantIndex);
+        } else if (failed && m_streamState.text.trimmed().isEmpty() && m_streamState.activities.isEmpty()) {
             msg.insert(QStringLiteral("role"), QStringLiteral("error"));
             msg.insert(QStringLiteral("text"), errorMessage.isEmpty() ? QStringLiteral("Agent request failed") : errorMessage);
             it->messages[m_activeAssistantIndex] = msg;
@@ -1403,6 +1447,7 @@ void AgentChatController::finishActiveRun(bool failed, const QString& errorMessa
     }
 
     setStatusText(QString());
+    m_activeRunVmKey.clear();
     m_activeAssistantIndex = -1;
     m_stopping = false;
 }
