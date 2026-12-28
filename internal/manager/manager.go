@@ -155,7 +155,7 @@ type Manager struct {
 	ops    backendOps
 
 	catMu         sync.Mutex // short catalog lock for name/port/MAC/image reservations & ref checks
-	pendingVMs    map[string]struct{}
+	pendingVMs    map[string]int // vm name -> reserved MemoryMB (0 for pool standbys)
 	pendingPorts  map[int]struct{}
 	pendingMACs   map[string]struct{}
 	pendingImages map[string]struct{}
@@ -235,7 +235,7 @@ func newWithOps(cfg config.Config, ops backendOps) (*Manager, error) {
 		store:            st,
 		sshKey:           kp,
 		ops:              ops,
-		pendingVMs:       make(map[string]struct{}),
+		pendingVMs:       make(map[string]int),
 		pendingPorts:     make(map[int]struct{}),
 		pendingMACs:      make(map[string]struct{}),
 		pendingImages:    make(map[string]struct{}),
@@ -1603,7 +1603,7 @@ func (m *Manager) createVM(spec validatedCreateSpec) (*model.VM, error) {
 	}
 
 	macAddr := m.allocateMACAddressLocked()
-	m.pendingVMs[name] = struct{}{}
+	m.pendingVMs[name] = spec.memMB
 	for _, p := range reservedPorts {
 		m.pendingPorts[p] = struct{}{}
 	}
@@ -2535,7 +2535,7 @@ func (m *Manager) cloneVM(src string, req model.CloneVMRequest) (*model.VM, erro
 		sshPort = p
 	}
 	macAddr := m.allocateMACAddressLocked()
-	m.pendingVMs[dstName] = struct{}{}
+	m.pendingVMs[dstName] = srcVM.MemoryMB
 	if sshPort > 0 {
 		m.pendingPorts[sshPort] = struct{}{}
 	}
@@ -3343,14 +3343,22 @@ func (m *Manager) checkCreateQuotasLocked(addMemMB int) error {
 		vmCount++
 		allocatedMemMB += v.MemoryMB
 	}
-	if defaults.MaxVMs > 0 && vmCount+len(m.pendingVMs) >= defaults.MaxVMs {
-		return fmt.Errorf("%w: host VM limit reached (%d/%d max_vms)", ErrConflict, vmCount+len(m.pendingVMs), defaults.MaxVMs)
+	var pendingCount int
+	var pendingMemMB int
+	for _, mem := range m.pendingVMs {
+		if mem > 0 {
+			pendingCount++
+			pendingMemMB += mem
+		}
+	}
+	if defaults.MaxVMs > 0 && vmCount+pendingCount >= defaults.MaxVMs {
+		return fmt.Errorf("%w: host VM limit reached (%d/%d max_vms)", ErrConflict, vmCount+pendingCount, defaults.MaxVMs)
 	}
 	if defaults.HostMemReserveMB > 0 && m.ops.hostMemTotalMB != nil {
 		hostMemMB := int(m.ops.hostMemTotalMB())
-		if hostMemMB > 0 && allocatedMemMB+addMemMB > hostMemMB-defaults.HostMemReserveMB {
+		if hostMemMB > 0 && allocatedMemMB+pendingMemMB+addMemMB > hostMemMB-defaults.HostMemReserveMB {
 			return fmt.Errorf("%w: insufficient host memory (%d MiB allocated + %d MiB requested exceeds host %d MiB minus %d MiB reserve)",
-				ErrConflict, allocatedMemMB, addMemMB, hostMemMB, defaults.HostMemReserveMB)
+				ErrConflict, allocatedMemMB+pendingMemMB, addMemMB, hostMemMB, defaults.HostMemReserveMB)
 		}
 	}
 	return m.checkHostDiskReserve()

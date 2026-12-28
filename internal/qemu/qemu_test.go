@@ -2108,14 +2108,18 @@ func TestBuildIsolatedLaunchCommandAndFailClosed(t *testing.T) {
 	hostIPs := []string{"203.0.113.10/29", "203.0.113.11/29", "2001:db8:abcd::5/64", "127.0.0.1", "not-an-ip"}
 
 	// Non-root mode MUST fail closed (systemd user managers ignore IPAddressDeny)
-	if _, _, err := BuildIsolatedLaunchCommand(vm, "/usr/bin/qemu-system-x86_64", qemuArgs, hostIPs, false); err == nil || !strings.Contains(err.Error(), "root") {
-		t.Fatalf("expected non-root BuildIsolatedLaunchCommand to fail closed, got %v", err)
+	if _, _, err := BuildHardenedIsolatedLaunchCommand(vm, "/usr/bin/qemu-system-x86_64", qemuArgs, hostIPs, IsolatedLaunchOptions{IsRoot: false, User: "omx-dev-iso"}); err == nil || !strings.Contains(err.Error(), "root") {
+		t.Fatalf("expected non-root BuildHardenedIsolatedLaunchCommand to fail closed, got %v", err)
 	}
 
-	// Root mode emits system systemd-run scope without --user, denying base CIDRs + on-link subnets
-	bin, rootArgs, err := BuildIsolatedLaunchCommand(vm, "/usr/bin/qemu-system-x86_64", qemuArgs, hostIPs, true)
+	// Root mode emits hardened system systemd-run service without --user, denying base CIDRs + on-link subnets
+	bin, rootArgs, err := BuildHardenedIsolatedLaunchCommand(vm, "/usr/bin/qemu-system-x86_64", qemuArgs, hostIPs, IsolatedLaunchOptions{
+		IsRoot:   true,
+		UnitName: "omamox-vm-dev-iso.service",
+		User:     "omx-dev-iso",
+	})
 	if err != nil {
-		t.Fatalf("BuildIsolatedLaunchCommand(root): %v", err)
+		t.Fatalf("BuildHardenedIsolatedLaunchCommand(root): %v", err)
 	}
 	if bin != "systemd-run" {
 		t.Fatalf("bin = %q, want systemd-run", bin)
@@ -2123,8 +2127,8 @@ func TestBuildIsolatedLaunchCommandAndFailClosed(t *testing.T) {
 	if slices.Contains(rootArgs, "--user") {
 		t.Fatalf("root isolated launch must omit --user: %v", rootArgs)
 	}
-	if !slices.Contains(rootArgs, "--scope") || !slices.Contains(rootArgs, "--collect") {
-		t.Fatalf("expected --scope --collect in %v", rootArgs)
+	if !slices.Contains(rootArgs, "--collect") {
+		t.Fatalf("expected --collect in %v", rootArgs)
 	}
 	joined := strings.Join(rootArgs, " ")
 	for _, want := range []string{
@@ -2146,7 +2150,7 @@ func TestBuildIsolatedLaunchCommandAndFailClosed(t *testing.T) {
 		"-- /usr/bin/qemu-system-x86_64 -name omamox-dev-iso -m 2048M",
 	} {
 		if !strings.Contains(joined, want) {
-			t.Fatalf("BuildIsolatedLaunchCommand missing %q in:\n%s", want, joined)
+			t.Fatalf("BuildHardenedIsolatedLaunchCommand missing %q in:\n%s", want, joined)
 		}
 	}
 	if strings.Count(joined, "203.0.113.8/29") != 1 {

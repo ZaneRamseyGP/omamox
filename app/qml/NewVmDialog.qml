@@ -15,7 +15,17 @@ OmDialog {
     readonly property bool disposableMode: App.altHeld
     readonly property var sources: sourceKind === "iso" ? App.installerIsos : App.baseTemplates
     readonly property bool hasSelectedSource: sources.length > 0 && sourceCombo.currentIndex >= 0 && sourceCombo.currentIndex < sources.length
+    readonly property bool hasHostSizingDefault: (App.defaults.default_vcpus || 0) > 0
+                                                 || (App.defaults.default_memory_mb || 0) > 0
+                                                 || (App.defaults.default_disk_gb || 0) > 0
     readonly property string presetSummary: {
+        if (selectedPreset === "" && hasHostSizingDefault) {
+            var v = App.defaults.default_vcpus || 2
+            var m = App.defaults.default_memory_mb || 2048
+            var d = App.defaults.default_disk_gb || 20
+            var gb = (m % 1024 === 0) ? (m / 1024) : (m / 1024).toFixed(1)
+            return v + " vCPU · " + gb + " GB · " + d + " GB disk (host default)"
+        }
         for (var i = 0; i < App.presets.length; ++i) {
             var preset = App.presets[i]
             if (preset.name === selectedPreset) {
@@ -71,12 +81,13 @@ OmDialog {
         isolateCheck.checked = App.defaults.isolate_network === true
         pureTsCheck.checked = App.defaults.pure_tailscale_ssh === true
         noAcceptRoutesCheck.checked = App.defaults.tailscale_accept_routes === false
+        headlessCheck.checked = App.defaults.headless === true
         tsKeyField.text = ""
         cloudInitArea.text = App.defaults.default_cloud_init || ""
 
         sourceKind = (preselectedKind === "iso") ? "iso" : "base"
         selectedMode = "tiny"
-        selectedPreset = "small"
+        selectedPreset = hasHostSizingDefault ? "" : "small"
 
         sourceCombo.currentIndex = 0
         if (preselectedImage && preselectedImage.length > 0) {
@@ -158,6 +169,7 @@ OmDialog {
             isolateNetwork: isolateCheck.checked,
             pureTailscaleSsh: pureTsCheck.checked,
             tailscaleAcceptRoutes: !noAcceptRoutesCheck.checked,
+            headless: selectedMode === "tiny" && headlessCheck.checked,
             tailscaleAuthKey: tsKeyField.text.trim(),
             cloudInit: cloudInitArea.text,
             portForwards: selectedRecipePorts
@@ -283,7 +295,12 @@ OmDialog {
                         { value: "full", label: "Full" }
                     ]
                     value: dlg.selectedMode
-                    onActivated: function(mode) { dlg.selectedMode = mode }
+                    onActivated: function(mode) {
+                        dlg.selectedMode = mode
+                        if (mode === "full") {
+                            headlessCheck.checked = false
+                        }
+                    }
                 }
             }
 
@@ -294,7 +311,13 @@ OmDialog {
                 OmSegmentedControl {
                     Layout.fillWidth: true
                     fill: true
-                    model: [
+                    model: dlg.hasHostSizingDefault ? [
+                        { value: "", label: "Default" },
+                        { value: "nano", label: "Nano" },
+                        { value: "small", label: "Small" },
+                        { value: "medium", label: "Medium" },
+                        { value: "large", label: "Large" }
+                    ] : [
                         { value: "nano", label: "Nano" },
                         { value: "small", label: "Small" },
                         { value: "medium", label: "Medium" },
@@ -450,6 +473,12 @@ OmDialog {
                         id: uefiCheck
                         text: "UEFI firmware (OVMF)"
                         checked: true
+                    }
+
+                    OmCheckBox {
+                        id: headlessCheck
+                        text: "Headless (no virtual display / VNC)"
+                        enabled: dlg.selectedMode === "tiny"
                     }
 
                     OmCheckBox {

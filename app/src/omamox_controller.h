@@ -125,7 +125,11 @@ public:
 
     // Snapshots
     Q_INVOKABLE void refreshSnapshots(const QString& vmName);
-    Q_INVOKABLE void createSnapshot(const QString& vmName, const QString& snapName);
+    Q_INVOKABLE void createSnapshot(const QString& vmName,
+                                    const QString& snapName,
+                                    bool diskOnly = false,
+                                    int keep = 0);
+    Q_INVOKABLE void pruneSnapshots(const QString& vmName, int keep);
     Q_INVOKABLE void restoreSnapshot(const QString& vmName, const QString& snapName);
     Q_INVOKABLE void deleteSnapshot(const QString& vmName, const QString& snapName);
 

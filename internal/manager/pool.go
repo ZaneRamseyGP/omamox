@@ -499,7 +499,7 @@ func (m *Manager) spawnStandby(cfg model.PoolConfig, baseImg *model.Image) (stri
 			return "", err
 		}
 		mac := m.allocateMACAddressLocked()
-		m.pendingVMs[cand] = struct{}{}
+		m.pendingVMs[cand] = 0
 		m.pendingPorts[port] = struct{}{}
 		m.pendingMACs[mac] = struct{}{}
 		m.catMu.Unlock()

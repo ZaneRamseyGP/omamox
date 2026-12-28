@@ -653,7 +653,13 @@ void OmamoxController::createVm(const QVariantMap& params) {
     const QString mode = params.value(QStringLiteral("mode"), QStringLiteral("tiny")).toString();
     payload.insert(QStringLiteral("mode"), mode);
     payload.insert(QStringLiteral("tiny_mode"), mode == QLatin1String("tiny"));
-    payload.insert(QStringLiteral("preset"), params.value(QStringLiteral("preset"), QStringLiteral("small")).toString());
+    const QString preset = params.value(QStringLiteral("preset")).toString().trimmed();
+    if (!preset.isEmpty()) {
+        payload.insert(QStringLiteral("preset"), preset);
+    }
+    if (params.contains(QStringLiteral("headless"))) {
+        payload.insert(QStringLiteral("headless"), params.value(QStringLiteral("headless")).toBool());
+    }
 
     if (params.contains(QStringLiteral("uefi"))) {
         payload.insert(QStringLiteral("uefi"), params.value(QStringLiteral("uefi")).toBool());
@@ -959,13 +965,19 @@ void OmamoxController::refreshSnapshots(const QString& vmName) {
     });
 }
 
-void OmamoxController::createSnapshot(const QString& vmName, const QString& snapName) {
-    const QString busyLabel = QStringLiteral("Creating snapshot…");
+void OmamoxController::createSnapshot(const QString& vmName, const QString& snapName, bool diskOnly, int keep) {
+    const QString busyLabel = diskOnly ? QStringLiteral("Creating disk snapshot…") : QStringLiteral("Creating snapshot…");
     beginBusy(busyLabel);
     const quint64 gen = m_generation;
     QJsonObject body;
     if (!snapName.trimmed().isEmpty()) {
         body.insert(QStringLiteral("name"), snapName.trimmed());
+    }
+    if (diskOnly) {
+        body.insert(QStringLiteral("disk_only"), true);
+    }
+    if (keep > 0) {
+        body.insert(QStringLiteral("keep"), keep);
     }
     m_api.postJson(QStringLiteral("/api/v1/vms/%1/snapshots").arg(urlEncodeSegment(vmName)), body, [this, gen, vmName, busyLabel](const ApiResponse& resp) {
         if (gen != m_generation) return;
@@ -976,6 +988,31 @@ void OmamoxController::createSnapshot(const QString& vmName, const QString& snap
         }
         const QString created = resp.json.object().value(QStringLiteral("name")).toString();
         showToast(QStringLiteral("Created snapshot %1").arg(created));
+        refreshSnapshots(vmName);
+    }, 60000);
+}
+
+void OmamoxController::pruneSnapshots(const QString& vmName, int keep) {
+    if (keep < 1) {
+        showToast(QStringLiteral("Keep count must be at least 1"), true);
+        return;
+    }
+    const QString busyLabel = QStringLiteral("Pruning snapshots…");
+    beginBusy(busyLabel);
+    const quint64 gen = m_generation;
+    QJsonObject body;
+    body.insert(QStringLiteral("keep"), keep);
+    m_api.postJson(QStringLiteral("/api/v1/vms/%1/snapshots/prune").arg(urlEncodeSegment(vmName)), body, [this, gen, vmName, keep, busyLabel](const ApiResponse& resp) {
+        if (gen != m_generation) return;
+        endBusy(busyLabel);
+        if (!resp.ok()) {
+            showToast(QStringLiteral("Prune snapshots failed: %1").arg(resp.error), true);
+            return;
+        }
+        const int deleted = resp.json.object().value(QStringLiteral("deleted")).toArray().size();
+        showToast(deleted > 0
+                      ? QStringLiteral("Pruned %1 snapshot(s), keeping %2").arg(deleted).arg(keep)
+                      : QStringLiteral("No snapshots to prune (keeping %1)").arg(keep));
         refreshSnapshots(vmName);
     }, 60000);
 }
@@ -1037,6 +1074,25 @@ void OmamoxController::saveDefaults(const QVariantMap& newDefaults) {
     body.insert(QStringLiteral("pure_tailscale_ssh"), newDefaults.value(QStringLiteral("pure_tailscale_ssh")).toBool());
     body.insert(QStringLiteral("tailscale_accept_routes"), newDefaults.value(QStringLiteral("tailscale_accept_routes"), true).toBool());
     body.insert(QStringLiteral("default_cloud_init"), newDefaults.value(QStringLiteral("default_cloud_init")).toString());
+    if (newDefaults.contains(QStringLiteral("headless"))) {
+        body.insert(QStringLiteral("headless"), newDefaults.value(QStringLiteral("headless")).toBool());
+    }
+    if (newDefaults.contains(QStringLiteral("default_auto_start"))) {
+        body.insert(QStringLiteral("default_auto_start"), newDefaults.value(QStringLiteral("default_auto_start")).toBool());
+    }
+    for (const QString& key : {
+             QStringLiteral("default_vcpus"),
+             QStringLiteral("default_memory_mb"),
+             QStringLiteral("default_disk_gb"),
+             QStringLiteral("host_mem_reserve_mb"),
+             QStringLiteral("host_disk_reserve_gb"),
+             QStringLiteral("max_vms"),
+             QStringLiteral("snapshot_keep"),
+         }) {
+        if (newDefaults.contains(key)) {
+            body.insert(key, newDefaults.value(key).toInt());
+        }
+    }
 
     const QString busyLabel = QStringLiteral("Saving hypervisor defaults…");
     beginBusy(busyLabel);
@@ -1179,8 +1235,19 @@ QVariantMap OmamoxController::terminalCommand(const QString& vmName, const QStri
     const QString siblingOmamox = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("omamox"));
     const QString omamoxExe = QFileInfo(siblingOmamox).isExecutable() ? siblingOmamox : QStringLiteral("omamox");
     if (mode == QLatin1String("serial")) {
+        const HostConfig host = m_hostStore.activeHost();
+        QStringList args;
+        if (!host.isLocal && !host.url.trimmed().isEmpty()) {
+            args << QStringLiteral("--addr") << host.url.trimmed();
+            if (!host.token.trimmed().isEmpty()) {
+                args << QStringLiteral("--token") << host.token.trimmed();
+            }
+            args << QStringLiteral("console") << vmName;
+        } else {
+            args << QStringLiteral("ssh") << QStringLiteral("--serial") << vmName;
+        }
         out.insert(QStringLiteral("program"), omamoxExe);
-        out.insert(QStringLiteral("args"), QStringList{QStringLiteral("ssh"), QStringLiteral("--serial"), vmName});
+        out.insert(QStringLiteral("args"), args);
         return out;
     }
 
@@ -1223,8 +1290,10 @@ QVariantMap OmamoxController::desktopSpec(const QString& vmName) const {
     const VmSshTarget t = vmSshTarget(vm);
     const QString osType = vm.value(QStringLiteral("os_type")).toString().toLower();
     const bool isWindows = osType == QLatin1String("windows") || vm.value(QStringLiteral("windows")).toBool();
+    const bool isHeadless = vm.value(QStringLiteral("headless")).toBool();
     const bool isoOnly = !vm.value(QStringLiteral("iso")).toString().isEmpty() && vm.value(QStringLiteral("image")).toString().isEmpty();
-    out.insert(QStringLiteral("preferVnc"), isWindows || isoOnly);
+    out.insert(QStringLiteral("preferVnc"), !isHeadless && (isWindows || isoOnly));
+    out.insert(QStringLiteral("headless"), isHeadless);
 
     // 1. Gliff over SSH (ssh -T ... gliff-server --stdio --headless) when guest can run Hyprland
     if (!isWindows) {
@@ -1268,6 +1337,13 @@ QVariantMap OmamoxController::desktopSpec(const QString& vmName) const {
     }
 
     // 2. QEMU VNC fallback: direct local Unix socket or remote daemon /ws/vnc WebSocket
+    // Pure --headless VMs launch with -vga none -display none and expose no VNC socket.
+    if (isHeadless) {
+        if (out.value(QStringLiteral("gliffProgram")).toString().isEmpty()) {
+            out.insert(QStringLiteral("error"), QStringLiteral("Headless VM (no virtual display — use Terminal or Serial)"));
+        }
+        return out;
+    }
     if (host.isLocal) {
         const QString runtimeName = vm.value(QStringLiteral("runtime_name")).toString().trimmed().isEmpty()
             ? vmName

@@ -330,7 +330,7 @@ func (m *Manager) ImportVM(archivePath, newName string) (*model.VM, error) {
 		sshPort = p
 	}
 	macAddr := m.allocateMACAddressLocked()
-	m.pendingVMs[dstName] = struct{}{}
+	m.pendingVMs[dstName] = memMB
 	if sshPort > 0 {
 		m.pendingPorts[sshPort] = struct{}{}
 	}

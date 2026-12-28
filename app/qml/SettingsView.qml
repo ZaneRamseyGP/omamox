@@ -12,11 +12,25 @@ OmPage {
     property string lastHostId: App.activeHostId
     readonly property int poolTarget: App.pool.target || 0
 
+    function intOrZero(text) {
+        var n = parseInt(String(text || "").trim(), 10)
+        return isNaN(n) || n < 0 ? 0 : n
+    }
+
     function syncDefaultsFromApp() {
         syncingDefaults = true
         isoCheck.checked = App.defaults.isolate_network === true
         pureTsCheck.checked = App.defaults.pure_tailscale_ssh === true
         acceptRoutesCheck.checked = App.defaults.tailscale_accept_routes !== false
+        headlessDefaultCheck.checked = App.defaults.headless === true
+        autoStartDefaultCheck.checked = App.defaults.default_auto_start === true
+        defaultVcpusField.text = (App.defaults.default_vcpus || 0) > 0 ? String(App.defaults.default_vcpus) : ""
+        defaultMemField.text = (App.defaults.default_memory_mb || 0) > 0 ? String(App.defaults.default_memory_mb) : ""
+        defaultDiskField.text = (App.defaults.default_disk_gb || 0) > 0 ? String(App.defaults.default_disk_gb) : ""
+        memReserveField.text = (App.defaults.host_mem_reserve_mb || 0) > 0 ? String(App.defaults.host_mem_reserve_mb) : ""
+        diskReserveField.text = (App.defaults.host_disk_reserve_gb || 0) > 0 ? String(App.defaults.host_disk_reserve_gb) : ""
+        maxVmsField.text = (App.defaults.max_vms || 0) > 0 ? String(App.defaults.max_vms) : ""
+        snapKeepField.text = (App.defaults.snapshot_keep || 0) > 0 ? String(App.defaults.snapshot_keep) : ""
         defaultCloudInitArea.text = App.defaults.default_cloud_init || ""
         defaultsDirty = false
         syncingDefaults = false
@@ -122,6 +136,15 @@ OmPage {
                     isolate_network: isoCheck.checked,
                     pure_tailscale_ssh: pureTsCheck.checked,
                     tailscale_accept_routes: acceptRoutesCheck.checked,
+                    headless: headlessDefaultCheck.checked,
+                    default_auto_start: autoStartDefaultCheck.checked,
+                    default_vcpus: root.intOrZero(defaultVcpusField.text),
+                    default_memory_mb: root.intOrZero(defaultMemField.text),
+                    default_disk_gb: root.intOrZero(defaultDiskField.text),
+                    host_mem_reserve_mb: root.intOrZero(memReserveField.text),
+                    host_disk_reserve_gb: root.intOrZero(diskReserveField.text),
+                    max_vms: root.intOrZero(maxVmsField.text),
+                    snapshot_keep: root.intOrZero(snapKeepField.text),
                     default_cloud_init: defaultCloudInitArea.text
                 })
             }
@@ -152,6 +175,112 @@ OmPage {
             text: "Accept Tailscale subnet routes inside new VMs"
             enabled: App.defaultsSupported
             onToggled: if (!root.syncingDefaults) root.defaultsDirty = true
+        }
+
+        OmCheckBox {
+            id: headlessDefaultCheck
+            text: "Headless by default (no virtual display / VNC)"
+            enabled: App.defaultsSupported
+            onToggled: if (!root.syncingDefaults) root.defaultsDirty = true
+        }
+
+        OmCheckBox {
+            id: autoStartDefaultCheck
+            text: "Auto-start new VMs when the daemon boots"
+            enabled: App.defaultsSupported
+            onToggled: if (!root.syncingDefaults) root.defaultsDirty = true
+        }
+    }
+
+    GridLayout {
+        Layout.fillWidth: true
+        Layout.topMargin: 14
+        columns: 4
+        columnSpacing: 10
+        rowSpacing: 10
+
+        OmField {
+            Layout.fillWidth: true
+            label: "Default vCPUs"
+            OmTextField {
+                id: defaultVcpusField
+                Layout.fillWidth: true
+                placeholderText: "preset"
+                enabled: App.defaultsSupported
+                onTextEdited: if (!root.syncingDefaults) root.defaultsDirty = true
+            }
+        }
+
+        OmField {
+            Layout.fillWidth: true
+            label: "Default RAM (MB)"
+            OmTextField {
+                id: defaultMemField
+                Layout.fillWidth: true
+                placeholderText: "preset"
+                enabled: App.defaultsSupported
+                onTextEdited: if (!root.syncingDefaults) root.defaultsDirty = true
+            }
+        }
+
+        OmField {
+            Layout.fillWidth: true
+            label: "Default Disk (GB)"
+            OmTextField {
+                id: defaultDiskField
+                Layout.fillWidth: true
+                placeholderText: "preset"
+                enabled: App.defaultsSupported
+                onTextEdited: if (!root.syncingDefaults) root.defaultsDirty = true
+            }
+        }
+
+        OmField {
+            Layout.fillWidth: true
+            label: "Snapshots to keep"
+            OmTextField {
+                id: snapKeepField
+                Layout.fillWidth: true
+                placeholderText: "off"
+                enabled: App.defaultsSupported
+                onTextEdited: if (!root.syncingDefaults) root.defaultsDirty = true
+            }
+        }
+
+        OmField {
+            Layout.fillWidth: true
+            label: "RAM Reserve (MB)"
+            OmTextField {
+                id: memReserveField
+                Layout.fillWidth: true
+                placeholderText: "off"
+                enabled: App.defaultsSupported
+                onTextEdited: if (!root.syncingDefaults) root.defaultsDirty = true
+            }
+        }
+
+        OmField {
+            Layout.fillWidth: true
+            label: "Disk Reserve (GB)"
+            OmTextField {
+                id: diskReserveField
+                Layout.fillWidth: true
+                placeholderText: "off"
+                enabled: App.defaultsSupported
+                onTextEdited: if (!root.syncingDefaults) root.defaultsDirty = true
+            }
+        }
+
+        OmField {
+            Layout.fillWidth: true
+            label: "Max VMs"
+            OmTextField {
+                id: maxVmsField
+                Layout.fillWidth: true
+                placeholderText: "unlimited"
+                enabled: App.defaultsSupported
+                onTextEdited: if (!root.syncingDefaults) root.defaultsDirty = true
+            }
         }
     }
 

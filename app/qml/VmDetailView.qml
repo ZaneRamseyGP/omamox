@@ -564,12 +564,11 @@ Item {
 
                         OmButton {
                             implicitHeight: 22
-                            visible: root.isLocalHost
                             text: "Serial"
                             variant: "ghost"
                             muted: true
                             compact: true
-                            tip: "Open local serial rescue console"
+                            tip: "Open serial console"
                             onClicked: root.addTerminalTab("serial")
                         }
 
@@ -692,7 +691,6 @@ Item {
                             }
 
                             OmButton {
-                                visible: root.isLocalHost
                                 text: "Serial Console"
                                 onClicked: root.addTerminalTab("serial")
                             }
@@ -838,6 +836,14 @@ Item {
                 OmSectionHeader {
                     title: "Snapshots"
                     description: "Capture disk and RAM state before risky changes, then roll back instantly."
+
+                    OmButton {
+                        visible: (App.defaults.snapshot_keep || 0) > 0 && App.snapshots.length > (App.defaults.snapshot_keep || 0)
+                        text: "Prune to " + App.defaults.snapshot_keep
+                        variant: "ghost"
+                        compact: true
+                        onClicked: App.pruneSnapshots(vm.name, App.defaults.snapshot_keep)
+                    }
                 }
 
                 RowLayout {
@@ -853,11 +859,17 @@ Item {
                         onAccepted: createSnapshotButton.clicked()
                     }
 
+                    OmCheckBox {
+                        id: snapDiskOnlyCheck
+                        text: "Disk only"
+                        checked: vm.headless === true
+                    }
+
                     OmButton {
                         id: createSnapshotButton
                         text: "Create Snapshot"
                         onClicked: {
-                            App.createSnapshot(vm.name, snapNameInput.text)
+                            App.createSnapshot(vm.name, snapNameInput.text, snapDiskOnlyCheck.checked, App.defaults.snapshot_keep || 0)
                             snapNameInput.text = ""
                         }
                     }

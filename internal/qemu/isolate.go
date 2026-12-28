@@ -415,40 +415,6 @@ func buildIsolatedDenyList(hostIPs []string) []string {
 	return deny
 }
 
-// BuildIsolatedLaunchCommand wraps a QEMU launch inside a transient system systemd scope
-// with cgroup BPF IPAddressDeny + per-VM memory/task limits.
-// Fails closed when isRoot is false because systemd user managers do not enforce IPAddressDeny.
-func BuildIsolatedLaunchCommand(vm *model.VM, qemuBin string, qemuArgs []string, hostIPs []string, isRoot bool) (bin string, args []string, err error) {
-	if !isRoot {
-		return "", nil, errors.New("systemd BPF IPAddressDeny requires running omamoxd as root (system systemd manager); user managers ignore IP firewalling")
-	}
-
-	deny := buildIsolatedDenyList(hostIPs)
-	memMaxMB := max(vm.MemoryMB, 512) + DefaultIsolatedMemOverheadMB
-
-	args = make([]string, 0, 20+len(qemuArgs))
-	desc := "Omamox isolated VM"
-	if name := vm.EffectiveRuntimeName(); name != "" {
-		desc += " " + name
-	}
-	args = append(args,
-		"--scope",
-		"--quiet",
-		"--collect",
-		"--description="+desc,
-		"-p", "Slice="+DefaultIsolatedSlice,
-		"-p", fmt.Sprintf("MemoryMax=%dM", memMaxMB),
-		"-p", "MemorySwapMax=0",
-		"-p", fmt.Sprintf("TasksMax=%d", DefaultIsolatedTasksMax),
-		"-p", "IPAddressDeny="+strings.Join(deny, " "),
-		"-p", "IPAddressAllow=127.0.0.53/32",
-		"--",
-		qemuBin,
-	)
-	args = append(args, qemuArgs...)
-	return "systemd-run", args, nil
-}
-
 // BuildHardenedIsolatedLaunchCommand wraps QEMU inside a transient system systemd service
 // with a dedicated per-VM unprivileged user, full systemd filesystem/device/syscall/socket
 // hardening, per-VM + aggregate slice cgroup limits, and cgroup v2 BPF IPAddressDeny.
