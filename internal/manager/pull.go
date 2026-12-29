@@ -279,11 +279,14 @@ func (m *Manager) resolvePullShortcutForArch(spec pullSpec, arch string) (pullSp
 
 	case "omarchy-iso":
 		suffix := "x86"
+		defaultName := defaultOmarchyISOName
 		if arch == "aarch64" {
-			suffix = "aarch64"
+			suffix = arch
+			// Older ARM hosts may already have the x86 ISO under the unsuffixed name.
+			defaultName += "-" + arch
 		}
 		spec.URL = fmt.Sprintf("https://iso.omarchy.org/%s-%s.iso", defaultOmarchyISOName, suffix)
-		spec.Name = firstNonEmpty(spec.Name, defaultOmarchyISOName)
+		spec.Name = firstNonEmpty(spec.Name, defaultName)
 		if spec.Kind == "" {
 			spec.Kind = model.ImageKindISO
 		}
@@ -314,6 +317,9 @@ func (m *Manager) resolvePullShortcutForArch(spec pullSpec, arch string) (pullSp
 		defaultName := "omarchy-edge"
 		if ver != "" {
 			defaultName = "omarchy-edge-" + ver
+		}
+		if arch == "aarch64" {
+			defaultName += "-" + arch
 		}
 		spec.URL = strings.TrimSpace(mf.URL)
 		spec.Name = firstNonEmpty(spec.Name, defaultName)
